@@ -3,13 +3,13 @@ stages: [test, publish]
 
 before_script:
   - pip install -U pip
-  - pip install -r requirements-dev.txt
+  - pip install -r requirements.txt
   - pip install -e .
 
 pytest:
   stage: test
   script:
-    - pytest --junitxml=junit.xml --cov=your_package --cov-report=xml:coverage.xml --cov-fail-under=80
+    - pytest --junitxml=junit.xml --cov=afmo --cov-report=xml:coverage.xml --cov-fail-under=80
   artifacts:
     when: always
     reports:
