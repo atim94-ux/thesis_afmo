@@ -4,8 +4,10 @@ Accuracy of Forecast Models (AFMo)
 
 ## Installation
 In Powershell ausführen:
-py -m venv venv
-.\run_win.ps1
+
+- py -m venv venv
+- .\run_win.ps1
+
 ODER:
 - **Windows:** Rechtsklick → *Mit PowerShell ausführen* auf `run_win.ps1` (legt venv an, installiert *locked* Wheels, startet App).
 - **macOS/Linux:** `./run_unix.sh` (legt venv an, installiert *locked* Wheels, startet App).
