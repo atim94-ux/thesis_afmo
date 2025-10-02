@@ -15,7 +15,6 @@ before_script:
 
 publish_results:
   stage: publish
-  needs: ["pytest"]
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
