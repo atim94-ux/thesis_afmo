@@ -1,0 +1,9 @@
+streamlit
+pandas
+numpy
+plotly
+statsmodels
+pmdarima
+python-dateutil
+pytest
+pytest-cov
