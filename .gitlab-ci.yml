@@ -3,6 +3,8 @@ image: python:3.11
 variables:
   PYTHONPATH: "$CI_PROJECT_DIR"   # damit lokale Importe ohne Packaging funktionieren
 
+stages: [publish]
+
 before_script:
   - python -V
   - pip install -U pip
@@ -10,3 +12,16 @@ before_script:
   - if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install pytest pytest-cov; fi
   # Falls Packaging schon da ist, installieren – sonst einfach überspringen
   - if [ -f pyproject.toml ] || [ -f setup.py ]; then pip install -e . || true; fi
+
+publish_results:
+  stage: publish
+  needs: ["pytest"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - echo "Publish results after tests passed"
+    - mkdir -p results_artifact
+    - if [ -d results ]; then cp -r results/* results_artifact/; fi
+  artifacts:
+    paths: [results_artifact/]
+    expire_in: 52 weeks
