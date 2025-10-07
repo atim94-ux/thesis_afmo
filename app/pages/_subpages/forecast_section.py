@@ -59,8 +59,12 @@ def run_forecast_section():
         return default
     
     # transform string frequencies such as W-MON to integer frequencies
-    freq = st.session_state.get("freq")          
-    y_idx = st.session_state.get("data", pd.DataFrame()).index if "data" in st.session_state else None
+    freq = st.session_state.get("freq")
+    data = st.session_state.get('data')
+    if data is not None:
+        y_idx = data.index
+    else:
+        y_idx = None
     m_default = infer_m_from_freq(freq, y_index=y_idx, default=0)
 
     # Utility: store OOS forecast aligned to held-out test set (only in Test Mode)
