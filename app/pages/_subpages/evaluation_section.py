@@ -5,7 +5,7 @@ def run_evaluation_section():
     import streamlit as st
     import pandas as pd
     from utils.state_utils import ensure_state
-    from afmo.pred_models import get_pred_values
+    from afmo.predictors import get_pred_values
 
     ensure_state()
 
@@ -66,7 +66,7 @@ def run_evaluation_section():
         return
 
     # Persist active tab via radio
-    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Simulated CV", "AUTO"]
+    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Simulated CV", "Cl_KMeans_CV", "Cl_Hier_CV", "Cl_Density_CV", "AUTO"]
     active_tab = st.radio(
         "View",
         tab_options,
@@ -94,8 +94,10 @@ def run_evaluation_section():
                     continue
                 dict_res, _ = get_pred_values(
                     name='insample',
-                    y_pred=y_pred,
-                    y=y
+                    y=y,
+                    model_name=model_name_map.get(model, ""),
+                    model_params=model_params_map.get(model, {}),
+                    fc_horizon=int(h)
                 )
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"In-sample fit": dict_res})
         _render_eval_results(sel_models, "In-sample fit")
@@ -136,7 +138,7 @@ def run_evaluation_section():
 
     # --- Simulated CV
     if active_tab == "Simulated CV":
-        st.subheader("Feature-based Rolling CV based on cross-validated data set")
+        st.subheader("Feature-based Similarity CV based on cross-validated data set")
         if st.button("Perform SimCV", key="btn_sim_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
@@ -151,6 +153,61 @@ def run_evaluation_section():
                 )
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"SimCV": dict_res})
         _render_eval_results(sel_models, "SimCV")
+
+        
+    # --- Clustering KMeans CV
+    if active_tab == "Cl_KMeans_CV":
+        st.subheader("Feature-based KMeans Clustering based on cross-validated data set")
+        if st.button("Perform Clustering KMeans CV", key="btn_cl_kmeans_cv", disabled=False):
+            for model in sel_models:
+                h, series_name = _parse_model_key(model)
+                y = data[series_name]
+                dict_res, _ = get_pred_values(
+                    name='cl_kmeans_cv',
+                    df=data,
+                    y=y,
+                    model_name=model_name_map.get(model, ""),
+                    model_params=model_params_map.get(model, {}),
+                    fc_horizon=int(h)
+                )
+                st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClKMeansCV": dict_res})
+        _render_eval_results(sel_models, "ClKMeansCV")
+
+        # --- Clustering KMeans CV
+    if active_tab == "Cl_Hier_CV":
+        st.subheader("Feature-based Hierarchical Clustering based on cross-validated data set")
+        if st.button("Perform Clustering Hierarchical CV", key="btn_cl_hier_cv", disabled=False):
+            for model in sel_models:
+                h, series_name = _parse_model_key(model)
+                y = data[series_name]
+                dict_res, _ = get_pred_values(
+                    name='cl_hier_cv',
+                    df=data,
+                    y=y,
+                    model_name=model_name_map.get(model, ""),
+                    model_params=model_params_map.get(model, {}),
+                    fc_horizon=int(h)
+                )
+                st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClHierCV": dict_res})
+        _render_eval_results(sel_models, "ClHierCV")
+
+        # --- Clustering KMeans CV
+    if active_tab == "Cl_Density_CV":
+        st.subheader("Feature-based Density Clustering based on cross-validated data set")
+        if st.button("Perform Clustering Density CV", key="btn_cl_density_cv", disabled=False):
+            for model in sel_models:
+                h, series_name = _parse_model_key(model)
+                y = data[series_name]
+                dict_res, _ = get_pred_values(
+                    name='cl_density_cv',
+                    df=data,
+                    y=y,
+                    model_name=model_name_map.get(model, ""),
+                    model_params=model_params_map.get(model, {}),
+                    fc_horizon=int(h)
+                )
+                st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClDensityCV": dict_res})
+        _render_eval_results(sel_models, "ClDensityCV")
 
     # --- AUTO (BestMethod)
     if active_tab == "AUTO":

@@ -2,17 +2,199 @@ import numpy as np
 import pandas as pd
 import re
 
-def make_df_fc_zero(s, X):
-    ni = (pd.RangeIndex(s.index[-1]+1, s.index[-1]+1+X) if not isinstance(s.index,pd.DatetimeIndex) else pd.date_range(s.index[-1]+(s.index.freq or pd.tseries.frequencies.to_offset(pd.infer_freq(s.index) or "D")), periods=X, freq=(s.index.freq or pd.infer_freq(s.index) or "D")))
-    idx = s.index.append(ni); df = pd.DataFrame(index=idx, columns=["mean","lower","upper","is"], dtype=float)
-    df.loc[s.index,["mean","lower","upper"]]=np.nan; df.loc[idx.difference(s.index),["mean","lower","upper"]]=0.0
-    df.loc[s.index,"is"]=0.0; df.loc[idx.difference(s.index),"is"]=np.nan; return df
-
 def make_df_fc_meanfill(s, X):
     ni=(pd.RangeIndex(s.index[-1]+1,s.index[-1]+1+X) if not isinstance(s.index,pd.DatetimeIndex) else pd.date_range(s.index[-1]+(s.index.freq or pd.tseries.frequencies.to_offset(pd.infer_freq(s.index) or "D")), periods=X, freq=(s.index.freq or pd.infer_freq(s.index) or "D")))
-    idx=s.index.append(ni); df=pd.DataFrame(index=idx, columns=["mean","lower","upper","is"], dtype=float); df.loc[s.index,["mean","lower","upper"]]=np.nan; df.loc[idx.difference(s.index),["mean","lower","upper"]]=0.0; df.loc[s.index,"is"]=0.0; df.loc[idx.difference(s.index),"is"]=np.nan
-    m=float(s.mean()); c=["mean","lower","upper","is"]; df[c]=df[c].where(df[c].isna(), m)
+    idx=s.index.append(ni)
+    df=pd.DataFrame(index=idx, columns=["mean","lower","upper","is", "is_lower", "is_upper"], dtype=float)
+    m=float(s.mean())
+    df.loc[s.index,["mean","lower","upper"]] = np.nan
+    df.loc[idx.difference(s.index),"mean"] = m
+    df.loc[idx.difference(s.index),"lower"] = np.around(m - (m*0.95), 4)
+    df.loc[idx.difference(s.index),"upper"] = np.around(m + (m*0.95), 4)
+    df.loc[s.index,"is"] = m
+    df.loc[s.index,"is_lower"] = np.around(m - (m*0.95), 4)
+    df.loc[s.index,"is_upper"] = np.around(m + (m*0.95), 4)
+    df.loc[idx.difference(s.index),["is","is_lower","is_upper"]] = np.nan
+    # df.loc[s.index,"is"]=0.0
+    # df.loc[idx.difference(s.index),"is"]=np.nan
+    # m=float(s.mean())
+    # c=["mean","lower","upper","is", "is_lower", "is_upper"]
+    # df[c]=df[c].where(df[c].isna(), m)
     return df
+
+import numpy as np
+import pandas as pd
+from statsmodels.tsa.stattools import adfuller, kpss, acf
+
+# Small helpers
+def _clean_series(y: pd.Series) -> pd.Series:
+    # Force float Series and drop NaN/Inf
+    y = pd.Series(y).astype(float)
+    y = y.replace([np.inf, -np.inf], np.nan).dropna()
+    return y
+
+def _ndiff(y: pd.Series, d: int) -> pd.Series:
+    # Apply non-seasonal differencing d times
+    z = y.copy()
+    for _ in range(d):
+        z = z.diff().dropna()
+    return z
+
+def _seasonal_diff(y: pd.Series, m: int, D: int) -> pd.Series:
+    # Apply seasonal differencing with period m, D times
+    z = y.copy()
+    for _ in range(D):
+        z = z.diff(m).dropna()
+    return z
+
+def _is_stationary(x: pd.Series, alpha: float = 0.05) -> bool:
+    """
+    Combine ADF (H0: unit root) and KPSS (H0: stationarity).
+    Returns True if ADF rejects (p < alpha) AND KPSS does not reject (p > alpha).
+    """
+    if len(x) < 10 or np.isclose(x.std(ddof=1), 0.0):
+        return False
+    try:
+        p_adf = adfuller(x, autolag='AIC')[1]
+        if np.isnan(p_adf):
+            p_adf = 0.0
+    except Exception:
+        p_adf = 0.0
+    try:
+        # 'c' = constant; for trending series consider 'ct'
+        p_kpss = kpss(x, regression='c', nlags='auto')[1]
+        if np.isnan(p_kpss):
+            p_kpss = 1.0
+    except Exception:
+        # KPSS often fails on highly discrete/tied series; treat as non-evidence against stationarity
+        p_kpss = 1.0
+    return (p_adf < alpha) and (p_kpss > alpha)
+
+def estimate_d(y: pd.Series, max_d: int = 2, alpha: float = 0.05,
+               min_informative: int = 10) -> int:
+    """
+    Choose the smallest non-seasonal differencing order d in [0, max_d]
+    that yields stationarity by _is_stationary. Return max_d if none do.
+    """
+    y = _clean_series(y)
+    # Skip differencing if too short, near-constant, or too few non-zero values
+    if len(y) < 10 or np.isclose(y.std(ddof=1), 0.0) or (y != 0).sum() < min_informative:
+        return 0
+
+    for d in range(0, int(max_d) + 1):
+        x = _ndiff(y, d)
+        if _is_stationary(x, alpha=alpha):
+            return d
+    return int(max_d)
+
+def estimate_D(y: pd.Series, m: int, max_D: int = 1, alpha: float = 0.05,
+               acf_threshold: float = 0.3, min_len: int = 2) -> int:
+    """
+    Seasonal differencing order D via a simple heuristic:
+      - Prefer the smallest D in [0, max_D] such that
+        (a) the seasonal autocorrelation at lag m drops noticeably, and
+        (b) the seasonally differenced series looks stationary by _is_stationary.
+    """
+    y = _clean_series(y)
+    m = int(m)
+    if m <= 1 or len(y) < max(m * min_len, 10) or np.isclose(y.std(ddof=1), 0.0):
+        return 0
+
+    def _acf_magnitude_at_m(s: pd.Series) -> float:
+        try:
+            acf_vals = acf(s, nlags=m, fft=True, missing='drop')
+            # acf returns array starting at lag 0; lag m is index m
+            if np.isnan(acf_vals[m]):
+                return 1.0
+            return float(abs(acf_vals[m])) if len(acf_vals) > m else 1.0
+        except Exception:
+            return 1.0
+
+    # Baseline seasonal autocorrelation at lag m
+    base_acf_m = _acf_magnitude_at_m(y)
+
+    for D in range(0, int(max_D) + 1):
+        ys = _seasonal_diff(y, m, D)
+        acf_m = _acf_magnitude_at_m(ys)
+        stat_ok = _is_stationary(ys, alpha=alpha)
+        # Accept if ACF at m is low enough or sufficiently reduced, and stationarity holds
+        if (acf_m <= acf_threshold or acf_m <= 0.6 * base_acf_m) and stat_ok:
+            return D
+
+    return int(max_D)
+
+from statsmodels.tsa.seasonal import STL
+from statsmodels.tsa.stattools import acf
+
+def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_threshold: float = 0.6) -> bool:
+    """
+    Return True if the series y exhibits seasonality with period m.
+    Intended to feed pmdarima.auto_arima(seasonal=..., m=m).
+    m must be an integer > 1 and represents the seasonal period (e.g., 7 for daily with weekly seasonality).
+    The check combines an ACF significance test at lag m and an STL-based seasonal strength heuristic.
+    """
+    print('TEST0')
+    # Basic validation
+    if m is None or m <= 1:
+        return False
+    y = pd.Series(y).astype(float).dropna()
+    n = int(y.size)
+    if n < max(8, m * min_seasons):
+        # Not enough data to reliably detect seasonality
+        return False
+
+    # ACF test at lag m with a simple white-noise standard error approximation
+    acf_seasonal = False
+    try:
+        r = acf(y - y.mean(), nlags=m, fft=True)
+        r_m = float(r[m])
+        se = 1.0 / np.sqrt(n)
+        acf_seasonal = np.abs(r_m) > 1.96 * se
+    except Exception:
+        # Fallback ACF at lag m without statsmodels
+        try:
+            y0 = y - y.mean()
+            den = float(np.dot(y0, y0))
+            if den > 0 and n > m:
+                r_m = float(np.dot(y0[:-m], y0[m:]) / den)
+                se = 1.0 / np.sqrt(n)
+                acf_seasonal = np.abs(r_m) > 1.96 * se
+        except:
+            acf_seasonal = False
+
+    # STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
+    stl_strength_ok = False
+    try:
+        stl = STL(y, period=m, robust=True).fit()
+        resid = pd.Series(stl.resid)
+        seas_plus_resid = pd.Series(stl.seasonal) + resid
+        var_resid = float(np.var(resid, ddof=1))
+        var_total = float(np.var(seas_plus_resid, ddof=1))
+        if var_total > 0:
+            strength = max(0.0, 1.0 - var_resid / var_total)
+            stl_strength_ok = strength >= strength_threshold
+    except Exception:
+        # If STL fails, we rely solely on the ACF check
+        stl_strength_ok = False
+
+    print('TEST SEAS', bool(acf_seasonal or stl_strength_ok), acf_seasonal, stl_strength_ok)
+
+    return bool(acf_seasonal or stl_strength_ok)
+
+
+def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
+                   max_d: int = 2, max_D: int = 1,
+                   alpha: float = 0.05) -> tuple[int, int]:
+    """
+    Wrapper returning (d, D) using the above estimators.
+    """
+    d = estimate_d(y, max_d=max_d, alpha=alpha)
+    if seasonal and int(m) > 1:
+        D = estimate_D(y, m=int(m), max_D=max_D, alpha=alpha)
+    else:
+        D = 0
+    return d, D
+
 
 def find_nearest_series_euclidean(
     X: pd.DataFrame,

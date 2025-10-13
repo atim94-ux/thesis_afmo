@@ -1,20 +1,24 @@
 import numpy as np
 import pandas as pd
 
+import pandas as pd
+
 def split_windows(
     df: pd.DataFrame,
     n: int,
     fc_horizon: int,
+    pct: float = 0.80,
     sep: str = "__win_",
 ) -> pd.DataFrame:
     """
-    Build n *overlapping* equal-length windows to maximize window length.
-    Windows use stride=1, so length L is as large as possible:
-        L = T - (n - 1)
-    The last window ends at T, the first starts at 0.
-    Ensures L > fc_horizon by reducing n if needed.
+    Build overlapping windows with stride=1 so that the effective window length
+    (L - H) is approximately pct * T, where T is the series length and H is the
+    forecast horizon. Window length is set to:
+        L = clip(H + round(pct * T), min=H+1, max=T)
 
-    Returns shape (L, n * df.shape[1]) or empty if infeasible.
+    The number of possible windows with stride=1 is max_n = T - L + 1.
+    The parameter `n` acts as an upper bound; the function builds min(n, max_n) windows.
+    Returns a DataFrame of shape (L, n_eff * df.shape[1]) or empty if infeasible.
     """
     if n <= 0:
         raise ValueError("`n` must be >= 1.")
@@ -25,28 +29,27 @@ def split_windows(
     if T == 0:
         return pd.DataFrame()
 
-    n = int(n)
     H = int(fc_horizon)
-
-    # If there aren't at least H+1 rows, no valid window can be built
     if T <= H:
+        # Not enough rows to include at least H+1 observations
         return pd.DataFrame()
 
-    # Cap n so that L = T - (n-1) remains strictly larger than H
-    n = min(max(1, n), max(1, T - H))  # guarantees T - (n-1) >= H+1
+    # Target effective length: (L - H) ≈ pct * T
+    L_target = H + int(round(pct * T))
+    # Enforce valid bounds for L
+    L = max(H + 1, min(T, L_target))
 
-    stride = 1                           # maximal overlap → longest windows
-    L = T - (n - 1) * stride             # common window length (large)
-    if L <= H:                           # safety check after capping
-        return pd.DataFrame()
+    # Number of stride-1 windows that fit
+    max_n = max(1, T - L + 1)
+    n_eff = min(int(n), max_n)
 
     blocks = []
-    for i in range(n):
-        start = i * stride
-        end = start + L                  # last window ends exactly at T
+    for i in range(n_eff):
+        start = i
+        end = start + L  # last window ends exactly at T
         win = df.iloc[start:end].reset_index(drop=True).copy()
 
-        # Fill remaining gaps without shortening; drop columns that are entirely NaN
+        # Fill missing values and drop columns that are entirely NaN
         win = win.ffill().bfill()
         win = win.loc[:, ~win.isna().all(axis=0)]
 
@@ -58,6 +61,7 @@ def split_windows(
         return pd.DataFrame()
 
     return pd.concat(blocks, axis=1)
+
 
 def split_df_train_val_test(
     df: pd.DataFrame,

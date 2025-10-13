@@ -9,14 +9,14 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 from afmo.split import split_df_train_val_test
-from afmo.core.registry import FEATURES, FCMODELS, PREDICTORS, METRICS, PRED_METRICS
+from afmo.core.registry import FEATURES, FC_MODELS, PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, PREDICTOR_METRICS
 from afmo.features import get_feature_values
 from afmo.fc_models import get_fcmodel_values
-from afmo.pred_models import get_pred_values
-from afmo.eval_metrics import get_metric_value
-from afmo.pred_eval_metrics import get_pred_metric_value
+from afmo.predictors import get_pred_values
+from afmo.fc_metrics_scores import get_metric_value
+from afmo.predictor_metrics import get_pred_metric_value
 
-# am Datei-Anfang:
+# timing utilities
 import time
 from contextlib import contextmanager
 
@@ -30,10 +30,10 @@ def timed(label: str):
 # explicit registry imports with aliases to avoid name shadowing
 from afmo.core.registry import (
     FEATURES as REG_FEATURES,
-    FCMODELS as REG_FCMODELS,
+    FC_MODELS as REG_FCMODELS,
     PREDICTORS as REG_PREDICTORS,
-    METRICS as REG_METRICS,
-    PRED_METRICS as REG_PRED_METRICS,
+    FC_METRICS_PREDICTABILITY as REG_METRICS,
+    PREDICTOR_METRICS as REG_PREDICTOR_METRICS,
 )
 
 # payload helper must stay exactly as-is from a caller’s perspective
@@ -62,45 +62,87 @@ def compute_fc_for_split(df_split: pd.DataFrame,
                          model_params: dict,
                          fc_horizon: int) -> Dict[str, Any]:
     """
-    Compute forecasts per series and return a dict keyed by series name (always stringified).
-    If the model is registered in REG_FCMODELS, use that implementation; otherwise,
-    fall back to get_fcmodel_values to remain backward compatible.
+    Compute forecasts per series and return a dict keyed by series name (stringified).
+    Uses registry implementation when available, else falls back to get_fcmodel_values.
     """
     def _fc_fn(series):
         if REG_FCMODELS and model_name in REG_FCMODELS:
-            # assumes registry stores a callable like fn(series=..., steps=..., **params) -> fc_obj
-            return REG_FCMODELS[model_name](series=series, steps=fc_horizon, **model_params)
+            return REG_FCMODELS[model_name](y=series, steps=fc_horizon, **model_params)
         return get_fcmodel_values(y=series, name=model_name, steps=fc_horizon, **model_params)
 
-    # normalize keys to strings so JSON or other serializers never coerce this mapping to a list
-    return {str(ts): _fc_fn(df_split[ts]) for ts in df_split.columns}
+    out = {}
+    for ts_name, series in df_split.items():
+        out[str(ts_name)] = _fc_fn(series)
+    return out
 
 def evaluate_fc(df_split: pd.DataFrame,
                 fc: Dict[str, Any],
                 METRICS: Dict[str, Any],
                 fc_horizon: int) -> Dict[str, Dict[str, float]]:
     """
-    Return forecast evaluation as {metric_name: {ts_key: value}} with ts_key as string.
-    Uses the last fc_horizon points as ground truth and the forecast mean series.
+    Metric-first evaluation with minimal overhead.
+    Returns {submetric_name: {ts_key: value}}.
     """
-    return {
-        metric_name: {
-            str(ts_name): get_metric_value(
+    result: Dict[str, Dict[str, float]] = {}
+
+    for ts in df_split.columns:
+        ts_key = str(ts)
+        y_full = df_split[ts]
+        y_true_tail = y_full.iloc[-fc_horizon:]
+        y_past = y_full.iloc[:-fc_horizon]
+
+        fobj = fc[ts_key]["forecast"]
+        y_pred_tail = fobj["mean"].iloc[-fc_horizon:]
+        y_low_tail = fobj.get("lower", None)
+        y_high_tail = fobj.get("upper", None)
+        if y_low_tail is not None:
+            y_low_tail = y_low_tail.iloc[-fc_horizon:]
+        if y_high_tail is not None:
+            y_high_tail = y_high_tail.iloc[-fc_horizon:]
+
+        for metric_name in list(METRICS.keys()):
+            dict_val = get_metric_value(
                 metric_name,
-                df_split[ts_name].iloc[-fc_horizon:],
-                fc[str(ts_name)]["forecast"]["mean"],
+                y_true=y_true_tail,
+                y_pred=y_pred_tail,
+                y_past=y_past,
+                y_low=y_low_tail,
+                y_high=y_high_tail,
             )
-            for ts_name in df_split.columns
-        }
-        for metric_name in METRICS.keys()
-    }
+            for subname, val in dict_val.items():
+                inner = result.setdefault(str(subname), {})
+                inner[ts_key] = val
+
+    return result
+
+def _sanitize_features_df(X: pd.DataFrame) -> pd.DataFrame:
+    """
+    Ensure numeric dtype, finite values, and per-column median imputation.
+    Keeps the original index labels (no stringification).
+    """
+    X = X.copy()
+    # coerce to numeric
+    for c in X.columns:
+        X[c] = pd.to_numeric(X[c], errors="coerce")
+    # replace inf/-inf by NaN
+    X = X.replace([np.inf, -np.inf], np.nan)
+    # median imputation per column (if all NaN -> fill with 0.0)
+    med = X.median(axis=0, numeric_only=True)
+    med = med.fillna(0.0)
+    X = X.fillna(med)
+    return X
 
 def build_features(df_split: pd.DataFrame, fc_horizon: int) -> pd.DataFrame:
     """
-    Build feature matrix X in the same way as before.
-    Rows correspond to series (original columns), columns are feature names from get_feature_values.
+    Build feature matrix X using dict assembly to reduce pandas overhead.
+    IMPORTANT: keep index labels exactly as df_split.columns (no str()).
     """
-    X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
+    df_train_part = df_split.iloc[:-fc_horizon]
+    feat_rows = {}
+    for ts_name, series in df_train_part.items():
+        feat_rows[ts_name] = get_feature_values(series)  # keep original label
+    X = pd.DataFrame.from_dict(feat_rows, orient="index")
+    X = _sanitize_features_df(X)
     return X
 
 def make_predictions(df_split: pd.DataFrame,
@@ -116,74 +158,82 @@ def make_predictions(df_split: pd.DataFrame,
       pred = {predictor_name: {ts_key: pred_obj}}
     Also return the payload_path for optional cleanup and an optional dict of nearest_ts per series.
     """
-    exclude = exclude or set()
-    predictors_to_run = [p for p in PREDICTORS.keys() if p not in exclude]
+    ex = set(map(str, (exclude or set())))
+    ex_lower = {e.lower() for e in ex}
+    predictors_to_run = [name for name in PREDICTORS.keys()
+                         if name.lower() != "best_method" and name.lower() not in ex_lower]
 
-    # keep list_fc order-compatible with df_split.columns; values come from the dict 'fc'
+    print("[pred] running predictors:", predictors_to_run)
+
     list_fc_seq = [fc[str(ts)] for ts in df_split.columns]
-
-    # payload remains exactly the same and is referenced through model_params["__meta"]["_simcv_payload_path"]
     payload_path = stash_simcv_payload(df_split=df_split, X=X, fc_split=list_fc_seq)
 
     pred: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dict_nearest_ts: Dict[str, Dict] = {}
+
+    df_hist = df_split.iloc[:-fc_horizon]
+
     for predictor_name in predictors_to_run:
         with timed(f"{predictor_name}: preds"):
-            pred[predictor_name] = {}
+            per_ts: Dict[str, Dict[str, Any]] = {}
             for ts_name in df_split.columns:
-                ts_key = str(ts_name)
-                pred[predictor_name][ts_key], dict_info = get_pred_values(
-                    predictor_name,
-                    df=df_split.iloc[:-fc_horizon],
-                    y=df_split[ts_name].iloc[:-fc_horizon],
-                    y_pred=fc[ts_key]["forecast"]["is"].dropna(),
-                    model_name=model_name,
-                    model_params={
-                        "__user__": dict(model_params),
-                        "__meta__": {"_simcv_payload_path": payload_path},
-                    },
-                    fc_horizon=fc_horizon,
-                    df_split=df_split,
-                    X=X,
-                    list_fc=list_fc_seq,
-                )
-                # if 'smape' not in list(pred[predictor_name][ts_key].keys()):
-                #     print('TEST H ', predictor_name, ts_name)
-                #     print('TEST H ', df_split[ts_name].iloc[:-fc_horizon], df_split[ts_name].iloc[:-fc_horizon].sum())
-                if isinstance(dict_info, dict) and 'nearest_ts' in dict_info:
-                    dict_nearest_ts[ts_key] = dict_info['nearest_ts']
+                ts_key = str(ts_name)  # store results under string key for consistency
+                y_hist = df_split[ts_name].iloc[:-fc_horizon]
+                try:
+                    pred_obj, dict_info = get_pred_values(
+                        predictor_name,
+                        df=df_hist,
+                        y=y_hist,
+                        model_name=model_name,
+                        model_params={
+                            "__user__": dict(model_params),
+                            "__meta__": {"_simcv_payload_path": payload_path},
+                        },
+                        fc_horizon=fc_horizon,
+                        df_split=df_split,
+                        X=X,                   # X index matches df_split.columns
+                        list_fc=list_fc_seq,
+                    )
+                    per_ts[ts_key] = pred_obj
+                    if isinstance(dict_info, dict) and 'nearest_ts' in dict_info:
+                        dict_nearest_ts[ts_key] = dict_info['nearest_ts']
+                except Exception as e:
+                    print(f"[warn] predictor={predictor_name} ts={ts_key} failed: {e!r}")
+                    per_ts.setdefault(ts_key, {})
+            pred[predictor_name] = per_ts
 
     return pred, payload_path, dict_nearest_ts
 
 def evaluate_predictions(fc_eval: Dict[str, Dict[str, float]],
                          pred: Dict[str, Dict[str, Dict[str, Any]]],
-                         PRED_METRICS: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
+                         PREDICTOR_METRICS: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
     """
     Return pred_eval as:
       {predictor_name: {pred_metric_name: {metric_name: {ts_key: value}}}}
-    Uses:
-      x_true = fc_eval[metric_name][ts_key]
-      x_pred = pred[predictor][ts_key][metric_name]["mean"]
-      x_interval = (lower, upper)
+    Robust to missing metric keys in individual predictor outputs.
     """
     out: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
+    fc_metric_names = list(fc_eval.keys())
 
     for predictor_name, per_ts in pred.items():
         out[predictor_name] = {}
-        for pred_metric_name in PRED_METRICS.keys():
-            out[predictor_name][pred_metric_name] = {}
-            for metric_name in fc_eval.keys():
-                out[predictor_name][pred_metric_name][metric_name] = {}
-                for ts_key in per_ts.keys():  # ts_key is already a string
-                    if metric_name not in list(per_ts[ts_key].keys()):
-                        print("TESTB ", predictor_name, ts_key, metric_name, per_ts)
-                    pm = per_ts[ts_key][metric_name]
-                    out[predictor_name][pred_metric_name][metric_name][ts_key] = get_pred_metric_value(
+        for pred_metric_name in PREDICTOR_METRICS.keys():
+            inner_pred_metric: Dict[str, Dict[str, float]] = {m: {} for m in fc_metric_names}
+            for ts_key, pm_map in per_ts.items():
+                for metric_name in fc_metric_names:
+                    pm = pm_map.get(metric_name)
+                    if pm is None:
+                        continue
+                    x_true = (fc_eval.get(metric_name) or {}).get(ts_key)
+                    if x_true is None:
+                        continue
+                    inner_pred_metric[metric_name][ts_key] = get_pred_metric_value(
                         pred_metric_name,
-                        x_true=fc_eval[metric_name][ts_key],
-                        x_pred=pm["mean"],
-                        x_interval=(pm["lower"], pm["upper"]),
+                        x_true=x_true,
+                        x_pred=pm.get("mean"),
+                        x_interval=(pm.get("lower"), pm.get("upper")),
                     )
+            out[predictor_name][pred_metric_name] = inner_pred_metric
     return out
 
 # --- Best-method selection: rank-based, scale-free aggregation ---
@@ -203,7 +253,7 @@ def _is_greater_better(metric_obj) -> Optional[bool]:
                 return True
             if l in ("min", "minimize", "lower", "lower_is_better"):
                 return False
-    return None  # unknown
+    return None
 
 def _rank_with_ties(values: Dict[str, float], reverse: bool) -> Dict[str, float]:
     """
@@ -220,7 +270,7 @@ def _rank_with_ties(values: Dict[str, float], reverse: bool) -> Dict[str, float]
         v = items[i][1]
         while j + 1 < n and items[j + 1][1] == v:
             j += 1
-        avg_rank = (i + j) / 2.0 + 1.0  # 1-based average rank
+        avg_rank = (i + j) / 2.0 + 1.0
         for k in range(i, j + 1):
             ranks[items[k][0]] = avg_rank
         i = j + 1
@@ -238,41 +288,37 @@ def _utilities_from_ranks(ranks: Dict[str, float]) -> Dict[str, float]:
     return {k: 1.0 - (r - 1.0) / (P - 1.0) for k, r in ranks.items()}
 
 def compute_best_method_for_split(pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
-                                  PRED_METRICS: Dict[str, Any],
+                                  PREDICTOR_METRICS: Dict[str, Any],
                                   METRICS: Dict[str, Any],
                                   ts_names) -> Dict[str, str]:
     """
     Compute the best predictor per time series using rank-based, equal-weight aggregation.
-    Each pred_metric contributes equally to the final score.
-    Within a pred_metric, all inner metric_name components contribute equally.
     """
+    if not pred_eval:
+        return {}
     predictors = list(pred_eval.keys())
     ts_keys = [str(ts) for ts in ts_names]
 
-    # determine direction per pred_metric; default to lower-is-better if unknown
     dir_map: Dict[str, bool] = {}
-    for pm_name, pm_obj in PRED_METRICS.items():
+    for pm_name, pm_obj in PREDICTOR_METRICS.items():
         gb = _is_greater_better(pm_obj)
         dir_map[pm_name] = bool(gb) if gb is not None else False
 
     best_by_ts: Dict[str, str] = {}
 
     for ts in ts_keys:
-        # collect per-pred_metric utilities averaged over inner metrics
-        pm_avg_utils: Dict[str, Dict[str, float]] = {pm: {} for pm in PRED_METRICS.keys()}
+        pm_avg_utils: Dict[str, Dict[str, float]] = {pm: {} for pm in PREDICTOR_METRICS.keys()}
 
-        for pm_name in PRED_METRICS.keys():
+        for pm_name in PREDICTOR_METRICS.keys():
             is_higher_better = dir_map[pm_name]
             util_sum_pm = defaultdict(float)
             util_cnt_pm = defaultdict(int)
 
-            for metric_name in METRICS.keys():
+            metric_names = list(next(iter(pred_eval.values()))[pm_name].keys())
+            for metric_name in metric_names:
                 values: Dict[str, float] = {}
                 for pred_name in predictors:
-                    try:
-                        val = pred_eval[pred_name][pm_name][metric_name][ts]
-                    except KeyError:
-                        continue
+                    val = pred_eval[pred_name][pm_name][metric_name].get(ts)
                     if val is None or (isinstance(val, float) and math.isnan(val)):
                         continue
                     values[pred_name] = val
@@ -291,7 +337,7 @@ def compute_best_method_for_split(pred_eval: Dict[str, Dict[str, Dict[str, Dict[
 
         composite: Dict[str, float] = {}
         for pred_name in predictors:
-            vals = [pm_avg_utils[pm].get(pred_name) for pm in PRED_METRICS.keys() if pred_name in pm_avg_utils[pm]]
+            vals = [pm_avg_utils[pm].get(pred_name) for pm in PREDICTOR_METRICS.keys() if pred_name in pm_avg_utils[pm]]
             composite[pred_name] = (sum(vals) / len(vals)) if vals else float("-inf")
 
         best_pred = max(sorted(composite.keys()), key=lambda p: composite[p])
@@ -304,32 +350,18 @@ def compute_best_method_for_split(pred_eval: Dict[str, Dict[str, Dict[str, Dict[
 def _normalize_neighbor_list(neighbors) -> list[tuple[str, Optional[float]]]:
     """
     Normalize various neighbor formats to a list of (neighbor_ts_key, distance).
-    Handles:
-      - None
-      - pandas.DataFrame with columns like ['ts','dist'] or index as ts and a distance column
-      - pandas.Series with index=ts and values=distance, or values=list of ts
-      - numpy arrays of shape (n,) -> ts, (n,2) -> (ts, dist)
-      - lists/tuples of ts, (ts,), (ts, dist)
-      - dicts with keys 'ts'/'series'/'name'/'key'/'id' and optional 'dist'/'distance'
-      - single scalar ts
-    Distances are passed through when available; otherwise None.
     """
     norm: list[tuple[str, Optional[float]]] = []
 
-    # None -> empty
     if neighbors is None:
         return norm
 
-    # pandas DataFrame
     if isinstance(neighbors, pd.DataFrame):
         df = neighbors
         if df.empty:
             return norm
-
-        # try explicit column names first
         ts_cols = [c for c in ("ts", "series", "name", "key", "id") if c in df.columns]
         dist_cols = [c for c in ("dist", "distance", "metric", "d") if c in df.columns]
-
         if ts_cols:
             ts_col = ts_cols[0]
             if dist_cols:
@@ -340,35 +372,27 @@ def _normalize_neighbor_list(neighbors) -> list[tuple[str, Optional[float]]]:
                 for _, row in df.iterrows():
                     norm.append((str(row[ts_col]), None))
             return norm
-
-        # fallbacks: assume first column is ts, second column distance if present
         if df.shape[1] >= 2:
             ts_col = df.columns[0]
             dist_col = df.columns[1]
             for _, row in df.iterrows():
                 norm.append((str(row[ts_col]), row[dist_col]))
             return norm
-
-        # final fallback: single distance column with ts in the index
         only_col = df.columns[0]
         for idx, row in df.iterrows():
             norm.append((str(idx), row[only_col]))
         return norm
 
-    # pandas Series
     if isinstance(neighbors, pd.Series):
         s = neighbors
-        # numeric values treated as distances keyed by ts
         if np.issubdtype(s.values.dtype, np.number):
             for idx, val in s.items():
                 norm.append((str(idx), float(val)))
         else:
-            # values are ts keys
             for v in s.tolist():
                 norm.append((str(v), None))
         return norm
 
-    # numpy ndarray
     if isinstance(neighbors, np.ndarray):
         arr = neighbors
         if arr.ndim == 2 and arr.shape[1] >= 2:
@@ -379,11 +403,9 @@ def _normalize_neighbor_list(neighbors) -> list[tuple[str, Optional[float]]]:
                 norm.append((str(v), None))
         return norm
 
-    # list / tuple
     if isinstance(neighbors, (list, tuple)):
         iterable = neighbors
     else:
-        # single scalar or unknown object — treat as one neighbor without distance
         iterable = [neighbors]
 
     for item in iterable:
@@ -408,8 +430,7 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
                                       best_method_val: Dict[str, str]) -> Dict[str, Any]:
     """
     Build a validation view comparing each test series' actual best method to the best methods
-    of its nearest validation series. Returns per-series details and a summary with additional
-    'quadrant' inputs for plotting a true/false quadrant.
+    of its nearest validation series.
     """
     by_ts: Dict[str, Any] = {}
     n_test = 0
@@ -417,10 +438,9 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
     mrr_sum = 0.0
     hit_at_k_counts = {1: 0, 3: 0, 5: 0}
 
-    # inputs collected for quadrant plotting
-    rr_map: Dict[str, float] = {}          # reciprocal_rank per ts
-    margin_map: Dict[str, Optional[float]] = {}  # distance margin per ts (dist2 - dist1)
-    top1_map: Dict[str, bool] = {}         # correctness per ts
+    rr_map: Dict[str, float] = {}
+    margin_map: Dict[str, Optional[float]] = {}
+    top1_map: Dict[str, bool] = {}
     dist1_map: Dict[str, Optional[float]] = {}
     dist2_map: Dict[str, Optional[float]] = {}
 
@@ -450,7 +470,6 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
         top1_agree = detailed[0]["agree"] if detailed else False
         rr = 1.0 / first_match_rank if isinstance(first_match_rank, int) and first_match_rank > 0 else 0.0
 
-        # extract neighbor distances to compute margin
         dist1 = detailed[0]["distance"] if len(detailed) >= 1 else None
         dist2 = detailed[1]["distance"] if len(detailed) >= 2 else None
         margin = None
@@ -473,14 +492,12 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
             "first_match_rank": first_match_rank,
         }
 
-        # store quadrant inputs
         rr_map[ts_key] = rr
         margin_map[ts_key] = margin
         top1_map[ts_key] = bool(top1_agree)
         dist1_map[ts_key] = float(dist1) if isinstance(dist1, (int, float, np.floating)) else None
         dist2_map[ts_key] = float(dist2) if isinstance(dist2, (int, float, np.floating)) else None
 
-    # defaults for quadrant thresholds
     x_thresh_default = 0.5
     margins = np.array([v for v in margin_map.values() if v is not None], dtype=float)
     y_thresh_default = float(np.nanmedian(margins)) if margins.size > 0 else None
@@ -490,16 +507,15 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
         "top1_accuracy": (top1_hits / n_test) if n_test else None,
         "mrr": (mrr_sum / n_test) if n_test else None,
         "hit_at_k": {str(k): (v / n_test) if n_test else None for k, v in hit_at_k_counts.items()},
-        # new: everything needed to build a quadrant plot or confusion-style view
         "quadrant": {
             "x_metric": "reciprocal_rank",
-            "x_values": rr_map,                 # dict ts -> float in [0,1]
+            "x_values": rr_map,
             "x_thresh_default": x_thresh_default,
             "y_metric": "margin",
-            "y_values": margin_map,             # dict ts -> float or None
+            "y_values": margin_map,
             "y_thresh_default": y_thresh_default,
             "correct_label": "top1_agree",
-            "correct_values": top1_map,         # dict ts -> bool
+            "correct_values": top1_map,
             "extras": {
                 "dist1": dist1_map,
                 "dist2": dist2_map,
@@ -508,6 +524,454 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
     }
 
     return {"by_ts": by_ts, "summary": summary}
+
+# --- Associations: Spearman & Partial Spearman (rank-residualization) ---
+
+def _rank_average(arr):
+    import numpy as _np
+    arr = _np.asarray(arr, dtype=float)
+    n = arr.size
+    if n == 0:
+        return arr
+    order = _np.argsort(arr, kind="mergesort")
+    ranks = _np.empty(n, dtype=float)
+    ranks[order] = _np.arange(1, n + 1, dtype=float)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and arr[order[j + 1]] == arr[order[i]]:
+            j += 1
+        if j > i:
+            avg = (i + j + 2) / 2.0
+            ranks[i:j+1] = avg
+        i = j + 1
+    return ranks
+
+def _fisher_ci(r, n_eff, alpha=0.05):
+    import math
+    if r is None or not isinstance(r, float):
+        return [None, None]
+    if n_eff is None or n_eff < 4:
+        return [None, None]
+    r = max(min(r, 0.999999), -0.999999)
+    z = 0.5 * math.log((1 + r) / (1 - r))
+    se = 1.0 / math.sqrt(max(n_eff - 3.0, 1.0))
+    zcrit = 1.959963984540054
+    lo = z - zcrit * se
+    hi = z + zcrit * se
+    rlo = (math.exp(2*lo) - 1) / (math.exp(2*lo) + 1)
+    rhi = (math.exp(2*hi) - 1) / (math.exp(2*hi) + 1)
+    return [float(rlo), float(rhi)]
+
+def _spearman_rho_p(x, y):
+    """
+    Return dict with rho, pvalue, n, ci95 and meta (engine, sided, method).
+    Two-sided by default.
+    """
+    import numpy as _np, math
+    x = _np.asarray(x, dtype=float); y = _np.asarray(y, dtype=float)
+    mask = _np.isfinite(x) & _np.isfinite(y)
+    x = x[mask]; y = y[mask]
+    n = int(x.size)
+    if n < 3:
+        return {"rho": None, "pvalue": None, "n": n, "ci95": [None, None], "engine": None, "sided": "two-sided", "method": "spearman", "tie_handling": "average", "nan_policy": "pairwise_complete"}
+    try:
+        from scipy.stats import spearmanr  # type: ignore
+        res = spearmanr(x, y, alternative="two-sided")
+        rho = np.around(float(res.correlation), 2) if res.correlation is not None else None
+        p = float(res.pvalue) if res.pvalue is not None else None
+        ci = _fisher_ci(rho if rho is not None else 0.0, n)
+        return {"rho": rho, "pvalue": p, "n": n, "ci95": ci, "engine": "scipy", "sided": "two-sided", "method": "spearman", "tie_handling": "average", "nan_policy": "pairwise_complete"}
+    except Exception:
+        rx = _rank_average(x); ry = _rank_average(y)
+        rx_m = rx - rx.mean(); ry_m = ry - ry.mean()
+        num = float((rx_m * ry_m).sum())
+        den = float(_np.sqrt((rx_m**2).sum() * (ry_m**2).sum()))
+        rho = np.around((num / den), 2) if den > 0 else 0.0
+        z = 0.5 * math.log((1 + rho) / (1 - rho)) if abs(rho) < 1 else float("inf")
+        se = 1.0 / math.sqrt(max(n - 3.0, 1.0))
+        zscore = z / se if se > 0 else float("inf")
+        try:
+            from math import erf, sqrt
+            def norm_cdf(t): return 0.5 * (1.0 + erf(t / sqrt(2.0)))
+            p = 2.0 * (1.0 - norm_cdf(abs(zscore)))
+        except Exception:
+            p = float("nan")
+        ci = _fisher_ci(rho, n)
+        return {"rho": float(rho), "pvalue": float(p), "n": n, "ci95": ci, "engine": "fallback", "sided": "two-sided", "method": "spearman", "tie_handling": "average", "nan_policy": "pairwise_complete"}
+
+def _partial_spearman_rank_resid(x, y, Z, ridge_alpha: float = 1e-6):
+    """
+    Partial Spearman via rank-residualization with ridge regularization.
+    - Rank x, y, Z (average ties)
+    - Regress rx ~ [1, RZ] and ry ~ [1, RZ] using ridge (works even if k >= n)
+    - Pearson corr(ex, ey)
+    Robust to missing values in Z:
+      * If listwise-complete n >= 3 → standard computation.
+      * Else: median-impute Z columns (on rows where x & y are finite), drop all-NaN columns.
+    Returns dict with rho, pvalue, n, ci95, controls_k and meta.
+    """
+    import numpy as _np, math
+
+    # ensure arrays
+    x = _np.asarray(x, dtype=float); y = _np.asarray(y, dtype=float)
+
+    # pairwise finite mask for x,y
+    mask_xy = _np.isfinite(x) & _np.isfinite(y)
+    x = x[mask_xy]; y = y[mask_xy]
+    if Z is not None and len(Z) > 0:
+        Z = _np.asarray(Z, dtype=float)
+        Z = Z[mask_xy]
+
+    n0 = int(x.size)
+    if n0 < 3:
+        return {"rho": None, "pvalue": None, "n": n0, "ci95": [None, None], "engine": None, "sided": "two-sided",
+                "method": "partial_spearman", "controls_k": int(Z.shape[1]) if isinstance(Z, _np.ndarray) else 0,
+                "tie_handling": "average", "nan_policy": "xy_pairwise"}
+
+    # no controls → reduce to Spearman
+    if Z is None or (isinstance(Z, _np.ndarray) and (Z.ndim != 2 or Z.shape[1] == 0)):
+        return _spearman_rho_p(x, y)
+
+    # listwise complete on controls if possible, else median-impute and drop all-NaN cols
+    mask_controls = _np.isfinite(Z).all(axis=1)
+    if int(mask_controls.sum()) >= 3:
+        x = x[mask_controls]; y = y[mask_controls]; Z_used = Z[mask_controls]
+        nan_policy_used = "listwise_complete"
+    else:
+        Z_used = Z.copy()
+        col_medians = _np.nanmedian(Z_used, axis=0)
+        keep_cols = _np.isfinite(col_medians)
+        if keep_cols.any():
+            Z_used = Z_used[:, keep_cols]
+            col_medians = col_medians[keep_cols]
+            inds = _np.where(~_np.isfinite(Z_used))
+            if inds[0].size > 0:
+                Z_used[inds] = _np.take(col_medians, inds[1])
+            nan_policy_used = "controls_median_impute_on_xy_finite"
+        else:
+            # nothing usable to control for → fallback to Spearman
+            return _spearman_rho_p(x, y)
+
+    n = int(x.size)
+    k = int(Z_used.shape[1]) if isinstance(Z_used, _np.ndarray) and Z_used.ndim == 2 else 0
+    if n < 3:
+        return {"rho": None, "pvalue": None, "n": n, "ci95": [None, None], "engine": None, "sided": "two-sided",
+                "method": "partial_spearman", "controls_k": k, "tie_handling": "average", "nan_policy": nan_policy_used}
+
+    # ranks
+    rx = _rank_average(x); ry = _rank_average(y)
+    if k > 0:
+        RZ = _np.column_stack([_rank_average(Z_used[:, j]) for j in range(k)])
+        # design with intercept
+        Xd = _np.column_stack([_np.ones(n), RZ])
+    else:
+        RZ = _np.empty((n, 0))
+        Xd = _np.ones((n, 1))
+
+    # ridge regression for residuals: beta = (Xd^T Xd + λI)^(-1) Xd^T r
+    def _ridge_resid(r, lam=ridge_alpha):
+        XtX = Xd.T @ Xd
+        I = _np.eye(XtX.shape[0], dtype=float)
+        try:
+            beta = _np.linalg.solve(XtX + lam * I, Xd.T @ r)
+        except _np.linalg.LinAlgError:
+            # fallback to pinv if matrix is too ill-conditioned
+            beta = _np.linalg.pinv(XtX + lam * I) @ (Xd.T @ r)
+        return r - Xd @ beta
+
+    ex = _ridge_resid(rx)
+    ey = _ridge_resid(ry)
+
+    # Pearson corr of residuals
+    ex_m = ex - ex.mean(); ey_m = ey - ey.mean()
+    num = float((ex_m * ey_m).sum())
+    den = float(_np.sqrt((ex_m**2).sum() * (ey_m**2).sum()))
+    r = (num / den) if den > 0 else 0.0
+
+    # Fisher z approx, df_eff ~ n - k - 3 but ridge stabilizes high-dim; clamp sensibly
+    df_eff = max(n - min(k, n-2) - 3, 1)
+    z = 0.5 * math.log((1 + r) / (1 - r)) if abs(r) < 1 else float("inf")
+    se = 1.0 / math.sqrt(df_eff)
+    zscore = z / se if se > 0 else float("inf")
+    try:
+        from math import erf, sqrt
+        def norm_cdf(t): return 0.5 * (1.0 + erf(t / sqrt(2.0)))
+        p = 2.0 * (1.0 - norm_cdf(abs(zscore)))
+    except Exception:
+        p = float("nan")
+    ci = _fisher_ci(float(r), n_eff=(df_eff + 3))
+
+    return {"rho": float(r), "pvalue": float(p), "n": int(n), "ci95": ci, "engine": "ridge",
+            "sided": "two-sided", "method": "partial_spearman", "controls_k": k, "tie_handling": "average",
+            "nan_policy": nan_policy_used}
+
+
+from typing import Dict, Any, Iterable
+
+def compute_associations_for_split(
+    fc_eval: Dict[str, Dict[str, float]],
+    pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    features_df: "pd.DataFrame"
+) -> Dict[str, Any]:
+    """
+    Compute Spearman and partial Spearman associations with minimized pandas overhead.
+    Uses pre-aligned numpy arrays and avoids repeated DataFrame reindexing and copying.
+    """
+    import numpy as _np
+
+    if isinstance(features_df, pd.DataFrame):
+        Xs = features_df.copy()
+        Xs.index = Xs.index.map(str)
+        idx_str = list(Xs.index)
+        features = list(Xs.columns)
+        F = Xs.to_numpy(dtype=float, copy=False)
+        feat_index = {f: j for j, f in enumerate(features)}
+        controls_by_feat = {f: [c for c in features if c != f] for f in features}
+    else:
+        Xs = None
+        idx_str = []
+        features = []
+        F = np.empty((0, 0))
+        feat_index = {}
+        controls_by_feat = {}
+
+    def _collect_fc_metrics_from_pred_eval(pe: Dict) -> set:
+        s = set()
+        for _predictor, pm_map in (pe or {}).items():
+            for _pred_metric, inner1 in (pm_map or {}).items():
+                s.update(map(str, (inner1 or {}).keys()))
+        return s
+
+    pred_fc_metrics = _collect_fc_metrics_from_pred_eval(pred_eval)
+    fc_eval_norm: Dict[str, Dict[str, float]] = {}
+    if fc_eval:
+        outer = set(map(str, fc_eval.keys()))
+        if len(outer & pred_fc_metrics) > 0:
+            for m, ts_map in fc_eval.items():
+                fc_eval_norm[str(m)] = {str(ts): float(val) for ts, val in (ts_map or {}).items()}
+        else:
+            tmp: Dict[str, Dict[str, float]] = {}
+            for ts, m_map in fc_eval.items():
+                for m, val in (m_map or {}).items():
+                    tmp.setdefault(str(m), {})[str(ts)] = float(val)
+            fc_eval_norm = tmp
+
+    assoc = {
+        "spearman": {"features_vs_fc_eval": {}, "pred_eval_vs_features": {}, "pred_eval_vs_fc_eval": {}},
+        "partial_spearman": {"features_vs_fc_eval": {}, "pred_eval_vs_features": {}, "pred_eval_vs_fc_eval": {}},
+        "meta": {
+            "sided": "two-sided",
+            "tie_handling": "average",
+            "nan_policy": {"spearman": "pairwise_complete", "partial_spearman": "listwise_complete"},
+            "fc_eval_shape": "metric-first (normalized)",
+        },
+    }
+
+    for fc_metric, ts_map in (fc_eval_norm or {}).items():
+        assoc["spearman"]["features_vs_fc_eval"].setdefault(fc_metric, {"features": {}})
+        assoc["partial_spearman"]["features_vs_fc_eval"].setdefault(fc_metric, {"features": {}})
+        x_map = {str(k): v for k, v in (ts_map or {}).items()}
+        x = _np.array([x_map.get(k) for k in idx_str], dtype=float) if idx_str else _np.array([], dtype=float)
+
+        for feat in features:
+            j = feat_index[feat]
+            y = F[:, j] if F.size else _np.array([], dtype=float)
+            res_s = _spearman_rho_p(x, y)
+            assoc["spearman"]["features_vs_fc_eval"][fc_metric]["features"][feat] = res_s
+
+            if F.size:
+                mask = np.ones(F.shape[1], dtype=bool); mask[j] = False
+                Z = F[:, mask]
+                ctrl_cols = controls_by_feat[feat]
+            else:
+                Z = None
+                ctrl_cols = []
+            res_p = _partial_spearman_rank_resid(x, y, Z)
+            res_p["controls"] = ctrl_cols
+            assoc["partial_spearman"]["features_vs_fc_eval"][fc_metric]["features"][feat] = res_p
+
+    for predictor, pm_map in (pred_eval or {}).items():
+        assoc["spearman"]["pred_eval_vs_features"].setdefault(predictor, {})
+        assoc["partial_spearman"]["pred_eval_vs_features"].setdefault(predictor, {})
+        for pred_metric, inner1 in (pm_map or {}).items():
+            for fc_metric, ts_map in (inner1 or {}).items():
+                x_map = {str(k): v for k, v in (ts_map or {}).items()}
+                x = (_np.array([x_map.get(k) for k in idx_str], dtype=float)
+                     if idx_str else _np.array(list(x_map.values()), dtype=float))
+                for feat in features:
+                    j = feat_index[feat]
+                    y = F[:, j] if F.size else _np.array([], dtype=float)
+                    res_s = _spearman_rho_p(x, y)
+                    assoc["spearman"]["pred_eval_vs_features"].setdefault(predictor, {})
+                    assoc["spearman"]["pred_eval_vs_features"][predictor].setdefault(feat, {})
+                    assoc["spearman"]["pred_eval_vs_features"][predictor][feat].setdefault(pred_metric, {})
+                    assoc["spearman"]["pred_eval_vs_features"][predictor][feat][pred_metric][fc_metric] = res_s
+
+                    if F.size:
+                        mask = np.ones(F.shape[1], dtype=bool); mask[j] = False
+                        Z = F[:, mask]
+                        ctrl_cols = controls_by_feat[feat]
+                    else:
+                        Z = None
+                        ctrl_cols = []
+                    res_p = _partial_spearman_rank_resid(x, y, Z)
+                    res_p["controls"] = ctrl_cols
+                    assoc["partial_spearman"]["pred_eval_vs_features"].setdefault(predictor, {})
+                    assoc["partial_spearman"]["pred_eval_vs_features"][predictor].setdefault(feat, {})
+                    assoc["partial_spearman"]["pred_eval_vs_features"][predictor][feat].setdefault(pred_metric, {})
+                    assoc["partial_spearman"]["pred_eval_vs_features"][predictor][feat][pred_metric][fc_metric] = res_p
+
+    idx_pos = {k: i for i, k in enumerate(idx_str)}
+    for predictor, pm_map in (pred_eval or {}).items():
+        assoc["spearman"]["pred_eval_vs_fc_eval"].setdefault(predictor, {})
+        assoc["partial_spearman"]["pred_eval_vs_fc_eval"].setdefault(predictor, {})
+        for pred_metric, inner1 in (pm_map or {}).items():
+            assoc["spearman"]["pred_eval_vs_fc_eval"][predictor].setdefault(pred_metric, {})
+            assoc["partial_spearman"]["pred_eval_vs_fc_eval"][predictor].setdefault(pred_metric, {})
+            for fc_metric, ts_map in (inner1 or {}).items():
+                x_map = {str(k): v for k, v in (ts_map or {}).items()}
+                y_map = {str(k): v for k, v in (fc_eval_norm.get(str(fc_metric), {}) or {}).items()}
+                ts_keys = sorted(set(x_map.keys()) | set(y_map.keys()))
+                x = np.array([x_map.get(k) for k in ts_keys], dtype=float)
+                y = np.array([y_map.get(k) for k in ts_keys], dtype=float)
+
+                res_s = _spearman_rho_p(x, y)
+                assoc["spearman"]["pred_eval_vs_fc_eval"][predictor][pred_metric][fc_metric] = res_s
+
+                if F.size and idx_pos:
+                    rows = [idx_pos.get(k) for k in ts_keys]
+                    rows = [r for r in rows if r is not None]
+                    if rows:
+                        Z = F[rows, :]
+                        ctrl_cols = list(features)
+                    else:
+                        Z = None
+                        ctrl_cols = []
+                else:
+                    Z = None
+                    ctrl_cols = []
+                res_p = _partial_spearman_rank_resid(x, y, Z)
+                res_p["controls"] = ctrl_cols
+                assoc["partial_spearman"]["pred_eval_vs_fc_eval"][predictor][pred_metric][fc_metric] = res_p
+
+    return assoc
+
+def _mannwhitney_two_sided(x1, x2):
+    import numpy as _np, math
+    x1 = _np.asarray(x1, dtype=float); x2 = _np.asarray(x2, dtype=float)
+    x1 = x1[_np.isfinite(x1)]; x2 = x2[_np.isfinite(x2)]
+    n1 = int(x1.size); n2 = int(x2.size)
+    if n1 < 1 or n2 < 1:
+        return {"U": None, "pvalue": None, "z": None, "continuity_correction": False, "n1": n1, "n2": n2}
+    try:
+        from scipy.stats import mannwhitneyu  # type: ignore
+        res = mannwhitneyu(x1, x2, alternative="two-sided", method="asymptotic")
+        U = float(res.statistic); p = float(res.pvalue)
+    except Exception:
+        allv = _np.concatenate([x1, x2])
+        ranks = _np.argsort(_np.argsort(allv)) + 1
+        R1 = ranks[:n1].sum()
+        U1 = R1 - n1*(n1+1)/2.0
+        U2 = n1*n2 - U1
+        U = float(min(U1, U2))
+        mu = n1*n2/2.0
+        sigma = math.sqrt(n1*n2*(n1+n2+1)/12.0) if n1>0 and n2>0 else float("nan")
+        if sigma and sigma>0:
+            z = (U - mu)/sigma
+            try:
+                from math import erf, sqrt
+                def norm_cdf(t): return 0.5*(1.0 + erf(t/sqrt(2.0)))
+                p = 2.0*(1.0 - norm_cdf(abs(z)))
+            except Exception:
+                p = float("nan")
+        else:
+            z = float("nan"); p = float("nan")
+        return {"U": U, "pvalue": float(p), "z": float(z), "continuity_correction": False, "n1": n1, "n2": n2}
+    mu = n1*n2/2.0
+    sigma = math.sqrt(n1*n2*(n1+n2+1)/12.0) if n1>0 and n2>0 else float("nan")
+    z = (U - mu)/sigma if sigma and sigma>0 else float("nan")
+    return {"U": float(U), "pvalue": float(p), "z": float(z), "continuity_correction": False, "n1": n1, "n2": n2}
+
+def compute_pred_eval_stat(*, pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, float]]]]) -> Dict[str, Any]:
+    """
+    Compare predictors via Mann–Whitney with reduced dict overhead.
+    """
+    import numpy as _np, math
+    predictors = list(pred_eval.keys())
+    out_stats: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+    for p1 in predictors:
+        out_stats.setdefault(p1, {})
+        for p2 in predictors:
+            if p1 == p2:
+                continue
+            out_stats[p1].setdefault(p2, {})
+            p1_map = pred_eval.get(p1) or {}
+            p2_map = pred_eval.get(p2) or {}
+            for pm_name, inner in p1_map.items():
+                out_stats[p1][p2].setdefault(pm_name, {})
+                inner2 = p2_map.get(pm_name) or {}
+                for fc_metric, map1 in inner.items():
+                    map2 = inner2.get(fc_metric) or {}
+                    keys = sorted(set(map1.keys()) & set(map2.keys()))
+                    if not keys:
+                        out_stats[p1][p2][pm_name][fc_metric] = {
+                            "n1": 0, "n2": 0,
+                            "descriptives": {"group1": {"median": None, "iqr": None},
+                                             "group2": {"median": None, "iqr": None}},
+                            "u_stat": None, "z_value": None, "pvalue": None,
+                            "pvalue_type": "asymptotic", "pvalue_sided": "two-sided",
+                            "continuity_correction": False, "effect_r": None,
+                            "alternative": "two-sided", "greater_is_better": None, "better_at_5pct": False,
+                        }
+                        continue
+                    x1 = _np.array([map1[k] for k in keys], dtype=float)
+                    x2 = _np.array([map2[k] for k in keys], dtype=float)
+                    res = _mannwhitney_two_sided(x1, x2)
+                    def _iqr(a):
+                        a = a[_np.isfinite(a)]
+                        return float(_np.percentile(a, 75) - float(_np.percentile(a, 25))) if a.size>0 else None
+                    med1 = float(_np.nanmedian(x1)) if _np.isfinite(x1).any() else None
+                    med2 = float(_np.nanmedian(x2)) if _np.isfinite(x2).any() else None
+                    iqr1 = _iqr(x1); iqr2 = _iqr(x2)
+                    n1 = res.get("n1") or int(_np.isfinite(x1).sum())
+                    n2 = res.get("n2") or int(_np.isfinite(x2).sum())
+                    z = res.get("z"); n_tot = max(n1+n2, 1)
+                    effect_r = (float(z)/math.sqrt(n_tot)) if isinstance(z, (int, float)) and n_tot>0 and not math.isnan(z) else None
+                    out_stats[p1][p2][pm_name][fc_metric] = {
+                        "n1": n1, "n2": n2,
+                        "descriptives": {
+                            "group1": {"median": med1, "iqr": iqr1},
+                            "group2": {"median": med2, "iqr": iqr2},
+                        },
+                        "u_stat": res.get("U"),
+                        "z_value": z,
+                        "pvalue": res.get("pvalue"),
+                        "pvalue_type": "asymptotic",
+                        "pvalue_sided": "two-sided",
+                        "continuity_correction": res.get("continuity_correction"),
+                        "effect_r": effect_r,
+                        "alternative": "two-sided",
+                        "greater_is_better": None,
+                        "better_at_5pct": (res.get("pvalue") is not None and res.get("pvalue") <= 0.05),
+                    }
+    return out_stats
+
+def _loc_flexible(df: pd.DataFrame, key: Any):
+    """
+    Flexible row selection that tries original key, str(key), and int(key) in this order.
+    Helpful when series labels are numeric but sometimes stringified.
+    """
+    try:
+        return df.loc[key]
+    except KeyError:
+        try:
+            return df.loc[str(key)]
+        except KeyError:
+            try:
+                return df.loc[int(key)]
+            except Exception as e:
+                raise
 
 def run_experiment(df: pd.DataFrame,
                    *,
@@ -518,19 +982,19 @@ def run_experiment(df: pd.DataFrame,
                    model_params: dict,
                    METRICS: Optional[Dict[str, Any]] = None,
                    PREDICTORS: Optional[Dict[str, Any]] = None,
-                   PRED_METRICS: Optional[Dict[str, Any]] = None,
+                   PREDICTOR_METRICS: Optional[Dict[str, Any]] = None,
                    exclude_predictors: Optional[Set[str]] = None) -> Dict[str, Any]:
     """
     Execute the full pipeline and return a structured dict.
-    If METRICS, PREDICTORS, or PRED_METRICS are not provided, use the imported registries.
-    The default exclusion is {"best_method"}.
+    The 'out' structure and keys remain exactly the same as before.
     """
     if exclude_predictors is None:
-        exclude_predictors = {"best_method"}
+        exclude_predictors = {"best_method"}  # {predictor for predictor in list(_resolve_registry(PREDICTORS, REG_PREDICTORS, "PREDICTORS").keys())[2:]}
 
-    METRICS = _resolve_registry(METRICS, REG_METRICS, "METRICS")
+    # default to QUAL_FC_METRICS to match downstream UI (e.g., Predictability)
+    METRICS = _resolve_registry(METRICS, FC_METRICS_SCORES, "FC_METRICS_SCORES")
     PREDICTORS = _resolve_registry(PREDICTORS, REG_PREDICTORS, "PREDICTORS")
-    PRED_METRICS = _resolve_registry(PRED_METRICS, REG_PRED_METRICS, "PRED_METRICS")
+    PREDICTOR_METRICS = _resolve_registry(PREDICTOR_METRICS, REG_PREDICTOR_METRICS, "PREDICTOR_METRICS")
 
     splits = make_splits(df, n=n, fc_horizon=fc_horizon, freq=freq)
 
@@ -546,10 +1010,9 @@ def run_experiment(df: pd.DataFrame,
         "splits": {}
     }
 
-    # compute fc, fc_eval, predictions, pred_eval, and best_method per split
     for count_split, (split_name, df_split) in enumerate(splits.items()):
         with timed(f"{split_name}: fc"):
-            fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)   # dict with string keys
+            fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)
         with timed(f"{split_name}: fc_eval"):
             fc_eval = evaluate_fc(df_split, fc, METRICS, fc_horizon)
         with timed(f"{split_name}: features"):
@@ -566,36 +1029,47 @@ def run_experiment(df: pd.DataFrame,
                 exclude=exclude_predictors,
             )
         with timed(f"{split_name}: pred_eval"):
-            pred_eval = evaluate_predictions(fc_eval, pred, PRED_METRICS)
+            pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
 
         with timed(f"{split_name}: best_method"):
-            # compute best predictor per time series and attach it to the split
             best_method = compute_best_method_for_split(
                 pred_eval=pred_eval,
-                PRED_METRICS=PRED_METRICS,
+                PREDICTOR_METRICS=PREDICTOR_METRICS,
                 METRICS=METRICS,
                 ts_names=df_split.columns,
             )
+        print('best_method', best_method)
+
+        pred_eval_stat = compute_pred_eval_stat(pred_eval=pred_eval)
+        assoc = compute_associations_for_split(
+            fc_eval=fc_eval,
+            pred_eval=pred_eval,
+            features_df=X,
+        )
 
         if count_split == 0:
             out["splits"][split_name] = {
                 "df": df_split,
                 "features": X,
-                "fc": fc,          # dict, keyed by series name (string)
+                "fc": fc,
                 "fc_eval": fc_eval,
                 "pred": pred,
                 "pred_eval": pred_eval,
                 "best_method": best_method,
+                "pred_eval_stat": pred_eval_stat,
+                "assoc": assoc,
+                "pred_eval_stat": pred_eval_stat,  # kept for absolute structural compatibility
             }
         else:
             out["splits"][split_name] = {
                 "df": df_split,
                 "features": X,
-                "fc": fc,          # dict, keyed by series name (string)
+                "fc": fc,
                 "fc_eval": fc_eval,
                 "pred": pred,
                 "pred_eval": pred_eval,
                 "best_method": best_method,
+                "assoc": assoc,
                 "nearest_ts_train": dict_nearest_ts
             }
 
@@ -609,17 +1083,19 @@ def run_experiment(df: pd.DataFrame,
     from afmo.helpers import find_nearest_series_euclidean
     dict_nearest_ts = {}
     with timed(f"nearest series test val"):
+        feat_val = out["splits"]["val"]["features"]
+        feat_test = out["splits"]["test"]["features"]
         for ts in out["splits"]["test"]["df"].columns:
-            x_ts = out["splits"]["test"]["features"].loc[ts]
+            # robust lookup: support original label and its string form
+            x_ts = _loc_flexible(feat_test, ts)
             dict_nearest_ts[str(ts)] = find_nearest_series_euclidean(
-                out["splits"]["val"]["features"],
+                feat_val,
                 x_ts,
                 k=len(out["splits"]["val"]["df"].columns),
             )
     out["splits"]["test"]["nearest_ts_val"] = dict_nearest_ts
 
     with timed(f"best_method_eval"):
-        # new: evaluate test best_method against nearest validation best_methods
         best_method_eval = compute_best_method_eval_for_test(
             nearest_ts_val_map=out["splits"]["test"]["nearest_ts_val"],
             best_method_test=out["splits"]["test"]["best_method"],
@@ -628,20 +1104,3 @@ def run_experiment(df: pd.DataFrame,
     out["splits"]["test"]["best_method_eval"] = best_method_eval
 
     return out
-
-# # quick smoke-test example
-# dict_res = run_experiment(df=pd.DataFrame(np.full((200, 3), 2)),
-#                           freq=52,
-#                           fc_horizon=12,
-#                           n=5,
-#                           model_name='AUTOARIMA',
-#                           model_params={})
-
-
-# # Example:
-# figs = plot_study_histograms(dict_res)
-# for name, fig in figs.items():
-#     fig.show()
-# for name, fig in make_quadrant_best_method_eval(dict_res).items():
-#     fig.show()
-#print("")
