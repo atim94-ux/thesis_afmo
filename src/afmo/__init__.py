@@ -25,8 +25,8 @@ session_from_json_bytes = import_session
 from .features import *
 
 # New extensibility points (opt‑in in the GUI/analysis)
-from .core.registry import FCMODELS, PREDICTORS, FEATURES, METRICS, register_feature, register_metric
+from .core.registry import FC_MODELS, PREDICTORS, FEATURES, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, register_feature, register_fc_metric_score, register_fc_metric_predictability, register_fc_metric_effectiveness
 from .features import compute_features, coefficient_of_variation
-from .eval_metrics import compute_metrics, smape
+from .fc_metrics_predictability import compute_metrics, smape
 # Ensure evaluators are registered on import
 #from . import eval_models as _afmo_evaluators  # noqa: F401

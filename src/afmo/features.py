@@ -148,17 +148,12 @@ adf_pvalue.interpret = _interpret_adf
 # BDS p-value
 def _bds_pvalue(y: pd.Series, max_dim: int = 2) -> Optional[float]:
     s = _as_clean_series(y)
-    if len(s) < 50:
+    if len(s) < 2:
         return None
     try:
-        res = bds(s, max_dim=max_dim)
-        # statsmodels returns a result with arrays if multiple dims;
-        p = getattr(res, "pvalue", None)
-        if p is None:
-            return None
-        if np.ndim(p) == 0:
-            return float(p)
-        return float(p[-1])
+        x = np.asarray(s, dtype=float)
+        stat, pvals = bds(x)
+        return float(pvals)
     except Exception:
         return None
 def _interpret_bds(value):
