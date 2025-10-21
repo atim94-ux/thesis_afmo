@@ -7,29 +7,24 @@ from typing import Optional, Tuple, Dict, Any
 
 def load_dataframe_multi(file) -> pd.DataFrame:
     """
-    Robust loader for time series tabular data.
+    Robust loader for tabular time series data.
 
-    Expected shape:
-      - First column: datetime-like (timestamp / date)
-      - Remaining columns: numeric series (multiple allowed)
-
-    Supported formats:
-      - CSV (auto-detects separator among [",",";","	","|"], tries decimal "." then ",")
-      - Excel .xlsx/.xls
-
-    Returns a DataFrame indexed by the parsed datetime column, sorted ascending,
-    with numeric dtype coerced for all series columns.
+    Behavior change:
+      - First column is parsed to datetime ONLY if it truly looks like dates.
+        If the column is numeric, it stays numeric.
     """
-    import pandas as pd
-    import numpy as np
+    import io
     import os
+    import numpy as np
+    import pandas as pd
+    from pandas.api.types import is_numeric_dtype
 
     # Detect filename to decide Excel vs CSV
     name = getattr(file, "name", "")
     is_excel = isinstance(name, str) and name.lower().endswith((".xlsx", ".xls"))
 
     def _as_io(f):
-        # Ensure we can seek; Streamlit uploads are file-like
+        # Ensure we can seek (Streamlit uploads are file-like)
         try:
             f.seek(0)
             return f
@@ -37,29 +32,26 @@ def load_dataframe_multi(file) -> pd.DataFrame:
             return io.BytesIO(f.read())
 
     def _try_read_csv(f):
-        # Try python engine with sep=None (sniff)
         f = _as_io(f)
         try:
-            df = pd.read_csv(f, sep=None, engine="python")  # read CSV file
+            df = pd.read_csv(f, sep=None, engine="python")
             if df.shape[1] >= 2:
                 return df
         except Exception:
             pass
-        # Try common seps and decimal variants
-        seps = [",", ";", "	", "|"]
+        seps = [",", ";", "\t", "|"]
         decimals = [".", ","]
         for sep in seps:
             for dec in decimals:
                 f = _as_io(file)
                 try:
-                    df = pd.read_csv(f, sep=sep, decimal=dec)  # read CSV file
+                    df = pd.read_csv(f, sep=sep, decimal=dec)
                     if df.shape[1] >= 2:
                         return df
                 except Exception:
                     continue
-        # Last resort: read with default
         f = _as_io(file)
-        return pd.read_csv(f)  # read CSV file
+        return pd.read_csv(f)
 
     if is_excel:
         f = _as_io(file)
@@ -68,33 +60,63 @@ def load_dataframe_multi(file) -> pd.DataFrame:
         df = _try_read_csv(file)
 
     if df.shape[1] < 2:
-        raise ValueError("Data must have at least two columns: a datetime column + one or more series columns.")
+        raise ValueError(
+            "Data must have at least two columns: an index-like column + one or more series columns."
+        )
 
     date_col = df.columns[0]
     value_cols = list(df.columns[1:])
 
-    # Parse datetime (supports many formats)
-    df[date_col] = pd.to_datetime(df[date_col], errors="coerce", infer_datetime_format=True)
-    df = df.dropna(subset=[date_col])
+    # --- Decide if first column is a date-like column ---
+    col0 = df[date_col]
 
-    # Coerce numeric series
+    def _looks_like_dates(series: pd.Series, sample=500, min_ok_ratio=0.8, min_non_na=5, min_unique=3) -> bool:
+        # Only try to parse strings/objects; numeric stays numeric by default
+        if is_numeric_dtype(series):
+            return False
+        # sample to keep it cheap
+        s = series.dropna().astype(str)
+        if s.empty:
+            return False
+        s = s.head(sample)
+        parsed = pd.to_datetime(s, errors="coerce", infer_datetime_format=True)
+        ok_ratio = parsed.notna().mean()
+        # also require enough non-NaTs and some variability
+        return (ok_ratio >= min_ok_ratio) and (parsed.notna().sum() >= min_non_na) and (parsed.nunique() >= min_unique)
+
+    is_date = _looks_like_dates(col0)
+
+    if is_date:
+        # Parse datetime and drop rows where parsing failed
+        df[date_col] = pd.to_datetime(df[date_col], errors="coerce", infer_datetime_format=True)
+        df = df.dropna(subset=[date_col])
+    else:
+        # Keep numeric (or string) as-is; if it's numeric-like strings, coerce to numeric
+        if not is_numeric_dtype(df[date_col]):
+            maybe_num = pd.to_numeric(df[date_col], errors="ignore")
+            df[date_col] = maybe_num
+
+    # Coerce numeric series columns
     for c in value_cols:
         df[c] = pd.to_numeric(df[c], errors="coerce")
 
-    # Set index & sort
+    # Set index & sort (works for datetime, numeric, or string)
     df = df.set_index(date_col).sort_index()
 
-    # Drop completely empty columns
+    # Drop completely empty value columns
     keep = [c for c in value_cols if df[c].notna().any()]
     if not keep:
-        raise ValueError("No valid numeric series columns found after parsing. "
-                         "Check delimiters and decimal separators; we tried ',', ';', tab, and '|' with decimals '.' and ','.")
+        raise ValueError(
+            "No valid numeric series columns found after parsing. "
+            "Check separators and decimals (we tried ',', ';', tab, '|' with '.' and ',')."
+        )
     df = df[keep]
 
-    # Remove duplicate timestamps by keeping the last occurrence
+    # Remove duplicate index entries by keeping the last occurrence
     df = df[~df.index.duplicated(keep="last")]
 
     return df
+
 
 
 def to_csv_bytes(df: pd.DataFrame) -> bytes:

@@ -7,3 +7,7 @@ pmdarima
 python-dateutil
 pytest
 pytest-cov
+seaborn>=0.13.0
+sklearn
+tslearn
+matplotlib>=3.7.0

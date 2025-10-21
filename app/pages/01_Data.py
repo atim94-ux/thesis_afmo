@@ -1,6 +1,7 @@
 """Utilities for AFMo (app/pages/01_Data.py)"""
 import _bootstrap  # ensure src/ is on sys.path if not installed
 import streamlit as st
+import numpy as np
 import pandas as pd
 from typing import Optional
 from utils.state_utils import ensure_state, get_current_dataframe
@@ -10,6 +11,7 @@ from afmo.features import get_feature_values
 from utils.theme_utils import theme_header
 ensure_state()
 theme_header("Data", key="hdr_import")
+st.session_state["_active_page"] = "Data"
 
 # --- Quick actions for AFMo/examples ---
 from pathlib import Path as _Path
@@ -136,9 +138,13 @@ with left:
                 st.session_state.active_col = df.columns[0]
             if infer_freq and df is not None and getattr(df, "index", None) is not None:
                 try:
-                    st.session_state.freq = pd.infer_freq(df.index)
+                    freq = pd.infer_freq(df.index)
                 except Exception:
-                    st.session_state.freq = None
+                    freq = 1
+                if not freq:
+                    st.session_state.freq = 1
+                else:
+                    st.session_state.freq = freq
             if df is not None and not df.empty:
                 st.caption(
                     f"✅ Loaded data: {len(df)} rows × {len(df.columns)} series. "
