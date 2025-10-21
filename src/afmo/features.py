@@ -8,7 +8,7 @@ The *feature registry* (``FEATURES``) lives in :mod:`afmo.core.registry`.
 Example
 -------
 >>> import pandas as pd
->>> from afmo.features import compute_features
+>>> from afmo.features import compute_featuresweighted_permutation_entropy
 >>> s = pd.Series([1.0, 2.0, 3.0])
 >>> out = compute_features(s)
 >>> isinstance(out, dict)
@@ -21,7 +21,11 @@ import numpy as np
 import pandas as pd
 
 import warnings
+
+from scipy.stats import linregress
 from statsmodels.tools.sm_exceptions import InterpolationWarning
+
+from .helpers import calculate_seasonal_strength, infer_period, calculate_trend_strength
 
 warnings.filterwarnings("ignore", category=InterpolationWarning,message=r".*The test statistic is outside of the range of p-values available in the*")
 
@@ -408,3 +412,69 @@ def weighted_permutation_entropy(y: pd.Series) -> Optional[float]:
 weighted_permutation_entropy.name = "Weighted Permutation Entropy"
 weighted_permutation_entropy.note = "0 = predictable, 1 = highly complex/random."
 weighted_permutation_entropy.interpret = _interpret_wpe
+
+
+# MetaLearning Feature Priorities:
+
+# Priority 1
+# Trend Strength (Medium Complexity)
+@register
+def trend_strength(y: pd.Series) -> Optional[float]:
+    try:
+        s = _as_clean_series(y)
+        period = infer_period(y)
+        if len(s) < 2 * period:
+            if len(s) < 2:
+                return 0.0
+            slope, _, r_value, _, _ = linregress(x=np.arange(len(s)), y=s.values)
+            return abs(r_value ** 2)  # r-squared as trend strength
+        return calculate_trend_strength(s, period)
+
+    except Exception:
+        return None
+
+
+trend_strength.name = "Trend Strength"
+trend_strength.note = "0 = no trend, 1 = strong trend."
+trend_strength.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("No trend" if v < 0.1 else "Weak trend" if v < 0.4 else "Moderate trend" if v < 0.7 else "Strong trend")
+)
+
+
+# Seasonal Strength (Medium Complexity)
+@register
+def seasonal_strength(y: pd.Series) -> Optional[float]:
+    try:
+        s = _as_clean_series(y)
+        period = infer_period(s)
+
+        return calculate_seasonal_strength(s, period)
+    except Exception:
+        return None
+
+
+seasonal_strength.name = "Seasonal Strength"
+seasonal_strength.note = "0 = no seasonality, 1 = strong seasonality."
+seasonal_strength.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    (
+        "No seasonality" if v < 0.1 else "Weak seasonality" if v < 0.4 else "Moderate seasonality" if v < 0.7 else "Strong seasonality")
+)
+
+# ACF Lag 1 (Low Complexity)
+# Series Length (Very Low Complexity)
+
+# Priority 2
+# Skewness (Very Low Complexity)
+# Kurtosis (Very Low Complexity)
+# Differencing ACF1 (Low Complexity)
+
+# Priority 3
+# Stability (Low Complexity)
+# Lumpiness (Low Complexity)
+# ACF Lag 5 (Sum of Squares) (Low Complexity)
+# PACF Lag 5 (Sum of Squares) (Low Complexity)
+
+# Priority 4
+# Spikiness (Medium to High Complexity)

@@ -196,6 +196,31 @@ def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
     except Exception:
         return None
 
+def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
+    """
+    Calculate trend strength [0, 1] using STL decomposition.
+    STL trend-strength heuristic per Hyndman: strength near 1 implies strong trend
+    Returns None if m <= 1 or insufficient data.
+    """
+    try:
+        if m<= 1 or len(y) < 2 * m:
+            return None
+
+        stl = STL(y, period=m, robust=True).fit()
+        resid = stl.resid
+        trend_plus_resid = stl.trend + resid
+
+        var_resid = float(np.var(resid))
+        var_total = float(np.var(trend_plus_resid))
+
+        if var_total < 1e-10:
+            return 1.0 # perfect trend (no residual variance)
+
+        strength = max(0.0, 1.0 - var_resid / var_total)
+        return float(strength)
+    except Exception:
+        return None
+
 
 def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
                    max_d: int = 2, max_D: int = 1,
@@ -295,5 +320,46 @@ def freq_to_periods_per_year(freq, *, days=365.0, bdays=260.0) -> int:
 
     return max(1, int(round(per_year / float(n))))
 
+def infer_period(y: pd.Series, max_lag: int = 60) -> int:
+    """
+    Estimates the dominant seasonal period (m) of a time series.
 
+    Strategy:
+    1. Attempts to read the period from the Pandas index frequency string (fast and reliable).
+    2. If that fails, analyzes the autocorrelation function (ACF) of
+         the time series values to find the most dominant seasonal peak.
+    3. Returns 12 as a default fallback if no clear period is found.
+    """
+    if hasattr(y, "index") and hasattr(y.index, "freqstr") and y.index.freqstr:
+        try:
+            return freq_to_periods_per_year(y.index.freqstr)
+        except (ValueError, TypeError):
+            pass
 
+    s = _clean_series(y)
+    n = len(s)
+
+    if n < 3:
+        return 12
+
+    calc_lags = min(max_lag, n // 2)
+    if calc_lags < 2:
+        return 12
+
+    try:
+        autocorr = acf(s, nlags=calc_lags, fft=True)
+
+        peaks = []
+        for i in range(2, len(autocorr) - 1):
+            if autocorr[i] > autocorr[i - 1] and autocorr[i] > autocorr[i + 1]:
+                peaks.append((i, autocorr[i]))
+
+        if peaks:
+            best_period, best_corr = max(peaks, key=lambda item: item[1])
+            if best_corr > 0.25:
+                return int(best_period)
+
+    except Exception:
+        pass
+
+    return 12
