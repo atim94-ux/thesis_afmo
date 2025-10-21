@@ -66,7 +66,8 @@ def run_evaluation_section():
         return
 
     # Persist active tab via radio
-    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Simulated CV", "Cl_KMeans_CV", "Cl_Hier_CV", "Cl_Density_CV", "AUTO"]
+    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Simulated CV", "Cl_KMeans_CV", "Cl_Hier_CV",
+                   "Cl_Density_CV", "Meta-Learning", "AUTO"]
     active_tab = st.radio(
         "View",
         tab_options,
@@ -154,7 +155,7 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"SimCV": dict_res})
         _render_eval_results(sel_models, "SimCV")
 
-        
+
     # --- Clustering KMeans CV
     if active_tab == "Cl_KMeans_CV":
         st.subheader("Feature-based KMeans Clustering based on cross-validated data set")
@@ -208,6 +209,18 @@ def run_evaluation_section():
                 )
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClDensityCV": dict_res})
         _render_eval_results(sel_models, "ClDensityCV")
+
+    # --- Meta-Learning
+    if active_tab == "Meta-Learning":
+        st.subheader("Meta-Learning")
+        pre_trained_mode_string = "Load pretrained"
+        train_new_mode_string = "Train new"
+        ml_mode = st.radio("Mode", [pre_trained_mode_string, train_new_mode_string], horizontal=True, key="ml_mode")
+
+        if ml_mode != pre_trained_mode_string:
+            st.info("Training a new meta-learning model is not yet implemented.")
+        else:
+            st.info("Loading a pretrained meta-learning model is not yet implemented.")
 
     # --- AUTO (BestMethod)
     if active_tab == "AUTO":
