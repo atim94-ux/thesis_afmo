@@ -1,3 +1,5 @@
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 import re
@@ -162,24 +164,37 @@ def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_thresho
         except:
             acf_seasonal = False
 
-    # STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
-    stl_strength_ok = False
+    strength = calculate_seasonal_strength(y, m)
+
+    stl_strength_ok = strength is not None and strength >= strength_threshold
+
+    print('TEST SEAS', bool(acf_seasonal or stl_strength_ok), acf_seasonal, stl_strength_ok)
+
+    return bool(acf_seasonal or stl_strength_ok)
+
+def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
+    """
+    Calculate seasonal strength [0, 1] using STL decomposition.
+    STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
+    Returns None if m <= 1 or insufficient data.
+    """
     try:
+        # STL needs at least two full seasons
+        if m<= 1 or len(y) < m * 2:
+            return None
+
         stl = STL(y, period=m, robust=True).fit()
         resid = pd.Series(stl.resid)
         seas_plus_resid = pd.Series(stl.seasonal) + resid
         var_resid = float(np.var(resid, ddof=1))
         var_total = float(np.var(seas_plus_resid, ddof=1))
-        if var_total > 0:
-            strength = max(0.0, 1.0 - var_resid / var_total)
-            stl_strength_ok = strength >= strength_threshold
+        if var_total < 1e-10:
+            return 1.0 # perfect seasonality (no residual variance)
+
+        strength = max(0.0, 1.0 - var_resid / var_total)
+        return strength
     except Exception:
-        # If STL fails, we rely solely on the ACF check
-        stl_strength_ok = False
-
-    print('TEST SEAS', bool(acf_seasonal or stl_strength_ok), acf_seasonal, stl_strength_ok)
-
-    return bool(acf_seasonal or stl_strength_ok)
+        return None
 
 
 def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
