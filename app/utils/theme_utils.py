@@ -27,8 +27,6 @@ def theme_header(title: str, key: str, right_extra: Optional[Callable[[], None]]
                 right_extra()
             except Exception:
                 pass
-    # # Sticky evaluation state on every page render
-    # _stick_eval_state()
 
     # Apply app CSS only if explicitly enabled
     if st.session_state.get("use_app_theme", True):
@@ -185,7 +183,6 @@ def _apply_loaded_session(file) -> str:
         for k, v in sel_meta.items():
             st.session_state[k] = v
 
-    
     # UI theme
     ui_meta = meta.get("ui", {}) if isinstance(meta, dict) else {}
     if isinstance(ui_meta, dict):
@@ -202,7 +199,7 @@ def _apply_loaded_session(file) -> str:
     return "Session loaded. Data, settings, forecasts, evaluation results, selections, UI theme, and UI state restored. Models were not saved and must be refit if needed."
 
 
-# ------------------- Header (Theme + Session) -------------------
+# Header (Theme + Session)
 
 def session_controls(compact: bool = True, key_prefix: str = "") -> None:
     """ session_controls"""
@@ -215,7 +212,7 @@ def session_controls(compact: bool = True, key_prefix: str = "") -> None:
         _render_session_buttons(key_prefix=key_prefix)
 
 def _render_session_buttons(key_prefix: str = "") -> None:
-    """ _render_session_buttons"""
+    """_render_session_buttons"""
     col_a, col_b = st.columns([1, 1])
     with col_a:
         try:
@@ -240,7 +237,6 @@ def _render_session_buttons(key_prefix: str = "") -> None:
         if up is not None:
             msg = _apply_loaded_session(up)
             st.success(msg)
-        # Quick load/save from examples
         
     with st.expander("📁 AFMo/examples"):
         try:
@@ -266,19 +262,3 @@ def _render_session_buttons(key_prefix: str = "") -> None:
                 st.success(f"Saved to {outp}")
             except Exception as e:
                 st.error(f"Failed to save: {e}")
-
-# # -------- Sticky Evaluation across page switches --------
-# def _stick_eval_state():
-#     """Keep evaluation results visible across reruns/page switches.
-#     Stores a backup when present; restores when missing but backup exists."""
-#     ss = st.session_state
-#     keys = ["eval_runs", "eval_details", "summary_test_errors", "summary_n_windows", "summary_w_len", "test_windows", "fc_horizon", "auto_results_rows", "auto_summary_rows", "auto_chosen_map", "auto_chosen_neighbors", "auto_chosen_scores", "auto_test_summary_rows", "auto_val_neighbors_map", "auto_ddf_t_rows", "auto_ddf_v_rows", "auto_details_rows_test", "auto_details_rows_val", "analysis_test_summary_rows", "analysis_neighbor_pred_rows", "analysis_val_pred_rows", "analysis_val_details_rows", "analysis_val_neighbors_map", "analysis_method_estimates", "analysis_chosen_map", "analysis_chosen_scores", "analysis_config"]
-#     # detect presence
-#     present = any((k in ss) and (ss.get(k) not in (None, {}, [])) for k in keys)
-#     if present:
-#         ss["__eval_backup"] = {k: ss.get(k) for k in keys if k in ss}
-#     else:
-#         if "__eval_backup" in ss and isinstance(ss["__eval_backup"], dict):
-#             for k, v in ss["__eval_backup"].items():
-#                 if (k not in ss) or (ss.get(k) in (None, {}, [])):
-#                     ss[k] = v

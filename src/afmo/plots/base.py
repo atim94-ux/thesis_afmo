@@ -26,7 +26,6 @@ class PlotArtifact:
             try:
                 return self.fig.to_image(format="png", scale=2)
             except Exception as e:
-                print(type(self.fig), self.fig)
                 raise RuntimeError("Plotly export failed.", self.fig) from e
 
     def to_pdf(self) -> bytes:

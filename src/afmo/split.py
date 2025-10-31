@@ -8,18 +8,9 @@ def split_windows(
     n: int,
     fc_horizon: int,
     pct: float = 0.80,
-    sep: str = "__win_",
+    sep: str = "_",
 ) -> pd.DataFrame:
-    """
-    Build overlapping windows with stride=1 so that the effective window length
-    (L - H) is approximately pct * T, where T is the series length and H is the
-    forecast horizon. Window length is set to:
-        L = clip(H + round(pct * T), min=H+1, max=T)
 
-    The number of possible windows with stride=1 is max_n = T - L + 1.
-    The parameter `n` acts as an upper bound; the function builds min(n, max_n) windows.
-    Returns a DataFrame of shape (L, n_eff * df.shape[1]) or empty if infeasible.
-    """
     if n <= 0:
         raise ValueError("`n` must be >= 1.")
     if fc_horizon < 0:
@@ -31,30 +22,24 @@ def split_windows(
 
     H = int(fc_horizon)
     if T <= H:
-        # Not enough rows to include at least H+1 observations
         return pd.DataFrame()
 
-    # Target effective length: (L - H) ≈ pct * T
     L_target = H + int(round(pct * T))
-    # Enforce valid bounds for L
     L = max(H + 1, min(T, L_target))
 
-    # Number of stride-1 windows that fit
     max_n = max(1, T - L + 1)
     n_eff = min(int(n), max_n)
 
     blocks = []
     for i in range(n_eff):
         start = i
-        end = start + L  # last window ends exactly at T
+        end = start + L
         win = df.iloc[start:end].reset_index(drop=True).copy()
 
-        # Fill missing values and drop columns that are entirely NaN
         win = win.ffill().bfill()
         win = win.loc[:, ~win.isna().all(axis=0)]
 
-        # Tag columns by window id
-        win = win.add_suffix(f"{sep}{i}")
+        win = win.add_suffix(f"{sep}{i+1}")
         blocks.append(win)
 
     if not blocks:
@@ -112,18 +97,12 @@ def split_df_train_val_test(
         if cut_tr   >= ts_length:
             df_train = pd.concat([df_train, last_window(df.iloc[:cut_tr],   ts_length)], axis=1, ignore_index=True)
 
-    # # Drop columns with too few non-zero entries
-    # def drop_sparse_cols(dfx):
-    #     keep = (dfx != 0).sum(axis=0) >= min_nonzero
-    #     return dfx.loc[:, keep]
-
-    # df_train = drop_sparse_cols(df_train)
-    # df_val   = drop_sparse_cols(df_val)
-    # df_test  = drop_sparse_cols(df_test)
-
     # Ensure all three have consistent row counts and contain no NaNs
     assert len(df_train) == len(df_val) == len(df_test) == ts_length, "Row lengths mismatch."
     assert not df_train.isna().any().any() and not df_val.isna().any().any() and not df_test.isna().any().any(), "NaNs present."
+
+    for dfx in (df_train, df_val, df_test):
+        dfx.columns = [f"ts{i+1}" for i in range(dfx.shape[1])]
 
     return df_train, df_val, df_test
 

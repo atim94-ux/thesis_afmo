@@ -1,11 +1,9 @@
 
 """
-plot_utils.py — robust figure builder/renderer for Evaluation page histograms.
-
-No Streamlit calls at import time.
+plot_utils.py — figure builder/renderer for Evaluation page histograms.
 """
 from __future__ import annotations
-from typing import Any, Dict
+from typing import Any
 import streamlit as st
 
 # legacy nested builder

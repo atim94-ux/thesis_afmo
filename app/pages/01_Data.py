@@ -13,7 +13,7 @@ ensure_state()
 theme_header("Data", key="hdr_import")
 st.session_state["_active_page"] = "Data"
 
-# --- Quick actions for AFMo/examples ---
+# Quick actions for AFMo/examples
 from pathlib import Path as _Path
 _examples_dir = _Path(__file__).resolve().parents[2] / "examples"
 
@@ -52,7 +52,7 @@ with st.expander("📁 Quick access: AFMo/examples"):
             st.caption("Load data first to enable saving.")
 
 
-# --- Data page: Test Mode is disabled ---
+# Data page: Test Mode is disabled
 st.session_state.setdefault("test_mode", False)
 st.session_state.setdefault("data_train", None)
 st.session_state.setdefault("data_test", None)
@@ -66,13 +66,11 @@ with left:
     file = st.file_uploader("Upload CSV/Excel", type=["csv", "xlsx", "xls"])
     infer_freq = st.checkbox("Infer frequency automatically", value=True)
 
-    # Test Mode section removed on Data page
-
-    # 1) Toggle + horizon (h) are ALWAYS visible
+    # Toggle + horizon (h) are ALWAYS visible
     tm_col1, tm_col2 = st.columns([1, 1])
     # Test Mode UI removed on Data page per requirements.
 
-    # 3) Load data (if provided)
+    # Load data (if provided)
     if file is not None:
         try:
             df = load_dataframe_multi(file)
@@ -164,17 +162,6 @@ with right:
     if df_full is None:
         st.info("Please upload a CSV. Format: first column = datetime, remaining columns = time series.")
     else:
-        # if st.session_state.test_mode:
-        #     df_tr = st.session_state.data_train
-        #     df_te = st.session_state.data_test
-        #     st.success(
-        #         f"Test Mode ON — using training data for plots & features. "
-        #         f"Holdout h={st.session_state.fc_horizon}. "
-        #         f"Train rows: {0 if df_tr is None else len(df_tr)}; "
-        #         f"Test rows: {0 if df_te is None else len(df_te)}."
-        #     )
-        # else:
-        #     st.caption("Test Mode OFF — using full data.")
         st.subheader("Preview")
         if isinstance(df_use, pd.DataFrame) and not df_use.empty:
             _prev = df_use.tail(20).copy()

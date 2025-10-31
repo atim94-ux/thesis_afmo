@@ -1,5 +1,6 @@
 streamlit
 pandas
+lightgbm
 numpy
 plotly
 statsmodels
@@ -9,5 +10,6 @@ pytest
 pytest-cov
 seaborn>=0.13.0
 sklearn
+tsfresh
 tslearn
 matplotlib>=3.7.0
