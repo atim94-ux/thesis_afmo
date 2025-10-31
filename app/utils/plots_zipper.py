@@ -11,7 +11,7 @@ def _sanitize(s: str) -> str:
     return s[:120] if len(s) > 120 else s
 
 def install_capture_hooks() -> None:
-    """Idempotent capture for Matplotlib + Plotly figures."""
+    """Capture for Matplotlib + Plotly figures."""
     # reset per-run lists; keep built ZIP between runs until rebuilt
     st.session_state["__all_figs__"] = []
     st.session_state["__all_figs_labels__"] = []

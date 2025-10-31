@@ -13,7 +13,6 @@ from datetime import datetime
 from utils.state_utils import ensure_state
 from utils.theme_utils import theme_header
 
-
 ensure_state()
 theme_header("Accuracy of Forecasting Models (AFMo)", key="hdr_app")
 

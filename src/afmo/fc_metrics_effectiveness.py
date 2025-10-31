@@ -65,7 +65,7 @@ def ljb(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
         res = acorr_ljungbox(s, lags=[L], return_df=True)
         if np.isnan(res["lb_pvalue"].iloc[-1]):
             return 1
-        return float(res["lb_pvalue"].iloc[-1])  # position-based indexing into DataFrame
+        return float(res["lb_pvalue"].iloc[-1])
     except Exception:
         return 1
 ljb.greater_is_better = True
@@ -179,12 +179,7 @@ def compute_metric(name, y_true, y_pred, metrics: Optional[Iterable[str]] = None
         return {}
 
 def get_metric_values(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> dict:
-    """Compute **all registered time-series features** for a series.
-
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
+    """Compute **all registered metrics** of a forecast."""
     try:
         return compute_metrics(y_true, y_pred, **kwargs)
     except Exception:
@@ -192,12 +187,7 @@ def get_metric_values(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> dict:
         return {}
     
 def get_metric_value(name, y_true: pd.Series, y_pred: pd.Series, **kwargs) -> dict:
-    """Compute **all registered time-series features** for a series.
-
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
+    """Compute **registered metric** of a forecast."""
     try:
         return compute_metric(name, y_true, y_pred, **kwargs)
     except Exception:

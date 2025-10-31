@@ -9,6 +9,6 @@ from pages._subpages.evaluation_section import run_evaluation_section
 
 st.session_state["_active_page"] = "Forecast"
 
-# Render the two sections exactly like before (no new Streamlit pages created)
+# Render the two sections
 run_forecast_section()
 run_evaluation_section()

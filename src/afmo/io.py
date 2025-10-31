@@ -13,10 +13,7 @@ def load_dataframe_multi(file) -> pd.DataFrame:
       - First column is parsed to datetime ONLY if it truly looks like dates.
         If the column is numeric, it stays numeric.
     """
-    import io
     import os
-    import numpy as np
-    import pandas as pd
     from pandas.api.types import is_numeric_dtype
 
     # Detect filename to decide Excel vs CSV
@@ -67,7 +64,7 @@ def load_dataframe_multi(file) -> pd.DataFrame:
     date_col = df.columns[0]
     value_cols = list(df.columns[1:])
 
-    # --- Decide if first column is a date-like column ---
+    # Decide if first column is a date-like column
     col0 = df[date_col]
 
     def _looks_like_dates(series: pd.Series, sample=500, min_ok_ratio=0.8, min_non_na=5, min_unique=3) -> bool:
@@ -116,8 +113,6 @@ def load_dataframe_multi(file) -> pd.DataFrame:
     df = df[~df.index.duplicated(keep="last")]
 
     return df
-
-
 
 def to_csv_bytes(df: pd.DataFrame) -> bytes:
     buf = io.StringIO()

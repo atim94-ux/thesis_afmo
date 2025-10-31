@@ -12,7 +12,4 @@ python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements-locked/windows-py311.txt
 python -m pip install -e .[ui]
 
-# Quick sanity
-python -c "import pmdarima, numpy; print('OK', pmdarima.__version__, numpy.__version__)"
-
 streamlit run app/AFMo.py
