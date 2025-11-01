@@ -470,7 +470,7 @@ def extract_efficient_tsfresh_features(
 def fit_pca_feature_reducer(
     X: pd.DataFrame,
     var_keep: float = 0.95,
-    max_components: int = 22,
+    max_components: int = 3,
     scaler: Literal["robust", "standard"] = "robust",
     random_state: Optional[int] = 0,
     min_components: int = 3,

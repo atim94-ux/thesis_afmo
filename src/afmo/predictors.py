@@ -608,7 +608,7 @@ def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: 
     # clustering
     from tslearn.clustering import TimeSeriesKMeans
     # n_cluster_centers
-    n_clusters = max(int(len(X_train.index)/20), 4)
+    n_clusters = min(int(len(X_train.index)/3), 10)
     # maximum number of predicted values
     k = int(np.ceil(len(df_train.columns)*0.25))
     import warnings
@@ -619,24 +619,26 @@ def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: 
             module=r"^tslearn(\.|$)" 
         )
         # build the research using parameters # TODO this must be done once and shutted into model_params as well
-        model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean')
+        model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean', random_state=42)
         # fit research with the train data
         model.fit(X_train)
         # predict labels of new input time series data
         labels_train = model.predict(X_train)
         # put into df
-        df_cluster_train = pd.DataFrame(index=X_train.index, data=labels_train)
+        df_cluster_train = pd.DataFrame(index=X_train.index, data=labels_train, columns=["label"])
+        print('AAA ', df_cluster_train)
         # predict val labels
         labels_val = model.predict(pd.Series(dict_features_y, name="y").to_frame().T)
     # get train series of that cluster
     list_cluster_ts = df_cluster_train.index[df_cluster_train.iloc[:, 0].eq(int(np.asarray(labels_val).squeeze()))].tolist()
-    if len(list_cluster_ts) < 2:
+    if False: #len(list_cluster_ts) < 2:
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
         nearest_ts.name = y.name
         if list_cluster_ts[0] not in nearest_ts:
             nearest_ts.loc[list_cluster_ts[0]] = 0
     else:
         nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
+
     # fc results
     y_sets = []
     if fc_train is None:
@@ -678,7 +680,13 @@ def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: 
     if any(d.isna().any().any() for d in dict_res.values()):
         raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
-    return dict_res, {'nearest_ts': nearest_ts}
+    dict_info = {'nearest_ts': nearest_ts,
+                 'X': X_train,
+                 'x': x,
+                 'df_cluster_train': df_cluster_train,
+                 'df_cluster_val': df_cluster_train.loc[df_cluster_train.index[df_cluster_train.iloc[:, 0].eq(int(np.asarray(labels_val).squeeze()))]]}
+
+    return dict_res, dict_info
 cl_kmeans_cv.name = "ClKMeansCV"
 
 @register
@@ -749,7 +757,7 @@ def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: di
         df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
     if X_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train= prep_X(df_train.iloc[:-fc_horizon])
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train = prep_X(df_train.iloc[:-fc_horizon])
     from .helpers import prep_x
     x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
     # transform to dict
@@ -761,14 +769,13 @@ def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: di
     y_nonan = pd.Series(dict_features_y, name="y").to_frame().T.dropna(axis=1, how='all').copy()
     X_nonan = X_train.dropna(axis=1, how='all').dropna(axis=0, how='any')[y_nonan.columns].copy()
     # n_cluster_centers
-    n_clusters = max(int(len(X_train.index)/20), 4)
+    n_clusters = min(int(len(X_train.index)/3), 10)
     # number of predicted values
     k = int(np.ceil(len(df_train.columns)*0.25))
     # initiate research
     model = AgglomerativeClustering(n_clusters=n_clusters)
     # fit on train data
     labels_train = model.fit_predict(X_nonan)
-
     # store labels with explicit column name
     df_cluster_train = pd.DataFrame({"label": labels_train}, index=X_nonan.index)
 
@@ -783,7 +790,7 @@ def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: di
     # members of that cluster
     list_cluster_ts = df_cluster_train.index[df_cluster_train["label"].eq(labels_val)].tolist()
     # if too many ts in cluster, size down by simCV approach
-    if len(list_cluster_ts) < 2:
+    if False:#len(list_cluster_ts) < 2:
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
         nearest_ts.name = y.name
         if list_cluster_ts[0] not in nearest_ts:
@@ -832,8 +839,14 @@ def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: di
     if any(d.isna().any().any() for d in dict_res.values()):
         print('ZZZ preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
         raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
+    
+    dict_info = {'nearest_ts': nearest_ts,
+                 'X': X_train,
+                 'x': x,
+                 'df_cluster_train': df_cluster_train,
+                 'df_cluster_val': df_cluster_train.loc[df_cluster_train.index[df_cluster_train["label"].eq(labels_val)]]}
 
-    return dict_res, {'nearest_ts': nearest_ts}
+    return dict_res, dict_info
 cl_hier_cv.name = "ClHierCV"
 
 @register
@@ -913,7 +926,7 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
     from sklearn.cluster import DBSCAN
     from sklearn.metrics.pairwise import euclidean_distances
     # n_cluster_centers
-    n_clusters = max(int(len(X_train.index)/20), 4) # max(min(int(np.ceil(len(X_train.index)/3)), 10), 2)
+    n_clusters = min(int(len(X_train.index)/3), 10) # max(min(int(np.ceil(len(X_train.index)/3)), 10), 2)
     # number of predicted values
     k = int(np.ceil(len(df_train.columns)*0.25))
     # feature matrices without nans
@@ -944,8 +957,9 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
     eps_hi = float(np.quantile(kdist, 0.99))      # upper bound for search
 
     min_samples = ms
-    target = max(int(len(X_arr) / 20), 4)         # your n_clusters target
-    tolerance = 2
+    target = n_clusters         # your n_clusters target
+    tolerance_min = np.ceil(target*0.2)
+    tolerance_max = np.ceil(target*0.3)
     best = {"gap": float("inf"), "eps": eps, "min_samples": min_samples, "labels": None}
 
     for i in range(120):
@@ -954,35 +968,40 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
         labels = clustering.labels_
         # count clusters ignoring noise (-1)
         unique = np.unique(labels)
-        num_clusters = len(unique) # int(np.sum(unique != -1))
+        num_clusters = len(unique != -1) # int(np.sum(unique != -1))
 
         gap = abs(num_clusters - target)
         if gap < best["gap"]:
             best = {"gap": gap, "eps": eps, "min_samples": min_samples, "labels": labels}
 
-        # stopping rule: close enough to target
-        if gap <= tolerance and num_clusters > 1:
+        # stopping rule: close enough to target 
+        if (num_clusters - target) < tolerance_max and (num_clusters - target) > -tolerance_min and num_clusters > 1:
             break
 
-        # --- correct update direction ---
-        if num_clusters <= 1:
+        if num_clusters < 1:
             # too strict: expand neighborhood aggressively
-            eps = min(eps_hi, eps * 1.5)
+            eps = eps*0.7 # min(eps_hi, eps * 1.5)
             if i > 30 and min_samples > 2:
                 min_samples -= 1
         elif num_clusters < target:
             # not enough clusters: loosen a bit
-            eps = min(eps_hi, eps + (eps_hi - eps) * 0.25)
+            #eps = min(eps_hi, eps + (eps_hi - eps) * 0.25)
+            eps = eps*0.81
             if i > 60 and min_samples > 2:
                 min_samples -= 1
         else:
             # too many clusters: tighten
-            eps = max(eps_lo, eps - (eps - eps_lo) * 0.25)
+            # eps = max(eps_lo, eps - (eps - eps_lo) * 0.25)
+            eps = eps*1.2
             if i > 60:
                 min_samples += 1
 
     labels_train = best["labels"]
     df_cluster_train = pd.DataFrame(index=X_nonan.index, data=labels_train, columns=["label"])
+
+    for count, ts in enumerate(list(df_cluster_train.index)):
+        if df_cluster_train.at[ts, "label"] == -1:
+            df_cluster_train.at[ts, "label"] = -(count+1)
 
     # Assign y to the best matching cluster via nearest neighbor in X space
     y_vec = y_nonan.reindex(columns=X_nonan.columns).to_numpy(dtype=float)   # shape (1, d)
@@ -995,8 +1014,8 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
     nearest_ts = pd.Series(0.0, index=list_cluster_ts, name=y.name)
     nearest_ts = nearest_ts.drop(y.name, errors="ignore")
 
-    # if too many ts in cluster, size down by simCV approach
-    if len(list_cluster_ts) < 2:
+    # if too few ts in cluster, size down by simCV approach
+    if False: #len(list_cluster_ts) < 2:
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
         nearest_ts.name = y.name
         if list_cluster_ts[0] not in nearest_ts:
@@ -1046,7 +1065,13 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
         print('ZZZ preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
         raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
-    return dict_res, {'nearest_ts': nearest_ts}
+    dict_info = {'nearest_ts': nearest_ts,
+                 'X': X_train,
+                 'x': x,
+                 'df_cluster_train': df_cluster_train,
+                 'df_cluster_val': df_cluster_train.loc[df_cluster_train.index[df_cluster_train["label"].eq(labels_val)]]}
+
+    return dict_res, dict_info
 cl_density_cv.name = "ClDensityCV"
 
 @register
