@@ -177,6 +177,7 @@ def make_predictions(df_split: pd.DataFrame,
 
     pred: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dict_nearest_ts: Dict[str, Dict] = {}
+    dict_info_all: Dict[str, Dict] = {}
 
     for predictor_name in predictors_to_run:
         with timed(f"{split_name}: {predictor_name}: preds"):
@@ -200,9 +201,11 @@ def make_predictions(df_split: pd.DataFrame,
             for ts_name in df_split.columns:
                 if isinstance(dict_info, dict) and 'nearest_ts' in dict_info:
                     dict_nearest_ts[str(ts_name)] = dict_info['nearest_ts']
+                if isinstance(dict_info, dict) and 'X' in dict_info:
+                    dict_info_all[str(ts_name)] = dict_info
             pred[predictor_name] = per_ts
 
-    return pred, payload_path, dict_nearest_ts
+    return pred, payload_path, dict_nearest_ts, dict_info_all
 
 def evaluate_predictions(fc_eval: Dict[str, Dict[str, float]],
                          pred: Dict[str, Dict[str, Dict[str, Any]]],
@@ -1371,7 +1374,7 @@ def run_experiment_split(df: pd.DataFrame,
                 "fc_eval": fc_eval,
             }
     with timed(f"{split_name}: preds"):
-        pred, payload_path, dict_nearest_ts = make_predictions(
+        pred, payload_path, dict_nearest_ts, dict_info = make_predictions(
             df_split=df_split,
                 df_train=out["splits"]["train"]["df"],
                 X=out["splits"]["train"]["features"], #X,
@@ -1417,6 +1420,7 @@ def run_experiment_split(df: pd.DataFrame,
             "pred_eval_stat": pred_eval_stat,
             "assoc": assoc,
             "pred_eval_stat": pred_eval_stat,
+            "dict_info": dict_info
         }
     else:
         out["splits"][split_name] = {
@@ -1429,7 +1433,8 @@ def run_experiment_split(df: pd.DataFrame,
             "pred_eval": pred_eval,
             "best_method": best_method,
             "assoc": assoc,
-            "nearest_ts_train": dict_nearest_ts
+            "nearest_ts_train": dict_nearest_ts,
+            "dict_info": dict_info
         }
 
     if (model_params or {}).get("_simcv_cleanup"):
@@ -1535,7 +1540,7 @@ def run_experiment(df: pd.DataFrame,
                 "fc_eval": fc_eval,
             }
         with timed(f"{split_name}: preds"):
-            pred, payload_path, dict_nearest_ts = make_predictions(
+            pred, payload_path, dict_nearest_ts, dict_info = make_predictions(
                 df_split=df_split,
                 df_train=out["splits"]["train"]["df"],
                 X=out["splits"]["train"]["features"], #X,
@@ -1575,6 +1580,7 @@ def run_experiment(df: pd.DataFrame,
                 "best_method": best_method,
                 "pred_eval_stat": pred_eval_stat,
                 "assoc": assoc,
+                "dict_info": dict_info
             })
         else:
             out["splits"][split_name].update({
@@ -1582,7 +1588,8 @@ def run_experiment(df: pd.DataFrame,
                 "pred_eval": pred_eval,
                 "best_method": best_method,
                 "assoc": assoc,
-                "nearest_ts_train": dict_nearest_ts
+                "nearest_ts_train": dict_nearest_ts,
+                "dict_info": dict_info
             })
 
         if (model_params or {}).get("_simcv_cleanup"):
