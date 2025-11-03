@@ -752,7 +752,7 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
             y_sets.append((y_true, y_pred, y_train, y_low, y_high))
 
     # Evaluate metrics using the cached forecasts
-    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_F_SCORES.items()]
     dict_res = {}
     for name in names_fc_metric_scores:
         for y_true, y_pred, y_past, y_low, y_high in y_sets:
@@ -894,3 +894,64 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
 
     return dict_res_best, {}
 best_method.name = "BestMethod"
+
+
+@register
+def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, model_params: Optional[dict] = None,
+                            fc_horizon: Optional[int] = None,
+                            **kwargs):
+    """Meta-Learning (Pretrained): estimate metrics using a fitted regressor bundle.
+
+    Expects `model_path` to point to a pickle created by `train_meta_metric_model`.
+    The bundle must store per-metric estimators and the feature pipeline metadata.
+    """
+    import pickle
+    from pathlib import Path
+
+    final_model_path = model_path
+    if final_model_path is None and model_params:
+        final_model_path = (model_params.get("__meta__", {}) or {}).get("meta_model_path")
+
+    if not final_model_path:
+        return {}, {"error": "No meta-model path was provided or found in model_params."}
+
+    try:
+        with open(Path(final_model_path), "rb") as f:
+            models = pickle.load(f)
+    except FileNotFoundError:
+        return {}, {"error": f"Meta-model file not found at: {final_model_path}"}
+    except Exception as e:
+        return {}, {"error": f"Failed to load meta-model: {e}"}
+
+    # 3. Featurize the target series (Rest der Logik bleibt identisch)
+    feats = get_feature_values(y)
+    feature_df = pd.DataFrame([feats])
+
+    meta = models.get("__meta__", {})
+    feature_names = meta.get("feature_names", list(feature_df.columns))
+    scaler = meta.get("scaler", None)
+
+    # 3) Align columns and handle missing features
+    for col in feature_names:
+        if col not in feature_df.columns:
+            feature_df[col] = np.nan
+    feature_df = feature_df[feature_names].astype(float)
+    feature_df = feature_df.fillna(feature_df.mean(numeric_only=True))
+
+    if scaler is not None:
+        feature_df = pd.DataFrame(scaler.transform(feature_df), columns=feature_names)
+
+    # 4) Predict each registered metric
+    dict_res = {}
+    for metric_name in FC_METRICS_SCORES.keys():
+        pipeline = models.get(metric_name)
+        if pipeline is None:
+            continue
+        pred = float(pipeline.predict(feature_df)[0])
+        dfm = pd.DataFrame([[pred, np.nan, np.nan]], columns=["mean", "lower", "upper"])
+        dict_res[metric_name] = np.around(dfm, 4)
+
+    return dict_res, {"model_path": str(model_path)}
+
+
+meta_learning_regressor.name = "Meta-Learning (Pretrained)"

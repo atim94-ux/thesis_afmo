@@ -99,6 +99,23 @@ def _as_clean_series(y: pd.Series) -> pd.Series:
     s = pd.to_numeric(pd.Series(y).astype(float), errors="coerce").dropna()
     return s
 
+def get_feature_names_by_group(group: str) -> list[str]:
+    """
+    Collects the names of all registered features that belong to a specific group.
+    Features are assigned to a group by setting the '.group' attribute on the function object.
+
+    Args:
+        group: The name of the group to filter by (e.g., 'meta_learning').
+
+    Returns:
+        A list of feature names.
+    """
+    names = []
+    for name, func in FEATURES.items():
+        if hasattr(func, 'group') and func.group == group:
+            names.append(name)
+    return names
+
 
 # --------------------------------------------------------------------------------------
 # Built-in example feature (kept for documentation and tests)
@@ -436,6 +453,7 @@ def trend_strength(y: pd.Series) -> Optional[float]:
 
 trend_strength.name = "Trend Strength"
 trend_strength.note = "0 = no trend, 1 = strong trend."
+trend_strength.group = 'meta_learning'
 trend_strength.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("No trend" if v < 0.1 else "Weak trend" if v < 0.4 else "Moderate trend" if v < 0.7 else "Strong trend")
@@ -456,6 +474,7 @@ def seasonal_strength(y: pd.Series) -> Optional[float]:
 
 seasonal_strength.name = "Seasonal Strength"
 seasonal_strength.note = "0 = no seasonality, 1 = strong seasonality."
+seasonal_strength.group = 'meta_learning'
 seasonal_strength.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     (

@@ -215,7 +215,7 @@ def run_evaluation_section():
         st.subheader("Meta-Learning")
         pre_trained_mode_string = "Load pretrained"
         train_new_mode_string = "Train new"
-        ml_mode = st.radio("Mode", [pre_trained_mode_string, train_new_mode_string], horizontal=True, key="ml_mode")
+        ml_mode = st.radio("Mode", [train_new_mode_string, pre_trained_mode_string], horizontal=True, key="ml_mode")
 
         if ml_mode != pre_trained_mode_string:
             st.info("Training a new meta-learning model is not yet implemented.")
