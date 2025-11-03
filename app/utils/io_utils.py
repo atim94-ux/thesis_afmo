@@ -7,8 +7,40 @@ from __future__ import annotations
 import io
 from typing import Iterable, Union, List, Any
 import pandas as pd
+import streamlit as st
 
 FileLike = Union[str, bytes, io.BytesIO, io.BufferedReader, Any]
+
+# selected series list from Data page (fallback to single selection)
+def _get_selected_series_list(df: pd.DataFrame, fallback: str) -> list[str]:
+    sel = st.session_state.get('selected_cols', [])
+    if isinstance(sel, list) and len(sel) > 0:
+        return [c for c in sel if c in df.columns]
+    return [fallback]
+
+def infer_m_from_freq(freq, y_index=None, default=0):
+    """Map pandas freq alias ."""
+    if freq is None and y_index is not None:
+        try:
+            freq = pd.infer_freq(y_index)
+        except Exception:
+            freq = None
+
+    if not freq:
+        return default
+
+    f = str(freq).upper()
+    # common aliases
+    if f in {"A", "AS", "Y", "YS"}:   return 1
+    if f in {"Q", "QS"}:              return 4
+    if f in {"M", "MS"}:              return 12
+    if f.startswith("W"):             return 52           # "W", "W-MON", ...
+    if f in {"D"}:                    return 7            # weekly
+    if f in {"B"}:                    return 5            # weekday
+    if f in {"H"}:                    return 24           # dayly
+    if f in {"T", "MIN"}:             return 60           # hourly
+    if f in {"S"}:                    return 60           # minute
+    return default
 
 def _read_any(f: FileLike) -> pd.DataFrame:
     """Read CSV or Excel from various inputs. Tries sensible defaults (UTF-8, ; or , delimiter)."""

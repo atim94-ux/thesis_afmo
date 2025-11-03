@@ -16,39 +16,57 @@ from .core.registry import FC_METRICS_SCORES
 from .core.registry import FEATURES
 from afmo.features import get_feature_values
 from afmo.fc_metrics_scores import get_metric_value
-from afmo.fc_models import get_fcmodel_values
+from afmo.fc_models import get_fc_result, get_fc_results
 from afmo.split import split_windows
 from afmo.helpers import find_nearest_series_euclidean
 
-def compute_preds(name, **kwargs):
-    """Compute features for a single series and return a dict.
+import os
+os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
-    Parameters
-    ----------
-    y : pd.Series
-        The *univariate* time series.
-    features : list[str] | None
-        Optional subset of feature names to compute. If ``None``, **all**
-        registered features are computed.
-
-    Returns
-    -------
-    dict
-        Mapping from feature name to value (or ``None`` if not defined).
-    """
+def compute_pred(name, **kwargs):
     func = PREDICTORS.get(name)
     try:
         return func(**kwargs)
     except Exception:
         return {}, {}
 
-def get_pred_values(name, **kwargs):
-    """Compute **all registered time-series features** for a series.
+def get_pred_value(name, **kwargs):
+    try:
+        return compute_pred(name, **kwargs)
+    except Exception:
+        # Very defensive fallback: empty dict on failure
+        return {}, {}
 
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
+from joblib import Parallel, delayed
+def compute_preds(name, **kwargs):
+    try:
+        Y = kwargs["Y"]
+    except KeyError:
+        raise TypeError("func() missing required keyword argument: 'Y'")
+
+    func = PREDICTORS.get(name)
+
+    def _safe_call(col):
+        try:
+            out = func(y=Y[col], **kwargs)
+            if out is None or not isinstance(out, (tuple, list)) or len(out) != 2:
+                return str(col), np.nan, np.nan
+            a, b = out
+            return str(col), a, b
+        except Exception:
+            return str(col), np.nan, np.nan
+
+    try:
+        res = Parallel(n_jobs=-1)(delayed(_safe_call)(col) for col in Y.columns)
+    except Exception:
+        # Fallback
+        res = [_safe_call(col) for col in Y.columns]
+
+    A = {col: a for col, a, _ in res}
+    B = {col: b for col, _, b in res}
+    return A, B
+
+def get_pred_values(name, **kwargs):
     try:
         return compute_preds(name, **kwargs)
     except Exception:
@@ -56,54 +74,289 @@ def get_pred_values(name, **kwargs):
         return {}, {}
 
 @register
-def insample(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, **kwargs):
-    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+def insample(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, fc_train=None, **kwargs):
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
     dict_res = {}
-    # do forecast
+
+    # Split model_params into meta (payload etc.) and user (real hyperparams)
+    meta = (model_params or {}).get("__meta__", {})
+    user = (model_params or {}).get("__user__", model_params or {})
+    # Load side-channel payload (path is inside meta)
+    import os
+    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    # Fill only if still None; support both keys fc_train / list_fc
+    if payload_path and os.path.exists(payload_path):
+        import pickle
+        with open(payload_path, "rb") as f:
+            bundle = pickle.load(f)
+        if isinstance(bundle, dict):
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
+                elif "list_fc" in bundle:
+                    fc_train = bundle["list_fc"]
+    if fc_train is None:
+        v = kwargs.get("fc_train")
+        if v is None:
+            v = kwargs.get("list_fc")
+        fc_train = v
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
-    df_fc = get_fcmodel_values(name=model_name, y=y, steps=fc_horizon, **model_params)["forecast"]
+
+    # --- CI/Bootstrap settings from kwargs (keeps signature unchanged)
+    n_boot = int(kwargs.get("n_boot", 500))          # number of bootstrap resamples
+    ci_level = float(kwargs.get("ci_level", 0.95))   # confidence level, e.g., 0.95
+    block_size = kwargs.get("block_size", None)      # moving-block size; None => i.i.d. bootstrap
+    random_state = kwargs.get("random_state", 42)    # RNG seed for reproducibility
+    rng = np.random.default_rng(random_state)
+    alpha = (1.0 - ci_level) / 2.0
+
+    # do forecast
+    if fc_train is not None:
+        df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])[y.name]["forecast"]
+    else:
+        df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+
+    # in-sample predictions
     y_is = df_fc['is'].dropna().copy()
-    y_is_low = df_fc['is_lower'].dropna().copy()
-    y_is_high = df_fc['is_upper'].dropna().copy()
+    y_is_low = df_fc.get('is_lower', pd.Series(index=y.index, dtype=float)).copy()
+    y_is_high = df_fc.get('is_upper', pd.Series(index=y.index, dtype=float)).copy()
+
+    # Align all series to a common index to avoid misalignment in metrics
+    common_idx = y.index.intersection(y_is.index)
+    y_true = y.loc[common_idx]
+    y_pred = y_is.loc[common_idx]
+    y_low = y_is_low.reindex(common_idx)
+    y_high = y_is_high.reindex(common_idx)
+
+    # Flags for optional bounds
+    has_low = not y_low.isna().all()
+    has_high = not y_high.isna().all()
+
+    # draw bootstrap indices (i.i.d. or moving-block)
+    def _draw_indices(n: int) -> np.ndarray:
+        """Return a length-n index sample with replacement. If block_size is set, use moving-block bootstrap."""
+        if block_size is None or int(block_size) <= 1 or int(block_size) > n:
+            # i.i.d. bootstrap (fast; ignores autocorrelation)
+            return rng.integers(0, n, size=n)
+        b = int(block_size)
+        n_blocks = int(np.ceil(n / b))
+        starts = rng.integers(0, n - b + 1, size=n_blocks)
+        idx = np.concatenate([np.arange(s, s + b) for s in starts])[:n]
+        return idx
+
+    n = len(common_idx)
+
     # iterate metrics
     for name in names_fc_metric_scores:
-        dict_val = get_metric_value(name, y_true=y, y_pred=y_is, y_past=y, y_low=y_is_low, y_high=y_is_high)
-        for subname in list(dict_val.keys()):
-            df_val = pd.DataFrame([[dict_val[subname], dict_val[subname], dict_val[subname]]], columns=["mean", "lower", "upper"])
+        # point estimate on full aligned data
+        dict_val = get_metric_value(
+            name,
+            y_true=y_true,
+            y_pred=y_pred,
+            y_past=y_true,
+            y_low=(y_low if has_low else None),
+            y_high=(y_high if has_high else None),
+        )
+
+        # if no bootstrap (few points or n_boot==0), keep mean=lower=upper as before
+        if n_boot <= 0 or n < 4:
+            for subname, v in dict_val.items():
+                df_val = pd.DataFrame([[v, v, v]], columns=["mean", "lower", "upper"])
+                dict_res[subname] = np.around(df_val, 4)
+            continue
+
+        # bootstrap distribution per sub-metric
+        boot_vals = {k: [] for k in dict_val.keys()}
+
+        for _ in range(n_boot):
+            idx = _draw_indices(n)
+            yt = y_true.iloc[idx]
+            yp = y_pred.iloc[idx]
+            yl = (y_low.iloc[idx] if has_low else None)
+            yh = (y_high.iloc[idx] if has_high else None)
+
+            sub = get_metric_value(
+                name,
+                y_true=yt,
+                y_pred=yp,
+                y_past=yt,
+                y_low=yl,
+                y_high=yh,
+            )
+            for k, v in sub.items():
+                boot_vals[k].append(v)
+
+        # turn point estimate + quantiles into output frame
+        for subname, point in dict_val.items():
+            arr = np.asarray(boot_vals[subname], dtype=float)
+            lo, hi = np.quantile(arr, [alpha, 1 - alpha])
+            df_val = pd.DataFrame([[point, lo, hi]], columns=["mean", "lower", "upper"])
             dict_res[subname] = np.around(df_val, 4)
+
     return dict_res, {}
 insample.name = "In-sample fit"
 
 @register
-def backtest_k(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, **kwargs):
+def backtest_k(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, fc_train=None, **kwargs):
     """Backtest(k): refit and forecast on k-step last windows, averaged over n windows of length W."""
-    # do forecast for backtest
+
+    # Split model_params into meta (payload etc.) and user (real hyperparams)
+    meta = (model_params or {}).get("__meta__", {})
+    user = (model_params or {}).get("__user__", model_params or {})
+    # Load side-channel payload (path is inside meta)
+    import os
+    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    # Fill only if still None; support both keys fc_train / list_fc
+    if payload_path and os.path.exists(payload_path):
+        import pickle
+        with open(payload_path, "rb") as f:
+            bundle = pickle.load(f)
+        if isinstance(bundle, dict):
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
+                elif "list_fc" in bundle:
+                    fc_train = bundle["list_fc"]
+    if fc_train is None:
+        v = kwargs.get("fc_train")
+        if v is None:
+            v = kwargs.get("list_fc")
+        fc_train = v
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
+
+    # CI/Bootstrap settings from kwargs (keeps signature unchanged)
+    n_boot = int(kwargs.get("n_boot", 500))          # number of bootstrap resamples
+    ci_level = float(kwargs.get("ci_level", 0.95))   # confidence level, e.g., 0.95
+    block_size = kwargs.get("block_size", None)      # moving-block size; None => i.i.d. bootstrap
+    random_state = kwargs.get("random_state", 42)    # RNG seed for reproducibility
+    rng = np.random.default_rng(random_state)
+    alpha = (1.0 - ci_level) / 2.0
+
+    # do forecast for backtest
     y_to_fc = y.iloc[:-fc_horizon].copy()
     y_true = y.iloc[-fc_horizon:].copy()
-    df_fc = get_fcmodel_values(name=model_name, y=y_to_fc, steps=fc_horizon, **model_params)["forecast"]
-    y_pred = df_fc["mean"].dropna().copy()
-    y_low = df_fc["lower"].dropna().copy()
-    y_high = df_fc["upper"].dropna().copy()
 
-    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    if fc_train is not None:
+        df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])[y.name]["forecast"]
+    else:
+        df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+
+    # align predictions to the forecast horizon index (avoid misalignment)
+    y_pred = df_fc.get("mean", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
+    y_low = df_fc.get("lower", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
+    y_high = df_fc.get("upper", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
+
+    # drop positions where y_pred is NA and align y_true / bounds accordingly
+    common_idx = y_true.index.intersection(y_pred.dropna().index)
+    y_true = y_true.loc[common_idx]
+    y_pred = y_pred.loc[common_idx]
+    y_low = y_low.loc[common_idx]
+    y_high = y_high.loc[common_idx]
+
+    # flags for optional bounds
+    has_low = not y_low.isna().all()
+    has_high = not y_high.isna().all()
+
+    # tiny helper: draw bootstrap indices (i.i.d. or moving-block)
+    def _draw_indices(n: int) -> np.ndarray:
+        """Return a length-n index sample with replacement. If block_size is set, use moving-block bootstrap."""
+        if block_size is None or int(block_size) <= 1 or int(block_size) > n:
+            # i.i.d. bootstrap (fast; ignores autocorrelation)
+            return rng.integers(0, n, size=n)
+        b = int(block_size)
+        n_blocks = int(np.ceil(n / b))
+        starts = rng.integers(0, n - b + 1, size=n_blocks)
+        idx = np.concatenate([np.arange(s, s + b) for s in starts])[:n]
+        return idx
+
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
     dict_res = {}
+
+    n = len(y_true)
+
     for name in names_fc_metric_scores:
-        dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_to_fc, y_low=y_low, y_high=y_high)
-        for subname in list(dict_val.keys()):
-            df_val = pd.DataFrame([[dict_val[subname], dict_val[subname], dict_val[subname]]], columns=["mean", "lower", "upper"])
+        # point estimate on full aligned data (y_past=y_to_fc kept as in original)
+        dict_val = get_metric_value(
+            name,
+            y_true=y_true,
+            y_pred=y_pred,
+            y_past=y_to_fc,
+            y_low=(y_low if has_low else None),
+            y_high=(y_high if has_high else None),
+        )
+
+        # if no bootstrap (few points or n_boot==0), keep mean=lower=upper as before
+        if n_boot <= 0 or n < 4:
+            for subname, v in dict_val.items():
+                df_val = pd.DataFrame([[v, v, v]], columns=["mean", "lower", "upper"])
+                dict_res[subname] = np.around(df_val, 4)
+            continue
+
+        # bootstrap distribution per sub-metric
+        boot_vals = {k: [] for k in dict_val.keys()}
+
+        for _ in range(n_boot):
+            idx = _draw_indices(n)
+            yt = y_true.iloc[idx]
+            yp = y_pred.iloc[idx]
+            yl = (y_low.iloc[idx] if has_low else None)
+            yh = (y_high.iloc[idx] if has_high else None)
+
+            sub = get_metric_value(
+                name,
+                y_true=yt,
+                y_pred=yp,
+                y_past=y_to_fc,  # keep scaling context constant (e.g., for MASE-like metrics)
+                y_low=yl,
+                y_high=yh,
+            )
+            for k, v in sub.items():
+                boot_vals[k].append(v)
+
+        # quantiles -> CI
+        for subname, point in dict_val.items():
+            arr = np.asarray(boot_vals[subname], dtype=float)
+            lo, hi = np.quantile(arr, [alpha, 1 - alpha])
+            df_val = pd.DataFrame([[point, lo, hi]], columns=["mean", "lower", "upper"])
             dict_res[subname] = np.around(df_val, 4)
+
     if any(d.isna().any().any() for d in dict_res.values()):
         raise Exception('preds are nan ', y_to_fc, y_pred, y_true)
     return dict_res, {}
 backtest_k.name = "Backtest"
 
 @register
-def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, **kwargs):
+def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, fc_train=None, **kwargs):
     """RollingCV: fixed-length rolling origin with horizon h over last W samples, averaged over n windows."""
     n = 5
+
+    # Split model_params into meta (payload etc.) and user (real hyperparams)
+    meta = (model_params or {}).get("__meta__", {})
+    user = (model_params or {}).get("__user__", model_params or {})
+    # Load side-channel payload (path is inside meta)
+    import os
+    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    # Fill only if still None; support both keys fc_train / list_fc
+    if payload_path and os.path.exists(payload_path):
+        import pickle
+        with open(payload_path, "rb") as f:
+            bundle = pickle.load(f)
+        if isinstance(bundle, dict):
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
+                elif "list_fc" in bundle:
+                    fc_train = bundle["list_fc"]
+    if fc_train is None:
+        v = kwargs.get("fc_train")
+        if v is None:
+            v = kwargs.get("list_fc")
+        fc_train = v
+
+    if '__user__' in model_params:
+        model_params = (model_params or {}).get("__user__", model_params or {})
 
     # Build (y_true, y_pred) pairs from split_windows; rely on column order (__win_0, __win_1, ...)
     H = int(fc_horizon)
@@ -115,6 +368,11 @@ def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: in
     y_sets = []
     if not df_win.empty and len(df_win) > H:
         cols = list(df_win.columns)  # already in window order
+        # bunch do fc
+        if fc_train is None:
+            dict_fc = get_fc_results(Y=df_win, name=model_name, steps=H, **model_params)
+        else:
+            dict_fc = get_fc_results(name=model_name, Y=df_win, steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])
         for col in cols:
             s = df_win[col]
             # Train on the window's history and validate on the last H points
@@ -122,9 +380,7 @@ def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: in
             y_true  = s.iloc[-H:]
             if len(y_train) == 0 or len(y_true) != H:
                 continue
-            df_fc = get_fcmodel_values(
-                name=model_name, y=y_train, steps=H, **model_params
-            )["forecast"]
+            df_fc = dict_fc[col]["forecast"]
             y_pred = df_fc["mean"].dropna()
             y_low = df_fc["lower"].dropna()
             y_high = df_fc["upper"].dropna()
@@ -133,13 +389,17 @@ def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: in
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     if any(d.isna().any().any() for d in dict_res.values()):
         raise Exception('preds are nan ', df_win, df_win.sum(), y_sets)
@@ -148,7 +408,7 @@ def rolling_cv(y: pd.Series, model_name: str, model_params: dict, fc_horizon: in
 rolling_cv.name = "RollingCV"
 
 @register
-def sim_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_split=None, X=None, fc_split=None, **kwargs):
+def sim_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None, **kwargs):
     """SimCV."""
     n = 5
     # Load side-channel payload, if present
@@ -156,76 +416,93 @@ def sim_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # 1) Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside meta)
     import os
     payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
-    # Fill only if still None; support both keys fc_split / list_fc
+    # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
         with open(payload_path, "rb") as f:
             bundle = pickle.load(f)
 
         if isinstance(bundle, dict):
-            if df_split is None and "df_split" in bundle:
-                df_split = bundle["df_split"]
-            if X is None and "X" in bundle:
-                X = bundle["X"]
-            if fc_split is None:
-                if "fc_split" in bundle:
-                    fc_split = bundle["fc_split"]
+            if X_train is None and "X_train" in bundle:
+                X_train= bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
                 elif "list_fc" in bundle:
-                    fc_split = bundle["list_fc"]
+                    fc_train = bundle["list_fc"]
 
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
-    if df_split is None:
-        v = kwargs.get("df_split")
+    if X_train is None:
+        v = kwargs.get("X_train")
         if v is None:
-            v = kwargs.get("split")
-        df_split = v
-
-    if X is None:
-        v = kwargs.get("X")
-        if v is None:
-            v = kwargs.get("x")
+            v = kwargs.get("x_train")
         if v is None:
             v = kwargs.get("features")
-        X = v
-
-    if fc_split is None:
-        v = kwargs.get("fc_split")
+        X_train = v
+    if X_raw_train is None:
+        v = kwargs.get("X_raw_train")
+        if v is None:
+            v = kwargs.get("x_raw_train")
+        X_raw_train = v
+    if X_reduced_train is None:
+        v = kwargs.get("X_reduced_train")
+        if v is None:
+            v = kwargs.get("x_reduced_train")
+        X_reduced_train = v
+    if pca_pipe_train is None:
+        v = kwargs.get("pca_pipe_train")
+        if v is None:
+            v = kwargs.get("pca_pipe_train")
+        pca_pipe_train = v
+    if fc_train is None:
+        v = kwargs.get("fc_train")
         if v is None:
             v = kwargs.get("list_fc")
-        fc_split = v
+        fc_train = v
 
-    # Ensure expected type for fc_split (list)
-    if fc_split is not None and not isinstance(fc_split, list):
-        try:
-            fc_split = list(fc_split)   # works for tuples/arrays/iterables
-        except TypeError:
-            fc_split = [fc_split]       # fallback: wrap single object
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
 
-    if df_split is None:
-        df_split = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
-    if X is None:
-        X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
-    # get features of y
-    dict_features_y = get_feature_values(y)
+    # get df_train
+    if df_train is None:
+        df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
+
+    if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+        from .helpers import prep_X
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train= prep_X(df_train.iloc[:-fc_horizon])
+    from .helpers import prep_x
+    x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+    # transform to dict
+    dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
     # nearest series
-    nearest_ts = find_nearest_series_euclidean(X, dict_features_y, k=int(min(np.ceil(len(df.columns)*0.1), 10)))
+    nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(np.ceil(len(df_train.columns)*0.25)))
     # fc results
-    y_sets = []# already in window order
+    y_sets = []
+    if fc_train is None:
+        dict_df_fc = get_fc_results(Y=df_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
+    else:
+        dict_df_fc = fc_train
     for ts in list(nearest_ts.index):
-        s = df_split[ts]
+        s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
         y_true  = s.iloc[-fc_horizon:]
         if len(y_train) == 0 or len(y_true) != fc_horizon:
             continue
-        df_fc = get_fcmodel_values(
-            name=model_name, y=y_train, steps=fc_horizon, **model_params
-        )["forecast"]
+        try:
+            df_fc = dict_df_fc[ts]["forecast"]
+        except:
+            from .helpers import make_df_fc_meanfill
+            df_fc = make_df_fc_meanfill(y_train, fc_horizon)["forecast"]
         y_pred = df_fc["mean"].dropna()
         y_low = df_fc["lower"].dropna()
         y_high = df_fc["upper"].dropna()
@@ -234,135 +511,150 @@ def sim_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, 
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     if any(d.isna().any().any() for d in dict_res.values()):
-        raise Exception('preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
+        raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
     return dict_res, {'nearest_ts': nearest_ts}
 sim_cv.name = "SimCV"
 
 @register
-def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_split=None, X=None, fc_split=None, **kwargs):
+def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None, **kwargs):
     """ClKMeansCV."""
     n = 5
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # 1) Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside meta)
     import os
     payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
-    # Fill only if still None; support both keys fc_split / list_fc
+    # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
         with open(payload_path, "rb") as f:
             bundle = pickle.load(f)
 
         if isinstance(bundle, dict):
-            if df_split is None and "df_split" in bundle:
-                df_split = bundle["df_split"]
-            if X is None and "X" in bundle:
-                X = bundle["X"]
-            if fc_split is None:
-                if "fc_split" in bundle:
-                    fc_split = bundle["fc_split"]
+            if X_train is None and "X_train" in bundle:
+                X_train= bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
                 elif "list_fc" in bundle:
-                    fc_split = bundle["list_fc"]
+                    fc_train = bundle["list_fc"]
 
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
-    if df_split is None:
-        v = kwargs.get("df_split")
+    if X_train is None:
+        v = kwargs.get("X_train")
         if v is None:
-            v = kwargs.get("split")
-        df_split = v
-
-    if X is None:
-        v = kwargs.get("X")
-        if v is None:
-            v = kwargs.get("x")
+            v = kwargs.get("x_train")
         if v is None:
             v = kwargs.get("features")
-        X = v
-
-    if fc_split is None:
-        v = kwargs.get("fc_split")
+        X_train = v
+    if X_raw_train is None:
+        v = kwargs.get("X_raw_train")
+        if v is None:
+            v = kwargs.get("x_raw_train")
+        X_raw_train = v
+    if X_reduced_train is None:
+        v = kwargs.get("X_reduced_train")
+        if v is None:
+            v = kwargs.get("x_reduced_train")
+        X_reduced_train = v
+    if pca_pipe_train is None:
+        v = kwargs.get("pca_pipe_train")
+        if v is None:
+            v = kwargs.get("pca_pipe_train")
+        pca_pipe_train = v
+    if fc_train is None:
+        v = kwargs.get("fc_train")
         if v is None:
             v = kwargs.get("list_fc")
-        fc_split = v
+        fc_train = v
 
-    # Ensure expected type for fc_split (list)
-    if fc_split is not None and not isinstance(fc_split, list):
-        try:
-            fc_split = list(fc_split)   # works for tuples/arrays/iterables
-        except TypeError:
-            fc_split = [fc_split]       # fallback: wrap single object
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
 
-    if df_split is None:
-        df_split = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
-    if X is None:
-        X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
-    # get features of y
-    dict_features_y = get_feature_values(y)
+    # get df_train
+    if df_train is None:
+        df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
 
-    #clustering
+    if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+        from .helpers import prep_X
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train= prep_X(df_train.iloc[:-fc_horizon])
+    from .helpers import prep_x
+    x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+    # transform to dict
+    dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
+
+    # clustering
     from tslearn.clustering import TimeSeriesKMeans
     # n_cluster_centers
-    n_clusters = max(min(int(np.ceil(len(X.index)/3)), 10), 2)
-    # number of predicted values
-    k = int(min(np.ceil(len(df_split.columns)*0.1), 10))
-    # build the research using parameters # TODO this must be done once and shutted into model_params as well
-    model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean')
-    # fit research with the train data
-    model.fit(X)
-    # predict labels of new input time series data
-    labels_train = model.predict(X)
-    # put into df
-    df_train = pd.DataFrame(index=X.index, data=labels_train)
-    # predict val labels
-    labels_val = model.predict(pd.Series(dict_features_y, name="y").to_frame().T)
+    n_clusters = max(int(len(X_train.index)/20), 4)
+    # maximum number of predicted values
+    k = int(np.ceil(len(df_train.columns)*0.25))
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=UserWarning,
+            module=r"^tslearn(\.|$)"
+        )
+        # build the research using parameters # TODO this must be done once and shutted into model_params as well
+        model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean')
+        # fit research with the train data
+        model.fit(X_train)
+        # predict labels of new input time series data
+        labels_train = model.predict(X_train)
+        # put into df
+        df_cluster_train = pd.DataFrame(index=X_train.index, data=labels_train)
+        # predict val labels
+        labels_val = model.predict(pd.Series(dict_features_y, name="y").to_frame().T)
     # get train series of that cluster
-    list_cluster_ts = list(df_train.where(df_train == labels_val.squeeze()).index)
-    # if too many ts in cluster, size down by simCV approach
-    if len(list_cluster_ts) > k:
-        from typing import List
-
-        def top_k_subset(list_cluster_ts: List[str], list_nn_ts: List[str], k: int = 30) -> List[str]:
-            set_cluster = set(list_cluster_ts)
-            seen = set()
-            result = []
-            for label in list_nn_ts:
-                if label in set_cluster and label not in seen:
-                    result.append(label)
-                    seen.add(label)
-                    if len(result) == k:
-                        break
-            return result
-
-        list_cluster_ts = top_k_subset(list_cluster_ts, list(find_nearest_series_euclidean(X, dict_features_y, k=k).index), k=k)
-
-    nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
-
+    list_cluster_ts = df_cluster_train.index[df_cluster_train.iloc[:, 0].eq(int(np.asarray(labels_val).squeeze()))].tolist()
+    if len(list_cluster_ts) < 2:
+        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
+        nearest_ts.name = y.name
+        if list_cluster_ts[0] not in nearest_ts:
+            nearest_ts.loc[list_cluster_ts[0]] = 0
+    else:
+        nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
     # fc results
-    y_sets = []# already in window order
+    y_sets = []
+    if fc_train is None:
+        dict_df_fc = get_fc_results(Y=df_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
+    else:
+        dict_df_fc = fc_train
     for ts in list(nearest_ts.index):
-        s = df_split[ts]
+        s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
         y_true  = s.iloc[-fc_horizon:]
         if len(y_train) == 0 or len(y_true) != fc_horizon:
             continue
-        df_fc = get_fcmodel_values(
-            name=model_name, y=y_train, steps=fc_horizon, **model_params
-        )["forecast"]
+        try:
+            df_fc = dict_df_fc[ts]["forecast"]
+        except:
+            from .helpers import make_df_fc_meanfill
+            df_fc = make_df_fc_meanfill(y_train, fc_horizon)
         y_pred = df_fc["mean"].dropna()
         y_low = df_fc["lower"].dropna()
         y_high = df_fc["upper"].dropna()
@@ -371,141 +663,152 @@ def cl_kmeans_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: 
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     if any(d.isna().any().any() for d in dict_res.values()):
-        print('ZZZ preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
-        raise Exception('preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
+        raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
     return dict_res, {'nearest_ts': nearest_ts}
 cl_kmeans_cv.name = "ClKMeansCV"
 
 @register
-def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_split=None, X=None, fc_split=None, **kwargs):
+def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None, **kwargs):
     """ClHierCV."""
     n = 5
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # 1) Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside meta)
     import os
     payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
-    # Fill only if still None; support both keys fc_split / list_fc
+    # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
         with open(payload_path, "rb") as f:
             bundle = pickle.load(f)
 
         if isinstance(bundle, dict):
-            if df_split is None and "df_split" in bundle:
-                df_split = bundle["df_split"]
-            if X is None and "X" in bundle:
-                X = bundle["X"]
-            if fc_split is None:
-                if "fc_split" in bundle:
-                    fc_split = bundle["fc_split"]
+            if X_train is None and "X_train" in bundle:
+                X_train= bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
                 elif "list_fc" in bundle:
-                    fc_split = bundle["list_fc"]
+                    fc_train = bundle["list_fc"]
 
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
-    if df_split is None:
-        v = kwargs.get("df_split")
+    if X_train is None:
+        v = kwargs.get("X_train")
         if v is None:
-            v = kwargs.get("split")
-        df_split = v
-
-    if X is None:
-        v = kwargs.get("X")
-        if v is None:
-            v = kwargs.get("x")
+            v = kwargs.get("x_train")
         if v is None:
             v = kwargs.get("features")
-        X = v
-
-    if fc_split is None:
-        v = kwargs.get("fc_split")
+        X_train = v
+    if X_raw_train is None:
+        v = kwargs.get("X_raw_train")
+        if v is None:
+            v = kwargs.get("x_raw_train")
+        X_raw_train = v
+    if X_reduced_train is None:
+        v = kwargs.get("X_reduced_train")
+        if v is None:
+            v = kwargs.get("x_reduced_train")
+        X_reduced_train = v
+    if pca_pipe_train is None:
+        v = kwargs.get("pca_pipe_train")
+        if v is None:
+            v = kwargs.get("pca_pipe_train")
+        pca_pipe_train = v
+    if fc_train is None:
+        v = kwargs.get("fc_train")
         if v is None:
             v = kwargs.get("list_fc")
-        fc_split = v
+        fc_train = v
 
-    # Ensure expected type for fc_split (list)
-    if fc_split is not None and not isinstance(fc_split, list):
-        try:
-            fc_split = list(fc_split)   # works for tuples/arrays/iterables
-        except TypeError:
-            fc_split = [fc_split]       # fallback: wrap single object
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
 
-    if df_split is None:
-        df_split = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
-    if X is None:
-        X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
-    # get features of y
-    dict_features_y = get_feature_values(y)
+    if df_train is None:
+        df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
+    if X_train is None:
+        from .helpers import prep_X
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train= prep_X(df_train.iloc[:-fc_horizon])
+    from .helpers import prep_x
+    x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+    # transform to dict
+    dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
 
     # clustering
     from sklearn.cluster import AgglomerativeClustering
     from sklearn.metrics.pairwise import euclidean_distances
     y_nonan = pd.Series(dict_features_y, name="y").to_frame().T.dropna(axis=1, how='all').copy()
-    X_nonan = X.dropna(axis=1, how='all').dropna(axis=0, how='any')[y_nonan.columns].copy()
+    X_nonan = X_train.dropna(axis=1, how='all').dropna(axis=0, how='any')[y_nonan.columns].copy()
     # n_cluster_centers
-    n_clusters = max(min(int(np.ceil(len(X.index)/3)), 10), 2)
+    n_clusters = max(int(len(X_train.index)/20), 4)
     # number of predicted values
-    k = int(min(np.ceil(len(df_split.columns)*0.1), 10))
+    k = int(np.ceil(len(df_train.columns)*0.25))
     # initiate research
     model = AgglomerativeClustering(n_clusters=n_clusters)
     # fit on train data
     labels_train = model.fit_predict(X_nonan)
-    # put into df
-    df_train = pd.DataFrame(index=X_nonan.index, data=labels_train)
-    # min_dist is a list of size len(indices) with min_dist[i] = the index of data[not_indices,:] minimizes distanz
-    distances = euclidean_distances(X=X_nonan, Y=y_nonan)
-    min_dist = np.argmin(distances, axis=1) # outputs ndarray with shape (X, Y)
-    # dereference the min_dist to get the lable of the closes datum that was clustered.
-    labels_val = df_train[df_train.columns[0]].values[min_dist][0]
-     
-    # get train series of that cluster
-    list_cluster_ts = list(df_train.where(df_train == labels_val).index)
+
+    # store labels with explicit column name
+    df_cluster_train = pd.DataFrame({"label": labels_train}, index=X_nonan.index)
+
+    # assign y to the cluster of its nearest training series (same feature space)
+    distances = euclidean_distances(
+        X_nonan.to_numpy(dtype=float),
+        y_nonan.reindex(columns=X_nonan.columns).to_numpy(dtype=float)
+    )  # shape (n_train, 1)
+    idx_closest = int(np.argmin(distances[:, 0]))
+    labels_val = int(df_cluster_train.iloc[idx_closest, 0])
+
+    # members of that cluster
+    list_cluster_ts = df_cluster_train.index[df_cluster_train["label"].eq(labels_val)].tolist()
     # if too many ts in cluster, size down by simCV approach
-    if len(list_cluster_ts) > k:
-        from typing import List
-
-        def top_k_subset(list_cluster_ts: List[str], list_nn_ts: List[str], k: int = 30) -> List[str]:
-            set_cluster = set(list_cluster_ts)
-            seen = set()
-            result = []
-            for label in list_nn_ts:
-                if label in set_cluster and label not in seen:
-                    result.append(label)
-                    seen.add(label)
-                    if len(result) == k:
-                        break
-            return result
-
-        list_cluster_ts = top_k_subset(list_cluster_ts, list(find_nearest_series_euclidean(X, dict_features_y, k=k).index), k=k)
-
-    nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
+    if len(list_cluster_ts) < 2:
+        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
+        nearest_ts.name = y.name
+        if list_cluster_ts[0] not in nearest_ts:
+            nearest_ts.loc[list_cluster_ts[0]] = 0
+    else:
+        nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
 
     # fc results
-    y_sets = []# already in window order
+    y_sets = []
+    if fc_train is None:
+        dict_df_fc = get_fc_results(Y=df_train, name=model_name, steps=fc_horizon, **model_params)
+    else:
+        dict_df_fc = fc_train
     for ts in list(nearest_ts.index):
-        s = df_split[ts]
+        s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
         y_true  = s.iloc[-fc_horizon:]
         if len(y_train) == 0 or len(y_true) != fc_horizon:
             continue
-        df_fc = get_fcmodel_values(
-            name=model_name, y=y_train, steps=fc_horizon, **model_params
-        )["forecast"]
+        try:
+            df_fc = dict_df_fc[ts]["forecast"]
+        except:
+            from .helpers import make_df_fc_meanfill
+            df_fc = make_df_fc_meanfill(y_train, fc_horizon)
         y_pred = df_fc["mean"].dropna()
         y_low = df_fc["lower"].dropna()
         y_high = df_fc["upper"].dropna()
@@ -514,192 +817,211 @@ def cl_hier_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: di
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     if any(d.isna().any().any() for d in dict_res.values()):
-        print('ZZZ preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
-        raise Exception('preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
+        print('ZZZ preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
+        raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
     return dict_res, {'nearest_ts': nearest_ts}
 cl_hier_cv.name = "ClHierCV"
 
 @register
-def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_split=None, X=None, fc_split=None, **kwargs):
+def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, *, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None, **kwargs):
     """ClDensityCV."""
     n = 5
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # 1) Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside meta)
     import os
     payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
-    # Fill only if still None; support both keys fc_split / list_fc
+    # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
         with open(payload_path, "rb") as f:
             bundle = pickle.load(f)
 
         if isinstance(bundle, dict):
-            if df_split is None and "df_split" in bundle:
-                df_split = bundle["df_split"]
-            if X is None and "X" in bundle:
-                X = bundle["X"]
-            if fc_split is None:
-                if "fc_split" in bundle:
-                    fc_split = bundle["fc_split"]
+            if X_train is None and "X_train" in bundle:
+                X_train= bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
                 elif "list_fc" in bundle:
-                    fc_split = bundle["list_fc"]
+                    fc_train = bundle["list_fc"]
 
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
-    if df_split is None:
-        v = kwargs.get("df_split")
+    if X_train is None:
+        v = kwargs.get("X_train")
         if v is None:
-            v = kwargs.get("split")
-        df_split = v
-
-    if X is None:
-        v = kwargs.get("X")
-        if v is None:
-            v = kwargs.get("x")
+            v = kwargs.get("x_train")
         if v is None:
             v = kwargs.get("features")
-        X = v
-
-    if fc_split is None:
-        v = kwargs.get("fc_split")
+        X_train = v
+    if X_raw_train is None:
+        v = kwargs.get("X_raw_train")
+        if v is None:
+            v = kwargs.get("x_raw_train")
+        X_raw_train = v
+    if X_reduced_train is None:
+        v = kwargs.get("X_reduced_train")
+        if v is None:
+            v = kwargs.get("x_reduced_train")
+        X_reduced_train = v
+    if pca_pipe_train is None:
+        v = kwargs.get("pca_pipe_train")
+        if v is None:
+            v = kwargs.get("pca_pipe_train")
+        pca_pipe_train = v
+    if fc_train is None:
+        v = kwargs.get("fc_train")
         if v is None:
             v = kwargs.get("list_fc")
-        fc_split = v
+        fc_train = v
 
-    # Ensure expected type for fc_split (list)
-    if fc_split is not None and not isinstance(fc_split, list):
-        try:
-            fc_split = list(fc_split)   # works for tuples/arrays/iterables
-        except TypeError:
-            fc_split = [fc_split]       # fallback: wrap single object
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
 
-    if df_split is None:
-        df_split = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
-    if X is None:
-        X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
-    # get features of y
-    dict_features_y = get_feature_values(y)
+    if df_train is None:
+        df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
+    if X_train is None:
+        from .helpers import prep_X
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train = prep_X(df_train.iloc[:-fc_horizon])
+    from .helpers import prep_x
+    x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+    # transform to dict
+    dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
 
     from sklearn.cluster import DBSCAN
     from sklearn.metrics.pairwise import euclidean_distances
     # n_cluster_centers
-    n_clusters = max(min(int(np.ceil(len(X.index)/3)), 10), 2)
+    n_clusters = max(int(len(X_train.index)/20), 4) # max(min(int(np.ceil(len(X_train.index)/3)), 10), 2)
     # number of predicted values
-    k = int(min(np.ceil(len(df_split.columns)*0.1), 10))
+    k = int(np.ceil(len(df_train.columns)*0.25))
     # feature matrices without nans
     y_nonan = pd.Series(dict_features_y, name="y").to_frame().T.dropna(axis=1, how='all').copy()
-    X_nonan = X.dropna(axis=1, how='all').dropna(axis=0, how='any')[y_nonan.columns].copy()
-    # parameters for DBSCAN
-    # Coerce to numeric; non-numeric values become NaN and will be dropped
-    X_num = X_nonan.apply(pd.to_numeric, errors='coerce')
+    X_nonan = X_train.dropna(axis=1, how='all').dropna(axis=0, how='any')[y_nonan.columns].copy()
 
-    from sklearn.preprocessing import StandardScaler
-    # Scale features so eps has a meaningful scale (recommended for DBSCAN)
-    X_arr = StandardScaler().fit_transform(X_num.to_numpy(dtype=float))
+    # feature matrices without nans
+    y_nonan = pd.Series(dict_features_y, name="y").to_frame().T.dropna(axis=1, how="all").copy()
+    X_nonan = X_train.dropna(axis=1, how="all").dropna(axis=0, how="any")[y_nonan.columns].copy()
 
-    # --- DBSCAN search targeting n_clusters ---
-    eps = 0.1
-    min_samples = 5
-    step_eps = 0.01
-    tolerance = 1
+    from sklearn.cluster import DBSCAN
+    from sklearn.metrics.pairwise import euclidean_distances
 
-    best = {"gap": float("inf"), "eps": None, "min_samples": None, "labels": None}
-    for i in range(1000):
-        # Clip parameters before fitting
-        eps = max(float(eps), 1e-6)
-        min_samples = max(int(min_samples), 2)
+    # DBSCAN on X only (X_nonan is already in [0,1])
+    X_arr = X_nonan.to_numpy(dtype=float)
 
-        clustering = DBSCAN(eps=eps, min_samples=min_samples).fit(X_arr)
+    # X_arr: your (n_samples, n_features) array in the same space used for clustering
+    n = X_arr.shape[0]
+    ms = max(2, min(5, n))  # safe min_samples for small n
+
+    from sklearn.neighbors import NearestNeighbors
+    # k-NN distances to pick a good starting eps
+    nbrs = NearestNeighbors(n_neighbors=ms, metric="euclidean").fit(X_arr)
+    dists, _ = nbrs.kneighbors(X_arr)
+    kdist = np.sort(dists[:, -1])
+    eps = float(np.quantile(kdist, 0.90))         # start near the knee
+    eps_lo = float(np.quantile(kdist, 0.50))      # lower bound for search
+    eps_hi = float(np.quantile(kdist, 0.99))      # upper bound for search
+
+    min_samples = ms
+    target = max(int(len(X_arr) / 20), 4)         # your n_clusters target
+    tolerance = 2
+    best = {"gap": float("inf"), "eps": eps, "min_samples": min_samples, "labels": None}
+
+    for i in range(120):
+        # fit DBSCAN
+        clustering = DBSCAN(eps=eps, min_samples=min_samples, metric="euclidean").fit(X_arr)
         labels = clustering.labels_
+        # count clusters ignoring noise (-1)
+        unique = np.unique(labels)
+        num_clusters = len(unique) # int(np.sum(unique != -1))
 
-        # Count clusters ignoring noise (-1)
-        unique = set(labels)
-        num_clusters = len(unique) - (1 if -1 in unique else 0)
-
-        gap = abs(num_clusters - n_clusters)
+        gap = abs(num_clusters - target)
         if gap < best["gap"]:
-            best["gap"] = gap
-            best["eps"] = eps
-            best["min_samples"] = min_samples
-            best["labels"] = labels
+            best = {"gap": gap, "eps": eps, "min_samples": min_samples, "labels": labels}
 
-        if gap <= tolerance:
+        # stopping rule: close enough to target
+        if gap <= tolerance and num_clusters > 1:
             break
 
-        # Heuristic parameter update
-        if num_clusters < n_clusters:
-            eps -= step_eps
-            if i > 30:
+        # --- correct update direction ---
+        if num_clusters <= 1:
+            # too strict: expand neighborhood aggressively
+            eps = min(eps_hi, eps * 1.5)
+            if i > 30 and min_samples > 2:
+                min_samples -= 1
+        elif num_clusters < target:
+            # not enough clusters: loosen a bit
+            eps = min(eps_hi, eps + (eps_hi - eps) * 0.25)
+            if i > 60 and min_samples > 2:
                 min_samples -= 1
         else:
-            eps += step_eps / 2.0
-            if i > 30:
+            # too many clusters: tighten
+            eps = max(eps_lo, eps - (eps - eps_lo) * 0.25)
+            if i > 60:
                 min_samples += 1
 
-        # Gradually relax tolerance
-        if i != 0 and i % 30 == 0:
-            tolerance = min(tolerance + 1, 5)
-    # --- Final output: only the best labels ---
-    labels_train = best["labels"]  # 1D numpy array of labels (noise = -1)
-    # labels begin with -1 so convert them to positive values
-    labels_train += np.abs(min(labels_train))
-    # put into df
-    df_train = pd.DataFrame(index=X_nonan.index, data=labels_train)
+    labels_train = best["labels"]
+    df_cluster_train = pd.DataFrame(index=X_nonan.index, data=labels_train, columns=["label"])
 
-    # min_dist is a list of size len(indices) with min_dist[i] = the index of data[not_indices,:] minimizes distanz
-    distances = euclidean_distances(X=X_nonan, Y=y_nonan)
-    min_dist = np.argmin(distances, axis=1)  # outputs ndarray with shape (X, Y)
-    # dereference the min_dist to get the lable of the closes datum that was clustered.
-    labels_val = df_train[df_train.columns[0]].values[min_dist][0]
+    # Assign y to the best matching cluster via nearest neighbor in X space
+    y_vec = y_nonan.reindex(columns=X_nonan.columns).to_numpy(dtype=float)   # shape (1, d)
+    dist = euclidean_distances(X_arr, y_vec)                                  # shape (n, 1)
+    idx_closest = int(np.argmin(dist[:, 0]))
+    labels_val = int(df_cluster_train.iloc[idx_closest, 0])
 
-    # get train series of that cluster
-    list_cluster_ts = list(df_train.where(df_train == labels_val).index)
+    # Take all X_train series in that cluster as nearest_ts
+    list_cluster_ts = df_cluster_train.index[df_cluster_train["label"].eq(labels_val)].tolist()
+    nearest_ts = pd.Series(0.0, index=list_cluster_ts, name=y.name)
+    nearest_ts = nearest_ts.drop(y.name, errors="ignore")
+
     # if too many ts in cluster, size down by simCV approach
-    if len(list_cluster_ts) > k:
-        from typing import List
-
-        def top_k_subset(list_cluster_ts: List[str], list_nn_ts: List[str], k: int = 30) -> List[str]:
-            set_cluster = set(list_cluster_ts)
-            seen = set()
-            result = []
-            for label in list_nn_ts:
-                if label in set_cluster and label not in seen:
-                    result.append(label)
-                    seen.add(label)
-                    if len(result) == k:
-                        break
-            return result
-
-        list_cluster_ts = top_k_subset(list_cluster_ts, list(find_nearest_series_euclidean(X, dict_features_y, k=k).index), k=k)
-
-    nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
+    if len(list_cluster_ts) < 2:
+        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
+        nearest_ts.name = y.name
+        if list_cluster_ts[0] not in nearest_ts:
+            nearest_ts.loc[list_cluster_ts[0]] = 0
+    else:
+        nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
 
     # fc results
-    y_sets = []# already in window order
+    y_sets = []
+    if fc_train is None:
+        dict_df_fc = get_fc_results(Y=df_train, name=model_name, steps=fc_horizon, **model_params)
+    else:
+        dict_df_fc = fc_train
     for ts in list(nearest_ts.index):
-        s = df_split[ts]
+        s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
         y_true  = s.iloc[-fc_horizon:]
         if len(y_train) == 0 or len(y_true) != fc_horizon:
             continue
-        df_fc = get_fcmodel_values(
-            name=model_name, y=y_train, steps=fc_horizon, **model_params
-        )["forecast"]
+        try:
+            df_fc = dict_df_fc[ts]["forecast"]
+        except:
+            from .helpers import make_df_fc_meanfill
+            df_fc = make_df_fc_meanfill(y_train, fc_horizon)
         y_pred = df_fc["mean"].dropna()
         y_low = df_fc["lower"].dropna()
         y_high = df_fc["upper"].dropna()
@@ -708,17 +1030,21 @@ def cl_density_cv(df: pd.DataFrame, y: pd.Series, model_name: str, model_params:
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     if any(d.isna().any().any() for d in dict_res.values()):
-        print('ZZZ preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
-        raise Exception('preds are nan ', df_split, df_split.sum(), fc_split, y_sets)
+        print('ZZZ preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
+        raise Exception('preds are nan ', df_train, df_train.sum(), fc_train, y_sets)
 
     return dict_res, {'nearest_ts': nearest_ts}
 cl_density_cv.name = "ClDensityCV"
@@ -726,23 +1052,26 @@ cl_density_cv.name = "ClDensityCV"
 @register
 def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
     """Determine Best Method based on features of the whole data set."""
-    df_split = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
-    # Apply per column for feature matrix X
-    X = df_split.iloc[:-fc_horizon].apply(lambda s: pd.Series(get_feature_values(s)), axis=0).T
-    # get features of y
-    dict_features_y = get_feature_values(y)
+    df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
+    from .helpers import prep_X
+    X_raw_train, X_reduced_train, pca_pipe_train, X_train = prep_X(df_train.iloc[:-fc_horizon])
+    #dict_features_y = get_feature_values(y)
+    from .helpers import prep_x
+    x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+    # transform to dict
+    dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
     # nearest series
-    nearest_ts = find_nearest_series_euclidean(X, dict_features_y, k=int(min(np.ceil(len(df.columns)*0.1), 10)))
+    nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(min(np.ceil(len(df.columns)*0.1), 10)))
     # fc results
-    y_sets = []# already in window order
+    y_sets = []
     for ts in list(nearest_ts.index):
-        s = df_split[ts]
+        s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
         y_true  = s.iloc[-fc_horizon:]
         if len(y_train) == 0 or len(y_true) != fc_horizon:
             continue
-        df_fc = get_fcmodel_values(
+        df_fc = get_fc_result(
             name=model_name, y=y_train, steps=fc_horizon, **model_params
         )["forecast"]
         y_pred = df_fc["mean"].dropna()
@@ -753,13 +1082,17 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_F_SCORES.items()]
+    subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
     dict_res = {}
-    for name in names_fc_metric_scores:
-        for y_true, y_pred, y_past, y_low, y_high in y_sets:
+    for count_name, name in enumerate(names_fc_metric_scores):
+        df_res = pd.DataFrame(columns=subnames_fc_metrics[count_name], index=range(len(y_sets)))
+        for count, (y_true, y_pred, y_past, y_low, y_high) in enumerate(y_sets):
             dict_val = get_metric_value(name, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
-            for subname in list(dict_val.keys()):
-                df_val = pd.DataFrame([[np.mean(dict_val[subname]), np.quantile(dict_val[subname], 0.025), np.quantile(dict_val[subname], 0.975)]], columns=["mean", "lower", "upper"])
-                dict_res[subname] = np.around(df_val, 4)
+            for key in dict_val.keys():
+                df_res.at[count, key] = float(dict_val[key])
+        for subname in subnames_fc_metrics[count_name]:
+            df_val = pd.DataFrame([[np.nanmean(df_res[subname]), np.quantile(df_res[subname], 0.025), np.quantile(df_res[subname], 0.975)]], columns=["mean", "lower", "upper"])
+            dict_res[subname] = np.around(df_val, 4)
 
     SCORE_KEY_MEAN, SCORE_KEY_LOWER, SCORE_KEY_UPPER = "mean", "lower", "upper"
     INTERVAL_AGG = "mean"      # "mean" or "max"
@@ -772,10 +1105,10 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
     # get evaluations from each evaluator for splitted df
     for count, e in enumerate(evaluator_names[:-1]):
         for i, ts in enumerate(ts_list):
-            dict_preds[e][ts], _ = get_pred_values(
+            dict_preds[e][ts], _ = get_pred_value(
                 name=list(PREDICTORS.items())[count][0],
-                df=df_split.iloc[:-fc_horizon],
-                y=df_split[ts].iloc[:-fc_horizon],
+                df=df_train.iloc[:-fc_horizon],
+                y=df_train[ts].iloc[:-fc_horizon],
                 model_name=model_name,
                 model_params=model_params,
                 fc_horizon=int(fc_horizon),
@@ -876,7 +1209,7 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
         "combined_rank": combined_rank
     }).sort_values("combined_rank")
 
-    dict_res_best, _ = get_pred_values(
+    dict_res_best, _ = get_pred_value(
             name=next((f.__name__ for f in PREDICTORS.values()
                   if getattr(f, "name", None) == best_evaluator), None),
             df=df,
@@ -885,12 +1218,6 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
             model_params=model_params,
             fc_horizon=int(fc_horizon),
         )
-
-    # # winner per ts
-    # winners_per_ts = (
-    #     df_scores.sort_values(["ts", "rank_combo"])
-    #     .groupby("ts", as_index=False).first()[["ts", "evaluator", "rank_combo"]]
-    # )
 
     return dict_res_best, {}
 best_method.name = "BestMethod"

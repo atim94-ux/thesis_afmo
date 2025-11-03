@@ -51,9 +51,6 @@ except Exception:
 # Import the central registry and expose a short alias `register`
 from .core.registry import FEATURES, register_feature as register
 
-# --------------------------------------------------------------------------------------
-# Public helper to compute one or many features dynamically
-# --------------------------------------------------------------------------------------
 def compute_features(y: pd.Series, features: Optional[list[str]] = None) -> Dict[str, Optional[float]]:
     """Compute features for a single series and return a dict.
 
@@ -162,7 +159,7 @@ def adf_pvalue(y: pd.Series) -> Optional[float]:
         return _adf_pvalue(y)
     except Exception:
         return None
-adf_pvalue.name = "ADF p-value"
+adf_pvalue.name = "ADF-p"
 adf_pvalue.note = "H0: unit root (non-stationary). Small p rejects H0."
 adf_pvalue.interpret = _interpret_adf
 
@@ -192,7 +189,7 @@ def bds_pvalue(y: pd.Series) -> Optional[float]:
         return _bds_pvalue(y)
     except Exception:
         return None
-bds_pvalue.name = "BDS p-value"
+bds_pvalue.name = "BDS-p"
 bds_pvalue.note = "H0: i.i.d. (no dependence/nonlinearity). Small p rejects H0."
 bds_pvalue.interpret = _interpret_bds
 
@@ -213,7 +210,7 @@ def coefficient_of_variation(y: pd.Series) -> Optional[float]:
     if abs(mu) < 1e-12:
         return None
     return sd / abs(mu)
-coefficient_of_variation.name = "Coefficient of Variation"
+coefficient_of_variation.name = "Coeff. Var."
 coefficient_of_variation.note = "Standard deviation divided by the absolute mean."
 coefficient_of_variation.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
@@ -222,9 +219,6 @@ coefficient_of_variation.interpret = lambda v: (
 
 # Hurst exponent
 def _hurst_exponent(y: pd.Series) -> Optional[float]:
-    # Classic rescaled-range (R/S) H exponent.
-    # - Works well for series with length >= 20
-    # - Returns a value typically in [0,1]
     s = pd.to_numeric(pd.Series(y).astype(float), errors="coerce").dropna()
     N = len(s)
     if N < 20:
@@ -263,7 +257,7 @@ def _interpret_hurst(value):
     else:
         return "Persistent (trending)"
 
-@register
+#@register
 def hurst_exponent(y: pd.Series) -> Optional[float]:
     """Long-range dependence / roughness estimate via log-log scaling."""
     try:
@@ -316,9 +310,62 @@ def kpss_pvalue(y: pd.Series) -> Optional[float]:
         return _kpss_pvalue(y)
     except Exception:
         return None
-kpss_pvalue.name = "KPSS p-value"
+kpss_pvalue.name = "KPSS-p"
 kpss_pvalue.note = "H0: (trend-)stationary. Small p rejects H0."
 kpss_pvalue.interpret = _interpret_kpss
+
+# Kurtosis
+def _kurtosis(y: pd.Series) -> Optional[float]:
+    """
+    Compute *excess* kurtosis (Fisher definition) with finite-sample bias correction.
+    Returns None if fewer than 4 valid observations or zero variance.
+
+    Notes
+    -----
+    - Excess kurtosis ≈ 0 for normal data; >0 = heavy tails; <0 = light tails.
+    - This matches scipy.stats.kurtosis(..., fisher=True, bias=False).
+    """
+    x = pd.Series(y).dropna().astype(float).values
+    n = x.size
+    if n < 4:
+        return None
+
+    # Central moments using population denominators (n)
+    mu = x.mean()
+    c = x - mu
+    m2 = (c ** 2).mean()
+    if m2 <= 0:
+        return None
+    m4 = (c ** 4).mean()
+
+    # Unbiased excess kurtosis (Fisher) with small-sample correction
+    g2 = m4 / (m2 ** 2) - 3.0
+    G2 = ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 + 6.0)
+    return float(G2)
+def _interpret_kurtosis(value):
+    if value is None:
+        return "No result (insufficient data)"
+    try:
+        v = float(value)
+    except Exception:
+        return "No result"
+    if v <= 0.5:
+        return "Nearly normally distributed"
+    elif 0.5 < v <= 2:
+        return "Noticeably heavy-tailed"
+    else:
+        return "Very heavy-tailed (outliers dominate)"
+@register
+def kurtosis(y: pd.Series) -> Optional[float]:
+    """Long-range dependence / roughness estimate via log-log scaling."""
+    try:
+        return _kurtosis(y)
+    except Exception:
+        return None
+kurtosis.name = "Kurtosis"
+kurtosis.note = "<=0.5 = normally distr., 0.5<y<=2 = heavy-tailed, >2 = very heavy-tailed."
+kurtosis.interpret = _interpret_kurtosis
+
 
 # Ljung–Box p-value
 def _ljung_box_pvalue(y: pd.Series, lags: int = 20) -> Optional[float]:
@@ -347,9 +394,40 @@ def ljung_box_pvalue(y: pd.Series) -> Optional[float]:
         return _ljung_box_pvalue(y)
     except Exception:
         return None
-ljung_box_pvalue.name = "Ljung-Box p-value"
+ljung_box_pvalue.name = "LJB-p"
 ljung_box_pvalue.note = "H0: no autocorrelation up to the selected lag. Small p rejects H0."
 ljung_box_pvalue.interpret = _interpret_ljung_box
+
+# Ratio of zeros
+def _ratio_zeros(y: pd.Series) -> Optional[float]:
+    """
+    Fraction of exact zeros among non-NaN observations.
+    Returns None if there are no non-NaN values.
+    """
+    x = pd.to_numeric(pd.Series(y), errors="coerce").dropna()
+    n = x.size
+    if n == 0:
+        return None
+    return float((x == 0).sum() / n)
+
+def _interpret_ratio_zeros(value):
+    if value is None:
+        return "No result (insufficient data)"
+    try:
+        v = float(value)
+    except Exception:
+        return "No result"
+    return f"{v*100}% of zeros in time series"
+
+@register
+def ratio_zeros(y: pd.Series) -> Optional[float]:
+    try:
+        return _ratio_zeros(y)
+    except Exception:
+        return None
+ratio_zeros.name = "Ratio Zeros"
+ratio_zeros.note = "Ratio of zeros from 0 (0%) to 1 (100%)."
+ratio_zeros.interpret = _interpret_ratio_zeros
 
 # Runs sign-change ratio
 def _interpret_runs_ratio(value):
@@ -377,7 +455,7 @@ def _runs_ratio_sign_changes(y: pd.Series) -> Optional[float]:
     signs = np.sign(s.values)  # -1, 0, +1
     changes = np.sum(signs[1:] != signs[:-1])
     return float(changes / (n - 1))
-@register
+#@register
 def runs_ratio_sign_changes(y: pd.Series) -> Optional[float]:
     """Share of sign flips in first-differences; lower means smoother/persistent."""
     try:
@@ -388,23 +466,79 @@ runs_ratio_sign_changes.name = "Runs sign-change ratio"
 runs_ratio_sign_changes.note = "Share of sign flips in the signal (0≈none, 1≈every step)."
 runs_ratio_sign_changes.interpret = _interpret_runs_ratio
 
-# Weighted Permutation Entropy
-def _weighted_permutation_entropy(y: pd.Series, m: int = 3, tau: int = 1) -> Optional[float]:
+def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Optional[float]:
+    """
+    Robust weighted permutation entropy (WPE) following the idea of Fadlallah et al. (2013).
+    - Uses local window variance as weights (emphasizes high-variance segments).
+    - Deterministic tie-breaking to avoid random outcomes.
+    - Always returns a float in [0, 1]; adapts m downward if the series is too short.
+    - Same input/output signature as requested.
+
+    Parameters
+    ----------
+    y : pd.Series
+        Time series.
+    m : int, optional
+        Embedding dimension (>=2). If the series is too short, an effective m is chosen.
+    tau : int, optional
+        Time delay (>=1).
+
+    Returns
+    -------
+    Optional[float]
+        Normalized WPE in [0, 1]. (This implementation always returns a float.)
+    """
     s = _as_clean_series(y)
-    if len(s) < m * tau + 1:
-        return None
-    try:
-        X = np.array([s.values[i:i + (m * tau):tau] for i in range(len(s) - (m - 1) * tau)])
-        # weights currently not used in the Shannon calc, but structure allows extension
-        patterns = np.argsort(X, axis=1)
-        _, counts = np.unique(patterns, axis=0, return_counts=True)
-        probs = counts / counts.sum()
-        H = -(probs * np.log(probs + 1e-12)).sum()
-        Hmax = np.log(np.math.factorial(m))
-        wpe = float(H / Hmax)
-        return min(max(wpe, 0.0), 1.0)
-    except Exception:
-        return None
+    x = pd.to_numeric(s, errors="coerce").dropna().astype(float).values
+    n = x.size
+
+    # If extremely short, return a low-entropy boundary value (constant/near-constant behavior)
+    if n < 2:
+        return 0.0
+
+    # Choose an effective m so that at least one window exists: n - (m_eff-1)*tau >= 1
+    m_eff = min(max(2, m), int((n - 1) // tau + 1))
+    L = n - (m_eff - 1) * tau
+    if L <= 0:
+        return 0.0
+
+    # Build embedding (windows) with step tau
+    # Shape: (L, m_eff)
+    idx = np.arange(0, m_eff * tau, tau) + np.arange(L)[:, None]
+    W = x[idx]
+
+    # Deterministic tie-breaking: add a tiny monotonic ramp scaled by local std.
+    # This avoids equal values producing ambiguous orderings without injecting randomness.
+    local_std = np.std(W, axis=1, ddof=1)
+    eps = 1e-12
+    W_tb = W + (eps * (1.0 + local_std[:, None])) * np.arange(m_eff)[None, :]
+
+    # Rank patterns (permutation types)
+    patterns = np.argsort(W_tb, axis=1)
+
+    # Weights: local variance (square of std). Fall back to ones if all ~constant.
+    w = local_std**2
+    if not np.isfinite(w).any() or np.all(w <= 0):
+        w = np.ones(L, dtype=float)
+
+    # Aggregate weights per unique permutation pattern
+    # np.unique on rows gives unique patterns and inverse indices
+    uniq, inv = np.unique(patterns, axis=0, return_inverse=True)
+    P = np.bincount(inv, weights=w, minlength=uniq.shape[0]).astype(float)
+
+    total = float(P.sum())
+    if not np.isfinite(total) or total <= 0:
+        return 1.0
+
+    # Probabilities and Shannon entropy (numerically stable)
+    p = P / total
+    p = np.clip(p, 1e-15, 1.0)
+    H = -np.sum(p * np.log(p))
+
+    # Normalize by maximal entropy log(m!)
+    Hmax = np.log(np.math.factorial(m_eff))
+    wpe = H / Hmax if Hmax > 0 else 0.0
+    return float(np.clip(wpe, 0.0, 1.0))
 def _interpret_wpe(value):
     if value is None:
         return "No result (insufficient data)"
@@ -426,7 +560,7 @@ def weighted_permutation_entropy(y: pd.Series) -> Optional[float]:
         return _weighted_permutation_entropy(y)
     except Exception:
         return None
-weighted_permutation_entropy.name = "Weighted Permutation Entropy"
+weighted_permutation_entropy.name = "W. P. Entropy"
 weighted_permutation_entropy.note = "0 = predictable, 1 = highly complex/random."
 weighted_permutation_entropy.interpret = _interpret_wpe
 

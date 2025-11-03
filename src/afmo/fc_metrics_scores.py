@@ -26,7 +26,7 @@ def predictability(y_true, y_pred, y_past, y_low, y_high, **kwargs) -> dict:
     dict_predictability_metrics = {"predictability": np.around(predictability, 4), **dict_predictability_metrics} 
     return dict_predictability_metrics
 predictability.greater_is_better = True
-predictability.name =' Predictability'
+predictability.name ='Predictability'
 
 @register
 def effectiveness(y_true, y_pred, **kwargs) -> dict:
@@ -61,12 +61,6 @@ def compute_metric(name, y_true, metrics: Optional[Iterable[str]] = None, **kwar
         return {}
     
 def get_metric_value(name, y_true: pd.Series, **kwargs) -> dict:
-    """Compute **all registered time-series features** for a series.
-
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
     try:
         return compute_metric(name, y_true, **kwargs)
     except Exception:

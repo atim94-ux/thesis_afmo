@@ -54,7 +54,6 @@ def rpe(y_true: pd.Series,
         y_past: pd.Series,
         *,
         eps: float = 1e-12, **kwargs) -> Optional[float]:
-    # print('rpe1 ', len(y_true), len(y_pred), len(y_past), y_true.sum(), y_pred.sum(), y_past.sum(), y_true.isna().any(), y_pred.isna().any(), y_past.isna().any())
     """
     Relative percentage error (RPE) in [0, 1], where 0 means a perfect forecast.
 
@@ -83,43 +82,23 @@ def rpe(y_true: pd.Series,
         raise TypeError("All inputs must be pandas Series.")
     
     if y_true.max() == 0 and y_pred.max() == 0:
-        #print('rep1a ')
         return 0.0
     
     if y_past.max() == 0 and y_true.max() == 0 and y_pred.max() == 0:
-        #print('rpe1b')
         return 0.0
     
     if y_past.max() == 0:
-        #print('rpe1c')
         return 1.0
-    
-    #print('rpe ', len(y_pred), len(y_true))
 
-    # # Align forecast vectors by their common index and drop NaNs
-    # common_idx = y_true.index.intersection(y_pred.index)
-    # # if len(common_idx) == 0:
-    # #     return None
-
-    # yt = y_true.loc[common_idx].astype(float)
-    # yp = y_pred.loc[common_idx].astype(float)
     yt = pd.Series(y_true.values, index=range(len(y_true)))
     yp = pd.Series(y_pred.values, index=range(len(y_pred)))
-    #print('rpe ', len(yp), len(yt), type(yp), type(yt), yt.index, yp.index)
     err = (yt - yp).abs().dropna()
-    #print('err ', err)
-    # if err.empty:
-    #     return None
 
     # Scale from past data: MAD about the mean
     past = y_past.astype(float).dropna()
-    # if past.empty:
-    #     return None
 
     med = past.median()
     mad = (past - med).abs().median()
-
-    #print('rpe med mad ', med, mad)
 
     # Fallbacks if MAD is zero (constant or near-constant past)
     if not np.isfinite(mad) or mad <= eps:
@@ -137,8 +116,6 @@ def rpe(y_true: pd.Series,
     rpe_vals = err / (err + scale + eps)
 
     rpe = float(rpe_vals.mean())
-
-    #print('rpe2 ', rpe, err, scale, eps)
 
     if np.isnan(rpe):
         print('ZZZ rpe is None ', scale, eps, len(err), len(y_true), len(y_pred), len(yt), len(yp), common_idx, yt.isna().any(), yp.isna().any(), past.isna().any()) # , yt, yp, past
@@ -193,8 +170,6 @@ def rqe(y_true: pd.Series,
 
     # Robust scale from past data
     past = y_past.astype(float).dropna()
-    # if past.empty:
-    #     return None
 
     mu = past.median()
     mad = (past - mu).abs().median()
@@ -216,7 +191,7 @@ def rqe(y_true: pd.Series,
     rqe_val = err_tot / (err_tot + scale_tot + eps)
 
     if np.isnan(rqe_val):
-        #print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
+        print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
         return 1.0
 
     return float(np.around(rqe_val, 4))
@@ -234,14 +209,9 @@ def mie(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     yl = y_low  if isinstance(y_low,  pd.Series) else pd.Series(y_low)
     yh = y_high if isinstance(y_high, pd.Series) else pd.Series(y_high)
 
-    # print('mie1 ', len(y_true), len(y_low), len(y_high), y_true.sum(), y_low.sum(), y_high.sum(), y_true.isna().any(), y_low.isna().any(), y_high.isna().any())
 
     if y_true.sum() == y_low.sum() == y_high.sum():
-        #print('mie1a')
         return 0.0
-
-    # # Align on the common index and drop rows with any NaNs
-    # df = pd.concat({"y": yt, "low": yl, "high": yh}, axis=1).dropna()
 
     df = pd.DataFrame(index=range(len(yt)), data=np.array([yt, yl, yh]).T, columns=['y', 'low', 'high'])
 
@@ -258,13 +228,10 @@ def mie(y_true, y_low, y_high, **kwargs) -> Optional[float]:
 
     mie = outside.mean()
 
-    #print('mie2 ', mie)
-
     if np.isnan(mie):
         print('ZZZ mie is None ', yt.index, yl.index, yh.index, mie, y_true.sum(), y_low.sum(), y_high.sum(), outside, df, yt, yl, yh)
         return 1.0
 
-    # MIE = mean of outside-indicator = 1 - empirical coverage
     return float(mie)
 mie.greater_is_better = False
 mie.name = 'MIE'
@@ -330,12 +297,6 @@ def compute_metric(name, y_true, metrics: Optional[Iterable[str]] = None, **kwar
         return {}
 
 def get_metric_values(y_true: pd.Series, **kwargs) -> dict:
-    """Compute **all registered time-series features** for a series.
-
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
     try:
         return compute_metrics(y_true, **kwargs)
     except Exception:
@@ -343,12 +304,6 @@ def get_metric_values(y_true: pd.Series, **kwargs) -> dict:
         return {}
     
 def get_metric_value(name, y_true: pd.Series, **kwargs) -> dict:
-    """Compute **all registered time-series features** for a series.
-
-    Returns a mapping ``{feature_name: value_or_None}``. The list of features
-    is discovered dynamically from the central registry in :mod:`afmo.features`,
-    so adding/removing features only requires edits in ``features.py``.
-    """
     try:
         return compute_metric(name, y_true, **kwargs)
     except Exception:

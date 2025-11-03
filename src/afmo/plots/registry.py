@@ -6,12 +6,11 @@ class PlotKind(str, Enum):
     FEATURES_HIST = "features/hist"
     FC_EVAL_HIST = "fc_eval/hist"
     PRED_HIST = "pred/hist"
+    VIOLIN_PRED = "violin/pred"
     PRED_EVAL_HIST = "pred_eval/hist"
     BEST_METHOD_DIST = "best_method/dist"
     BEST_METHOD_QUADRANT = "best_method/quadrant"
     ASSOC_HEATMAPS = "heatmap/assoc"
-    PREDICTORS_VS_FEATURES = "heatmap/predictors_vs_features"
-    #PRED_FEATURE_SUMMARY = "bar/best_worst_features"
     VIOLIN_PRED_EVAL = "violin/pred_eval"
 
 Builder = Callable[[dict, Split], Iterable[PlotArtifact]]

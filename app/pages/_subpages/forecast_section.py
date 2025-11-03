@@ -6,7 +6,8 @@ def run_forecast_section():
     import pandas as pd
     import numpy as np
     from utils.theme_utils import theme_header
-    from afmo.fc_models import get_fcmodel_values
+    from utils.io_utils import _get_selected_series_list, infer_m_from_freq
+    from afmo.fc_models import get_fc_result
 
     # Page header with theme & session controls
     theme_header("Forecast & Accuracy", key="hdr_forecast")
@@ -15,48 +16,6 @@ def run_forecast_section():
     from afmo.plot import forecast_plot as _plot_fc
 
     ensure_state()
-
-    # # Make sure global keys exist
-    # st.session_state.setdefault("models", {})
-
-    # # Initialize active column on first visit so UI shows immediately
-    # if st.session_state.get("active_col") is None:
-    #     _df0 = get_train_df()
-    #     if isinstance(_df0, pd.DataFrame) and not _df0.empty:
-    #         st.session_state["active_col"] = _df0.columns[0]
-    # st.session_state.setdefault("forecasts", {})
-    # st.session_state.setdefault("oos_forecasts", {})  # forecasts aligned to held-out test index (Test Mode)
-
-    # Helper: selected series list from Data page (fallback to single selection here)
-    def _get_selected_series_list(df: pd.DataFrame, fallback: str) -> list[str]:
-        sel = st.session_state.get('selected_cols', [])
-        if isinstance(sel, list) and len(sel) > 0:
-            return [c for c in sel if c in df.columns]
-        return [fallback]
-    
-    def infer_m_from_freq(freq, y_index=None, default=0):
-        """Map pandas freq alias ."""
-        if freq is None and y_index is not None:
-            try:
-                freq = pd.infer_freq(y_index)
-            except Exception:
-                freq = None
-
-        if not freq:
-            return default
-
-        f = str(freq).upper()
-        # common aliases
-        if f in {"A", "AS", "Y", "YS"}:   return 1
-        if f in {"Q", "QS"}:              return 4
-        if f in {"M", "MS"}:              return 12
-        if f.startswith("W"):             return 52           # "W", "W-MON", ...
-        if f in {"D"}:                    return 7            # weekly
-        if f in {"B"}:                    return 5            # weekday
-        if f in {"H"}:                    return 24           # dayly
-        if f in {"T", "MIN"}:             return 60           # hourly
-        if f in {"S"}:                    return 60           # minute
-        return default
     
     # transform string frequencies such as W-MON to integer frequencies
     freq = st.session_state.get("freq")
@@ -64,24 +23,7 @@ def run_forecast_section():
     y_idx = _data.index if isinstance(_data, pd.DataFrame) else None
     m_default = infer_m_from_freq(freq, y_index=y_idx, default=1)
 
-    # # Utility: store OOS forecast aligned to held-out test set (only in Test Mode)
-    # def _maybe_store_oos_forecast(model_key: str, fc: pd.DataFrame, series: str):
-    #     # Forecast page: Test Mode disabled, do nothing here
-    #     return
-    #     df_te = get_test_df()
-    #     if df_te is None or series not in df_te.columns:
-    #         return
-    #     y_test = df_te[series].dropna()
-    #     if len(y_test) == 0 or len(fc) != len(y_test):
-    #         return
-    #     fc_aligned = fc.copy()
-    #     fc_aligned.index = y_test.index
-    #     st.session_state["oos_forecasts"][model_key] = fc_aligned
-
     st.title("Forecast")
-
-    # df_train = get_train_df()
-    # df_test = get_test_df()
 
     # get uploaded data set
     data = st.session_state['data']
@@ -90,7 +32,7 @@ def run_forecast_section():
         st.warning("Please load data on the Import page first.")
         return
 
-    # --- Series selection (now multi-select; synced with Data page) ---
+    # Series selection
     default_fallback = st.session_state.get("active_col")
     if default_fallback not in data.columns:
         default_fallback = list(data.columns)[0]
@@ -111,11 +53,11 @@ def run_forecast_section():
 
     st.markdown("---")
 
-    # --- Global controls ---
+    # Global controls
     left, right = st.columns([1, 1])
     with left:
         from afmo.core.registry import FC_MODELS
-        available_modes = [n for n in FC_MODELS.keys()] #  if n in {"AUTO (auto_arima)", "SARIMA", "ARIMA", "ETS"}
+        available_modes = [n for n in FC_MODELS.keys()][:-1] # exclude LightGBM for now
         if not available_modes:
             available_modes = ["AUTOARIMA"]
         mode = st.selectbox(
@@ -127,7 +69,7 @@ def run_forecast_section():
     with right:
         c_h = st.number_input("Forecast horizon (steps)", min_value=2, max_value=10000, value=int(st.session_state.get("fc_horizon", 12)), step=1, key="forecast_horizon")
 
-    # --- AUTO-ARIMA ---
+    # AUTO-ARIMA
     if mode == "AUTOARIMA":
         with st.expander("AUTO-ARIMA settings", expanded=True):
             seasonal = st.checkbox("Allow seasonality", value=False, key="auto_seasonal")
@@ -145,7 +87,7 @@ def run_forecast_section():
                 with st.spinner(f"Fitting AUTO-ARIMA for {series}…"):
                     y_train = data[series].dropna()
 
-                    dict_res = get_fcmodel_values(name="AUTOARIMA", y=y_train, steps=int(c_h), seasonal=seasonal,
+                    dict_res = get_fc_result(name="AUTOARIMA", y=y_train, steps=int(c_h), seasonal=seasonal,
                         m=int(m) if seasonal and m > 0 else 1,
                         max_p=int(max_p), max_d=int(max_d), max_q=int(max_q),
                         max_P=int(max_P), max_D=int(max_D), max_Q=int(max_Q),
@@ -153,23 +95,6 @@ def run_forecast_section():
                     key = dict_res["model_key"]
                     fc = dict_res["forecast"]
                     res = dict_res["model"]
-
-                    # model = pm.auto_arima(
-                    #     y_train,
-                    #     seasonal=seasonal,
-                    #     m=int(m) if seasonal and m > 0 else 0,
-                    #     max_p=int(max_p), max_d=int(max_d), max_q=int(max_q),
-                    #     max_P=int(max_P), max_D=int(max_D), max_Q=int(max_Q),
-                    #     information_criterion=ic,
-                    #     error_action="ignore", suppress_warnings=True, stepwise=True,
-                    # )
-                    # preds, conf = model.predict(n_periods=int(c_h), return_conf_int=True)
-                    # # Build a future index robust to DatetimeIndex/PeriodIndex/RangeIndex
-
-                    # h = int(c_h)
-                    # idx = _make_future_index(y_train.index, h)
-                    # fc = pd.DataFrame({"mean": preds, "lower": conf[:, 0], "upper": conf[:, 1]}, index=idx)
-                    # key = f"AUTO | {series}"
 
                     st.session_state["model_name"][key] = mode
                     st.session_state["model_params"][key] = {
@@ -185,7 +110,6 @@ def run_forecast_section():
                     }
                     st.session_state["models"][key] = res
                     st.session_state["forecasts"][key] = fc.copy()
-                    #_maybe_store_oos_forecast(key, fc, series)
                     st.success(f"Stored forecast: {key}")
                 if st.session_state.get("_active_page") == "Forecast & Accuracy":
                     st.plotly_chart(
@@ -193,7 +117,7 @@ def run_forecast_section():
                     use_container_width=True
                 )
 
-    # --- SARIMA ---
+    # SARIMA
     if mode == "SARIMA":
         with st.expander("SARIMA settings", expanded=True):
             p = st.number_input("p", 0, 10, 1, step=1, key="sarima_p")
@@ -209,14 +133,10 @@ def run_forecast_section():
                 with st.spinner(f"Fitting SARIMA for {series}…"):
                     y_train = data[series].dropna()
 
-                    dict_res = get_fcmodel_values(name="SARIMA", y=y_train, steps=int(c_h), order=(int(p), int(d), int(q)), seasonal_order=(int(P), int(D), int(Q), int(m)))
+                    dict_res = get_fc_result(name="SARIMA", y=y_train, steps=int(c_h), order=(int(p), int(d), int(q)), seasonal_order=(int(P), int(D), int(Q), int(m)))
                     key = dict_res["model_key"]
                     fc = dict_res["forecast"]               
                     res = dict_res["model"]
-
-                    # res = fit_sarima(y_train, order=(int(p), int(d), int(q)), seasonal_order=(int(P), int(D), int(Q), int(m)))
-                    # fc = forecast_sarima(res, steps=int(c_h))
-                    # key = f"SARIMA(p,d,q)={(int(p),int(d),int(q))} (P,D,Q,m)={(int(P),int(D),int(Q),int(m))} | {series}"
 
                     st.session_state["models"][key] = res
                     st.session_state["model_name"][key] = mode
@@ -225,7 +145,6 @@ def run_forecast_section():
                         'seasonal_order': (P, D, Q, m)
                     }
                     st.session_state["forecasts"][key] = fc.copy()
-                    #_maybe_store_oos_forecast(key, fc, series)
                     st.success(f"Stored forecast: {key}")
                 if st.session_state.get("_active_page") == "Forecast & Accuracy":
                     st.plotly_chart(
@@ -233,7 +152,7 @@ def run_forecast_section():
                     use_container_width=True
                 )
 
-    # --- ARIMA ---
+    # ARIMA
     if mode == "ARIMA":
         with st.expander("ARIMA settings", expanded=True):
             p = st.number_input("p", 0, 10, 1, step=1, key="arima_p")
@@ -244,7 +163,7 @@ def run_forecast_section():
             for series in sel_series:
                 with st.spinner(f"Fitting ARIMA for {series}…"):
                     y_train = data[series].dropna()
-                    dict_res = get_fcmodel_values(name="ARIMA", y=y_train, steps=int(c_h), order=(int(p), int(d), int(q)))
+                    dict_res = get_fc_result(name="ARIMA", y=y_train, steps=int(c_h), order=(int(p), int(d), int(q)))
                     key = dict_res["model_key"]
                     fc = dict_res["forecast"]
                     res = dict_res["model"]
@@ -255,7 +174,6 @@ def run_forecast_section():
                         'order': (p, d, q)
                     }
                     st.session_state["forecasts"][key] = fc.copy()
-                    #_maybe_store_oos_forecast(key, fc, series)
                     st.success(f"Stored forecast: {key}")
                 if st.session_state.get("_active_page") == "Forecast & Accuracy":
                     st.plotly_chart(
@@ -263,7 +181,7 @@ def run_forecast_section():
                         use_container_width=True
                     )
 
-    # --- ETS ---
+    # ETS
     if mode == "ETS":
         with st.expander("ETS settings", expanded=True):
             st.caption("AUTO will pick a suitable ETS configuration.")
@@ -271,21 +189,15 @@ def run_forecast_section():
             seasonal = st.selectbox("Seasonal", [None, "add", "mul"], index=0, key="ets_seasonal")
             m = st.number_input("Seasonal period m", 0, 365, int(m_default), step=1, key="ets_m")
 
-        # c1, c2 = st.columns(2)
-        # with c1:
         if st.button("Fit ETS (AUTO) & Forecast", key="btn_ets_auto"):
             for series in sel_series:
                 with st.spinner(f"Fitting ETS (AUTO) for {series}…"):
                     y_train = data[series].dropna()
 
-                    dict_res = get_fcmodel_values(name="ETS", y=y_train, steps=int(c_h), trend=trend, seasonal=seasonal, m=m)
+                    dict_res = get_fc_result(name="ETS", y=y_train, steps=int(c_h), trend=trend, seasonal=seasonal, m=m)
                     key = dict_res["model_key"]
                     fc = dict_res["forecast"]
                     res = dict_res["model"]
-
-                    # res = fit_ets(y_train, trend=None, seasonal=None, seasonal_periods=None)
-                    # fc = forecast_ets(res, steps=int(c_h))
-                    # key = f"ETS(AUTO) | {series}"
 
                     st.session_state["models"][key] = res
                     st.session_state["model_name"][key] = mode
@@ -295,58 +207,16 @@ def run_forecast_section():
                         'm': m
                     }
                     st.session_state["forecasts"][key] = fc.copy()
-                    #_maybe_store_oos_forecast(key, fc, series)
                     st.success(f"Stored forecast: {key}")
                 if st.session_state.get("_active_page") == "Forecast & Accuracy":
                     st.plotly_chart(
                     _plot_fc(data, series, fc, title=key),
                     use_container_width=True
                 )
-            # with c2:
-            #     if st.button("Fit ETS & Forecast", key="btn_ets"):
-            #         for series in sel_series:
-            #             with st.spinner(f"Fitting ETS for {series}…"):
-            #                 y_train = df_train[series].dropna()
-
-            #                 sp = int(m) if int(m) > 0 else None
-            #                 res = fit_ets(y_train, trend=trend, seasonal=seasonal, seasonal_periods=sp)
-            #                 fc = forecast_ets(res, steps=int(c_h))
-            #                 key = f"ETS(trend={trend},seasonal={seasonal},m={sp}) | {series}"
-
-            #                 st.session_state["models"][key] = res
-            #                 st.session_state["forecasts"][key] = fc.copy()
-            #                 _maybe_store_oos_forecast(key, fc, series)
-            #                 st.success(f"Stored forecast: {key}")
-            #             st.plotly_chart(
-            #                 _plot_fc(df_train, series, fc, title=key),
-            #                 use_container_width=True
-            #             )
-
-    # fcs = st.session_state.get("forecasts", {})
-    # if not fcs:
-    #     st.caption("No saved forecasts yet. Fit a model above to store its forecast.")
-    # else:
-    #     keys = list(fcs.keys())
-    #     # Let user pick one or more to display
-    #     sel_keys = st.multiselect("Select forecasts to display", options=keys, default=keys[: min(3, len(keys))])
-    #     if sel_keys:
-    #         for key in sel_keys:
-    #             fc = fcs.get(key)
-    #             # Parse series from key suffix " | series"
-    #             series = key.split("|")[-1].strip() if "|" in key else st.session_state.get("active_col")
-    #             if series and series in data.columns and fc is not None and isinstance(fc, pd.DataFrame):
-    #                 st.plotly_chart(_plot_fc(data, series, fc, title=key), use_container_width=True)
-    #             else:
-    #                 st.warning(f"Cannot display: {key} (series missing or forecast empty).")
-    #     # Optional: allow clearing explicitly
-    #     with st.expander("Danger zone"):
-    #         if st.button("Clear all saved forecasts", type="secondary"):
-    #             st.session_state["forecasts"] = {}
-    #             st.success("Cleared saved forecasts.")
 
     st.markdown("---")
 
-    # Quick list of saved forecast keys (for transparency)
+    # Quick list of saved forecast keys
     _keys = list(st.session_state.get("forecasts", {}).keys())
     if _keys:
         with st.expander("Saved forecast keys", expanded=False):
@@ -354,7 +224,7 @@ def run_forecast_section():
     st.subheader("Previously fitted forecasts")
     _fcs = st.session_state.get("forecasts", {})
     if _fcs:
-        # Display all stored forecasts (as they were created), using the current df_train for context
+        # Display all stored forecasts (as they were created)
         for _key, _fc in _fcs.items():
             try:
                 _series = _key.split("|")[-1].strip() if "|" in _key else st.session_state.get("active_col")

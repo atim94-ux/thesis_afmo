@@ -5,7 +5,7 @@ def run_evaluation_section():
     import streamlit as st
     import pandas as pd
     from utils.state_utils import ensure_state
-    from afmo.predictors import get_pred_values
+    from afmo.predictors import get_pred_value
 
     ensure_state()
 
@@ -30,7 +30,6 @@ def run_evaluation_section():
             if label in pred_map:
                 dict_res = pred_map[label]
                 st.subheader(model)
-                # dict_res: metric_name -> df with mean/lower/upper in first row
                 try:
                     table = pd.DataFrame({k: v.iloc[0] for k, v in dict_res.items()}).T
                 except Exception:
@@ -38,7 +37,7 @@ def run_evaluation_section():
                 table.index.name = "metric"
                 st.dataframe(table, use_container_width=True)
 
-    # --- Data & available models
+    # Data & available models
     data = st.session_state.get("data", None)
     if data is None or not isinstance(data, pd.DataFrame) or data.empty:
         st.title("Evaluation")
@@ -66,7 +65,7 @@ def run_evaluation_section():
         return
 
     # Persist active tab via radio
-    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Simulated CV", "Cl_KMeans_CV", "Cl_Hier_CV",
+    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Similarity CV", "Cl_KMeans_CV", "Cl_Hier_CV",
                    "Cl_Density_CV", "Meta-Learning", "AUTO"]
     active_tab = st.radio(
         "View",
@@ -83,7 +82,7 @@ def run_evaluation_section():
     forecasts_map = st.session_state.get("forecasts", {})
     st.session_state.setdefault("predictions", {})
 
-    # --- In-sample
+    # In-sample
     if active_tab == "In-sample (fitted values)":
         st.subheader("In-sample (fitted values)")
         if st.button("Perform In-sample fit", key="btn_insample", disabled=False):
@@ -93,7 +92,7 @@ def run_evaluation_section():
                 y_pred = forecasts_map.get(model, {}).get("is")
                 if y_pred is None:
                     continue
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='insample',
                     y=y,
                     model_name=model_name_map.get(model, ""),
@@ -103,14 +102,14 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"In-sample fit": dict_res})
         _render_eval_results(sel_models, "In-sample fit")
 
-    # --- Backtest
+    # Backtest
     if active_tab == "Backtest":
         st.subheader("Backtest with holdout k")
         if st.button("Perform Backtest", key="btn_backtest", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name].iloc[:-int(h)]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='backtest_k',
                     y=y,
                     model_name=model_name_map.get(model, ""),
@@ -120,14 +119,14 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"Backtest": dict_res})
         _render_eval_results(sel_models, "Backtest")
 
-    # --- Rolling CV
+    # Rolling CV
     if active_tab == "Rolling CV":
         st.subheader("Rolling origin CV")
         if st.button("Perform RollingCV", key="btn_rolling_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='rolling_cv',
                     y=y,
                     model_name=model_name_map.get(model, ""),
@@ -137,14 +136,14 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"RollingCV": dict_res})
         _render_eval_results(sel_models, "RollingCV")
 
-    # --- Simulated CV
-    if active_tab == "Simulated CV":
+    # Simulated CV
+    if active_tab == "Similarity CV":
         st.subheader("Feature-based Similarity CV based on cross-validated data set")
         if st.button("Perform SimCV", key="btn_sim_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='sim_cv',
                     df=data,
                     y=y,
@@ -156,14 +155,14 @@ def run_evaluation_section():
         _render_eval_results(sel_models, "SimCV")
 
 
-    # --- Clustering KMeans CV
+    # Clustering KMeans CV
     if active_tab == "Cl_KMeans_CV":
         st.subheader("Feature-based KMeans Clustering based on cross-validated data set")
         if st.button("Perform Clustering KMeans CV", key="btn_cl_kmeans_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='cl_kmeans_cv',
                     df=data,
                     y=y,
@@ -174,14 +173,14 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClKMeansCV": dict_res})
         _render_eval_results(sel_models, "ClKMeansCV")
 
-        # --- Clustering KMeans CV
+        # Clustering KMeans CV
     if active_tab == "Cl_Hier_CV":
         st.subheader("Feature-based Hierarchical Clustering based on cross-validated data set")
         if st.button("Perform Clustering Hierarchical CV", key="btn_cl_hier_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='cl_hier_cv',
                     df=data,
                     y=y,
@@ -192,14 +191,14 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClHierCV": dict_res})
         _render_eval_results(sel_models, "ClHierCV")
 
-        # --- Clustering KMeans CV
+        # Clustering KMeans CV
     if active_tab == "Cl_Density_CV":
         st.subheader("Feature-based Density Clustering based on cross-validated data set")
         if st.button("Perform Clustering Density CV", key="btn_cl_density_cv", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='cl_density_cv',
                     df=data,
                     y=y,
@@ -222,14 +221,14 @@ def run_evaluation_section():
         else:
             st.info("Loading a pretrained meta-learning model is not yet implemented.")
 
-    # --- AUTO (BestMethod)
+    # AUTO (BestMethod)
     if active_tab == "AUTO":
         st.subheader("Select best performing based evaluation method based on cross-validated data set.")
         if st.button("Perform BestMethod", key="btn_best", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
                 y = data[series_name].iloc[:-int(h)]
-                dict_res, _ = get_pred_values(
+                dict_res, _ = get_pred_value(
                     name='best_method',
                     df=data,
                     y=y,

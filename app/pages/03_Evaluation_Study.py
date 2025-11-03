@@ -4,40 +4,18 @@ from utils.state_utils import ensure_state
 from utils.theme_utils import theme_header
 from utils.persist_utils import pack_study_results, unpack_study_results
 
-# Unified plot build + collector
 from afmo.plots.build import build_all
 from afmo.plots import PlotCollector
 from afmo.plots.registry import PlotKind
 
-from afmo.study import run_experiment
+from afmo.study import run_experiment, run_experiment_split
 from afmo.helpers import freq_to_periods_per_year
 
 st.session_state["_active_page"] = "Study"
 
-# def _run_study(df, freq_label: str, *, n: int, fc_horizon: int, model_name: str, model_params: dict):
-#     if df is None or getattr(df, "empty", True):
-#         st.warning("No data loaded. Please import data on the Data page first.")
-#         return None
-#     if not freq_label:
-#         st.warning("No frequency set. Please set frequency on the Data page.")
-#         return None
-#     with st.spinner("Running evaluation study..."):
-#         out = run_experiment(
-#             df=df,
-#             freq=freq_to_periods_per_year(freq_label),
-#             fc_horizon=fc_horizon,
-#             n=n,
-#             model_name=model_name,
-#             model_params=model_params
-#         )
-#     return out
-
-
 def _header_export_button() -> None:
     """Render 'Download all plots' in the header (using the current collector)."""
     collector: PlotCollector | None = st.session_state.get("plot_collector")
-    # print('collector', collector)
-    # print('collector2', not collector.all())
     if not collector or not collector.all():
         st.button("Download all plots", disabled=True, help="No plots collected yet.")
         return
@@ -56,16 +34,22 @@ def _render_study_results(dict_res: dict) -> None:
         PlotKind.FEATURES_HIST,
         PlotKind.FC_EVAL_HIST,
         PlotKind.PRED_HIST,
+        PlotKind.VIOLIN_PRED,
         PlotKind.PRED_EVAL_HIST,
         PlotKind.ASSOC_HEATMAPS,
-        PlotKind.PREDICTORS_VS_FEATURES,
         PlotKind.BEST_METHOD_DIST,
         PlotKind.BEST_METHOD_QUADRANT,
         PlotKind.VIOLIN_PRED_EVAL,
-        #PlotKind.PRED_FEATURE_SUMMARY,
     ]
 
     collector = build_all(dict_res, kinds=selected_kinds, splits=("train","val","test"))
+    from afmo.plots.utils import apply_pretty_names_to_collector
+    # Apply pretty names across all plot titles, axis titles, legend entries, annotations, tick labels, etc.
+    apply_pretty_names_to_collector(
+        collector,
+        case_insensitive=True,   # replace regardless of case
+        whole_words=False        # also replace substrings
+    )
     st.session_state["plot_collector"] = collector
 
     # Section labels
@@ -75,11 +59,10 @@ def _render_study_results(dict_res: dict) -> None:
         PlotKind.PRED_HIST: "Prediction histograms",
         PlotKind.PRED_EVAL_HIST: "Prediction-eval histograms",
         PlotKind.ASSOC_HEATMAPS: "Association heatmaps (ρ in [-1, 1])",
-        PlotKind.PREDICTORS_VS_FEATURES: "Predictors vs Features (per pred_metric × fc_metric)",
         PlotKind.BEST_METHOD_DIST: "Best method frequency",
-        PlotKind.BEST_METHOD_QUADRANT: "Best-method evaluation (quadrant)",
+        PlotKind.BEST_METHOD_QUADRANT: "Best-method evaluation",
         PlotKind.VIOLIN_PRED_EVAL: "Prediction-eval violins",
-        #PlotKind.PRED_FEATURE_SUMMARY: "Best/Worst features (mean ρ)",
+        PlotKind.VIOLIN_PRED: "Prediction violins (mean/lower/upper)",
     }
 
     # Render grouped by kind (consistent ordering) with one-time 3-column layout per section
@@ -109,10 +92,40 @@ def _show_study_results(dict_res: dict) -> None:
     # Render the unified plots
     _render_study_results(dict_res)
 
+# Always restore raw Python types from whatever we have in session
+def _load_study_results_from_session() -> dict | None:
+    # If already a plain dict, just return it
+    res = st.session_state.get("study_results", None)
+    if isinstance(res, dict):
+        return res
+
+    # Otherwise try to unpack from the packed payload
+    packed = st.session_state.get("study_results_pack", None)
+    if packed is None:
+        return None
+    try:
+        res = unpack_study_results(packed)
+        # keep both forms in session for later reuse
+        st.session_state["study_results"] = res
+        st.session_state["study_results_pack"] = packed
+        return res
+    except Exception as e:
+        st.warning(f"Failed to unpack study results: {e}")
+        return None
+
+
 def _page():
+    try:
+        from utils.persist_utils import pack_study_results, unpack_study_results
+    except Exception:
+        try:
+            from afmo.utils.persist_utils import pack_study_results, unpack_study_results
+        except Exception:
+            pack_study_results = lambda x: x
+            unpack_study_results = lambda x: x
+
     ensure_state()
 
-    # 1) Reserve a top-of-page slot for the header
     header_slot = st.empty()
 
     st.title("Study Evaluation")
@@ -120,55 +133,112 @@ def _page():
         st.warning("Please load data & frequency first.")
     disabled_btn = not ("data" in st.session_state and "freq" in st.session_state)
 
-    # Let the user choose whether AUTOARIMA should be seasonal
-    # Uses a toggle so it is immediately visible and easy to change
-    TOGGLE_KEY = "study_toggle_seasonal"
-    if disabled_btn:
-        st.toggle(
-            "Seasonal model (AUTOARIMA)",
-            value=st.session_state.get(TOGGLE_KEY, False),
-            key="study_toggle_seasonal_preview",
-            disabled=True,
-            help="Controls auto_arima(seasonal=...). Turn on for seasonal ARIMA."
-        )
-        seasonal_choice = False
-    else:
-        seasonal_choice = st.toggle(
-            "Seasonal model (AUTOARIMA)",
-            value=st.session_state.get(TOGGLE_KEY, False),
-            key=TOGGLE_KEY,
-            help="Controls auto_arima(seasonal=...). Turn on for seasonal ARIMA."
-        )
-
     if st.button("Perform evaluation study", key="btn_study", disabled=disabled_btn):
-        from afmo.study import run_experiment
-        from afmo.helpers import freq_to_periods_per_year
-        with st.spinner("Running evaluation study..."):
-            dict_res = run_experiment(
-                df=st.session_state["data"],
-                freq=freq_to_periods_per_year(st.session_state["freq"]),
-                fc_horizon=12,
-                n=5,
-                model_name='AUTOARIMA',
-                model_params={'m': freq_to_periods_per_year(st.session_state["freq"]),
-                'seasonal': seasonal_choice
-                }
-            )
+        # set splitting True to calculate only parts of study.
+        splitting = False
+        model_name = "LightGBM" # "AUTOARIMA" #, "LightGBM"
+        seasonal = True
+        m = freq_to_periods_per_year(st.session_state["freq"])
+        if splitting:
+            # test how much splits we must do.
+            if st.session_state.get("study_results", None) is None:
+                # run for train
+                with st.spinner("Running evaluation study..."):
+                    dict_res = run_experiment_split(
+                        df=st.session_state["data"],
+                        split_name='train',
+                        freq=m,
+                        fc_horizon=26,
+                        n=5,
+                        model_name=model_name,
+                        model_params={'m': m, 'seasonal': seasonal}
+                    )
+            elif 'val' not in list(st.session_state["study_results"]["splits"].keys()):
+                # run for val
+                with st.spinner("Running evaluation study..."):
+                    dict_res = st.session_state["study_results"]
+                    dict_res["splits"]["val"] = run_experiment_split(
+                        df=st.session_state["data"],
+                        split_name='val',
+                        out=st.session_state["study_results"],
+                        freq=m,
+                        fc_horizon=26,
+                        n=5,
+                        model_name=model_name,
+                        model_params={'m': m, 'seasonal': seasonal}
+                    )["splits"]["val"]
+            elif 'test' not in list(st.session_state["study_results"]["splits"].keys()):  
+                # run for test
+                with st.spinner("Running evaluation study..."):
+                    dict_res = st.session_state["study_results"]
+                    dict_res["splits"]["test"] = run_experiment_split(
+                        df=st.session_state["data"],
+                        split_name='test',
+                        out=st.session_state["study_results"],
+                        freq=m,
+                        fc_horizon=26,
+                        n=5,
+                        model_name=model_name,
+                        model_params={'m': m, 'seasonal': seasonal}
+                    )["splits"]["test"]
+            else:
+                dict_res = st.session_state["study_results"]
+        else:
+            with st.spinner("Running evaluation study..."):
+                dict_res = run_experiment(
+                    df=st.session_state["data"],
+                    freq=m,
+                    fc_horizon=26,
+                    n=5,
+                    model_name=model_name,
+                    model_params={'m': m, 'seasonal': seasonal}
+                )
+
+        # Store both raw and packed forms in session
         st.session_state["study_results"] = dict_res
-        st.session_state["study_results_pack"] = pack_study_results(dict_res)
+        try:
+            st.session_state["study_results_pack"] = pack_study_results(dict_res)
+        except Exception as e:
+            st.warning(f"Packing study results failed, using raw only: {e}")
+            st.session_state["study_results_pack"] = None
+        # Show progress to the user
+        if 'test' in st.session_state["study_results"]["splits"]:
+            st.info("Study is finished. Save results or press plot button.")
+        elif 'val' in st.session_state["study_results"]["splits"]:
+            st.info("Study has been run for train and val data only. Press perform Button again to calculate for all data.")
+        else:
+            st.info("Study has been run for train data only. Press perform Button again to calculate for train and val data.")
+        # Rerun
         st.rerun()
 
-    if st.session_state.get("study_results") is None:
+    if st.session_state.get("study_results", None) is not None:
+        st.session_state["study_results"] = unpack_study_results(st.session_state.get("study_results_pack", None))
+        if 'test' in st.session_state["study_results"]["splits"]:
+            st.info("Study is finished. Save results or press plot button.")
+        elif 'val' in st.session_state["study_results"]["splits"]:
+            st.info("Study has been run for train and val data only. Press perform Button again to calculate for all data.")
+        else:
+            st.info("Study has been run for train data only. Press perform Button again to calculate for train and val data.")
+
+    results = st.session_state.get("study_results", None)
+    if results is None:
+        try:
+            results = _load_study_results_from_session()
+        except:
+            with header_slot.container():
+                theme_header("Evaluate study", key="evaluate_study", right_extra=_header_export_button)
+            st.info("No study results in session. Please run a study first on 'Perform evaluation study'.")
+            return
+
+    if st.session_state.get("study_results", None) is not None:
+        if st.button("Plot results", key="btn_plot", disabled=disabled_btn):
+            with st.spinner("Plot study results ..."):
+                # build plots
+                _show_study_results(results)
+
+    if st.session_state.get("study_results", None) is not None:
+        # Render header in reserved slot - button active
         with header_slot.container():
             theme_header("Evaluate study", key="evaluate_study", right_extra=_header_export_button)
-        st.info("No study results in session. Please run a study first on 'Run study'.")
-        return
-
-    # build plots
-    _show_study_results(st.session_state["study_results"])
-
-    # Render header in reserved splot - button active
-    with header_slot.container():
-        theme_header("Evaluate study", key="evaluate_study", right_extra=_header_export_button)
 
 _page()
