@@ -39,11 +39,11 @@ from afmo.core.registry import (
 )
 
 # payload helper must stay exactly as-is from a caller’s perspective
-def stash_simcv_payload(*, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None) -> str:
+def stash_simcv_payload(*, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None) -> str:
     """Serialize payload to a temp file and return its absolute path."""
     path = os.path.join(tempfile.gettempdir(), f"simcv_{uuid4().hex}.pkl")
     with open(path, "wb") as f:
-        pickle.dump({"df_train": df_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "fc_train": fc_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump({"Y_train": Y_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "fc_train": fc_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
     return path
 
 def _resolve_registry(param_value, fallback_registry, display_name: str):
@@ -173,7 +173,7 @@ def make_predictions(df_split: pd.DataFrame,
     predictors_to_run = [name for name in PREDICTORS.keys()
                          if name.lower() != "best_method" and name.lower() not in ex_lower]
 
-    payload_path = stash_simcv_payload(df_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, X_train=X, fc_train=fc)
+    payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, X_train=X, fc_train=fc)
 
     pred: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dict_nearest_ts: Dict[str, Dict] = {}
@@ -185,13 +185,14 @@ def make_predictions(df_split: pd.DataFrame,
                         name=predictor_name,
                         df=df_train,
                         Y=df_split.iloc[:-fc_horizon],
+                        Y_to_pred=df_split.iloc[:-fc_horizon],
                         model_name=model_name,
                         model_params={
                             "__user__": dict(model_params),
                             "__meta__": {"_simcv_payload_path": payload_path},
                         },
                         fc_horizon=fc_horizon,
-                        df_train=df_train,
+                        Y_train=df_train,
                         X_train=X,
                         X_raw_train=X_raw,
                         X_reduced_train=X_reduced,
@@ -199,8 +200,8 @@ def make_predictions(df_split: pd.DataFrame,
                         fc_train=fc
                         ) 
             for ts_name in df_split.columns:
-                if isinstance(dict_info, dict) and 'nearest_ts' in dict_info:
-                    dict_nearest_ts[str(ts_name)] = dict_info['nearest_ts']
+                if isinstance(dict_info, dict) and 'X' in dict_info:
+                    dict_nearest_ts[str(ts_name)] = dict_info['per_ts'][ts_name]['nearest_ts']
                 if isinstance(dict_info, dict) and 'X' in dict_info:
                     dict_info_all[str(ts_name)] = dict_info
             pred[predictor_name] = per_ts

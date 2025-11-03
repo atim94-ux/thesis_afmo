@@ -144,7 +144,7 @@ def run_evaluation_section():
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
                     name='sim_cv',
-                    df=data,
+                    Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
                     model_params=model_params_map.get(model, {}),
@@ -163,7 +163,7 @@ def run_evaluation_section():
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
                     name='cl_kmeans_cv',
-                    df=data,
+                    Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
                     model_params=model_params_map.get(model, {}),
@@ -181,7 +181,7 @@ def run_evaluation_section():
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
                     name='cl_hier_cv',
-                    df=data,
+                    Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
                     model_params=model_params_map.get(model, {}),
@@ -199,7 +199,7 @@ def run_evaluation_section():
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
                     name='cl_density_cv',
-                    df=data,
+                    Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
                     model_params=model_params_map.get(model, {}),
@@ -217,7 +217,7 @@ def run_evaluation_section():
                 y = data[series_name].iloc[:-int(h)]
                 dict_res, _ = get_pred_value(
                     name='best_method',
-                    df=data,
+                    Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
                     model_params=model_params_map.get(model, {}),
