@@ -573,13 +573,24 @@ weighted_permutation_entropy.interpret = _interpret_wpe
 def trend_strength(y: pd.Series) -> Optional[float]:
     try:
         s = _as_clean_series(y)
-        period = infer_period(y)
-        if len(s) < 2 * period:
-            if len(s) < 2:
-                return 0.0
+        period = infer_period(s)
+
+        # Use STL-based trend strength if possible
+        strength = calculate_trend_strength(s, period)
+        if strength is not None:
+            return strength
+
+        # Fallback: use linear regression R-squared for short series
+        if len(s) < 2:
+            return 0.0
+
+        try:
             slope, _, r_value, _, _ = linregress(x=np.arange(len(s)), y=s.values)
-            return abs(r_value ** 2)  # r-squared as trend strength
-        return calculate_trend_strength(s, period)
+            r_squared = abs(r_value ** 2)
+            # Scale R-squared to be more comparable to STL-based strength
+            return min(1.0, r_squared * 1.5)  # R-squared tends to be conservative
+        except Exception:
+            return 0.0
 
     except Exception:
         return None
@@ -601,7 +612,23 @@ def seasonal_strength(y: pd.Series) -> Optional[float]:
         s = _as_clean_series(y)
         period = infer_period(s)
 
-        return calculate_seasonal_strength(s, period)
+        # Use STL-based seasonal strength if possible
+        strength = calculate_seasonal_strength(s, period)
+        if strength is not None:
+            return strength
+
+        # Fallback: use ACF-based seasonal strength for short series
+        if len(s) < period * 2:
+            # For short series, use ACF at seasonal lag as proxy
+            try:
+                acf_vals = s.autocorr(lag=period)
+                if acf_vals is not None and not np.isnan(acf_vals):
+                    return float(abs(acf_vals))
+            except Exception:
+                pass
+
+        # Final fallback: return 0 for no detectable seasonality
+        return 0.0
     except Exception:
         return None
 
@@ -616,18 +643,246 @@ seasonal_strength.interpret = lambda v: (
 )
 
 # ACF Lag 1 (Low Complexity)
+@register
+def acf_lag1(y: pd.Series) -> Optional[float]:
+    """Autocorrelation at lag 1."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 2:
+            return None
+        return s.autocorr(lag=1)
+    except Exception:
+        return None
+
+acf_lag1.name = "ACF Lag 1"
+acf_lag1.note = "Autocorrelation at lag 1."
+acf_lag1.group = 'meta_learning'
+acf_lag1.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Negative autocorrelation" if v < -0.5 else "Weak autocorrelation" if abs(v) < 0.3 else "Strong autocorrelation")
+)
+
 # Series Length (Very Low Complexity)
+@register
+def series_length(y: pd.Series) -> Optional[float]:
+    """Length of the time series."""
+    try:
+        s = _as_clean_series(y)
+        return float(len(s))
+    except Exception:
+        return None
 
-# Priority 2
+series_length.name = "Series Length"
+series_length.note = "Number of observations in the series."
+series_length.group = 'meta_learning'
+series_length.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Very short" if v < 50 else "Short" if v < 100 else "Medium" if v < 200 else "Long")
+)
+
 # Skewness (Very Low Complexity)
+@register
+def skewness(y: pd.Series) -> Optional[float]:
+    """Skewness of the time series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        return float(s.skew())
+    except Exception:
+        return None
+
+skewness.name = "Skewness"
+skewness.note = "Measure of asymmetry in the distribution."
+skewness.group = 'meta_learning'
+skewness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Left-skewed" if v < -0.5 else "Symmetric" if abs(v) < 0.5 else "Right-skewed")
+)
+
 # Kurtosis (Very Low Complexity)
+@register
+def kurtosis(y: pd.Series) -> Optional[float]:
+    """Kurtosis of the time series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 4:
+            return None
+        return float(s.kurtosis())
+    except Exception:
+        return None
+
+kurtosis.name = "Kurtosis"
+kurtosis.note = "Measure of tail heaviness."
+kurtosis.group = 'meta_learning'
+kurtosis.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Light-tailed" if v < 0 else "Normal" if v < 3 else "Heavy-tailed")
+)
+
 # Differencing ACF1 (Low Complexity)
+@register
+def diff_acf_lag1(y: pd.Series) -> Optional[float]:
+    """ACF at lag 1 of differenced series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        diff_s = s.diff().dropna()
+        if len(diff_s) < 2:
+            return None
+        return diff_s.autocorr(lag=1)
+    except Exception:
+        return None
 
-# Priority 3
+diff_acf_lag1.name = "Diff ACF Lag 1"
+diff_acf_lag1.note = "ACF at lag 1 of first differences."
+diff_acf_lag1.group = 'meta_learning'
+diff_acf_lag1.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Negative" if v < -0.5 else "Weak" if abs(v) < 0.3 else "Strong")
+)
+
 # Stability (Low Complexity)
-# Lumpiness (Low Complexity)
-# ACF Lag 5 (Sum of Squares) (Low Complexity)
-# PACF Lag 5 (Sum of Squares) (Low Complexity)
+@register
+def stability(y: pd.Series) -> Optional[float]:
+    """Stability measure based on rolling window variance."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
 
-# Priority 4
+        # Use rolling window to compute stability
+        window_size = min(10, len(s) // 4)
+        rolling_var = s.rolling(window=window_size, min_periods=window_size//2).var()
+
+        # Stability is inverse of coefficient of variation of rolling variances
+        valid_var = rolling_var.dropna()
+        if len(valid_var) < 2:
+            return None
+
+        cv = np.std(valid_var) / np.mean(valid_var)
+        return 1.0 / (1.0 + cv)  # Transform to [0,1] range
+    except Exception:
+        return None
+
+stability.name = "Stability"
+stability.note = "Measure of variance stability over time."
+stability.group = 'meta_learning'
+stability.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Unstable" if v < 0.3 else "Moderately stable" if v < 0.7 else "Very stable")
+)
+
+# Lumpiness (Low Complexity)
+@register
+def lumpiness(y: pd.Series) -> Optional[float]:
+    """Lumpiness measure based on variance of rolling means."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
+
+        # Use rolling window to compute lumpiness
+        window_size = min(10, len(s) // 4)
+        rolling_mean = s.rolling(window=window_size, min_periods=window_size//2).mean()
+
+        # Lumpiness is coefficient of variation of rolling means
+        valid_mean = rolling_mean.dropna()
+        if len(valid_mean) < 2:
+            return None
+
+        cv = np.std(valid_mean) / np.mean(valid_mean)
+        return cv
+    except Exception:
+        return None
+
+lumpiness.name = "Lumpiness"
+lumpiness.note = "Measure of mean changes over time."
+lumpiness.group = 'meta_learning'
+lumpiness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Smooth" if v < 0.1 else "Moderately lumpy" if v < 0.3 else "Very lumpy")
+)
+
+# ACF Lag 5 (Sum of Squares) (Low Complexity)
+@register
+def acf_lag5_squared(y: pd.Series) -> Optional[float]:
+    """Sum of squared ACF values up to lag 5."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 6:
+            return None
+
+        acf_sum = 0.0
+        for lag in range(1, 6):
+            acf_val = s.autocorr(lag=lag)
+            if acf_val is not None:
+                acf_sum += acf_val ** 2
+
+        return acf_sum
+    except Exception:
+        return None
+
+acf_lag5_squared.name = "ACF Lag 5 Squared"
+acf_lag5_squared.note = "Sum of squared ACF values from lag 1 to 5."
+acf_lag5_squared.group = 'meta_learning'
+acf_lag5_squared.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Weak autocorrelation" if v < 1.0 else "Moderate autocorrelation" if v < 2.0 else "Strong autocorrelation")
+)
+
+# PACF Lag 5 (Sum of Squares) (Low Complexity)
+@register
+def pacf_lag5_squared(y: pd.Series) -> Optional[float]:
+    """Sum of squared PACF values up to lag 5."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 6:
+            return None
+
+        from statsmodels.tsa.stattools import pacf
+        pacf_vals = pacf(s, nlags=5, method='ywm')
+
+        # Skip lag 0 (always 1.0)
+        pacf_sum = np.sum(pacf_vals[1:] ** 2)
+        return float(pacf_sum)
+    except Exception:
+        return None
+
+pacf_lag5_squared.name = "PACF Lag 5 Squared"
+pacf_lag5_squared.note = "Sum of squared PACF values from lag 1 to 5."
+pacf_lag5_squared.group = 'meta_learning'
+pacf_lag5_squared.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Weak partial autocorrelation" if v < 1.0 else "Moderate partial autocorrelation" if v < 2.0 else "Strong partial autocorrelation")
+)
+
 # Spikiness (Medium to High Complexity)
+@register
+def spikiness(y: pd.Series) -> Optional[float]:
+    """Spikiness measure based on extreme values."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
+
+        # Normalize the series
+        s_normalized = (s - s.mean()) / s.std()
+
+        # Count extreme values (beyond 2 standard deviations)
+        extreme_count = np.sum(np.abs(s_normalized) > 2.0)
+
+        # Spikiness as proportion of extreme values
+        spikiness_val = extreme_count / len(s)
+        return spikiness_val
+    except Exception:
+        return None
+
+spikiness.name = "Spikiness"
+spikiness.note = "Proportion of extreme values in the series."
+spikiness.group = 'meta_learning'
+spikiness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Smooth" if v < 0.05 else "Moderately spiky" if v < 0.1 else "Very spiky")
+)
