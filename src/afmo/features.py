@@ -562,6 +562,7 @@ def weighted_permutation_entropy(y: pd.Series) -> Optional[float]:
         return None
 weighted_permutation_entropy.name = "W. P. Entropy"
 weighted_permutation_entropy.note = "0 = predictable, 1 = highly complex/random."
+weighted_permutation_entropy.group = 'meta_learning'
 weighted_permutation_entropy.interpret = _interpret_wpe
 
 
