@@ -59,6 +59,8 @@ def install_capture_hooks() -> None:
                     kind = "violin"
                 elif "hist" in txt or "histogram" in txt:
                     kind = "hist"
+                elif "scatter" in txt:
+                    kind = "scatter"
                 else:
                     # heuristic: check axes artists for violin keywords
                     try:

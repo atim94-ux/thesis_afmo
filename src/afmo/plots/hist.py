@@ -25,7 +25,6 @@ def _flatten_features(out: dict, split: str) -> pd.DataFrame:
     df_long = df.copy()
     df_long = df_long.assign(ts=df_long.index)
     df_long = df_long.melt(id_vars="ts", var_name="feature", value_name="value")
-    #print('DDD ', df_long)
     return df_long
 
 def _flatten_fc_eval(out: dict, split: str) -> pd.DataFrame:
