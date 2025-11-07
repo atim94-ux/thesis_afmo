@@ -39,11 +39,11 @@ from afmo.core.registry import (
 )
 
 # payload helper must stay exactly as-is from a caller’s perspective
-def stash_simcv_payload(*, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None) -> str:
+def stash_simcv_payload(*, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train) -> str:
     """Serialize payload to a temp file and return its absolute path."""
     path = os.path.join(tempfile.gettempdir(), f"simcv_{uuid4().hex}.pkl")
     with open(path, "wb") as f:
-        pickle.dump({"df_train": df_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "fc_train": fc_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump({"Y_train": Y_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "meta": meta, "X_target": X_target, "fc_train": fc_train, "df_cluster_train": df_cluster_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
     return path
 
 def _resolve_registry(param_value, fallback_registry, display_name: str):
@@ -127,15 +127,24 @@ def _sanitize_features_df(X: pd.DataFrame) -> pd.DataFrame:
     X = X.fillna(med)
     return X
 
-def build_features(df_split: pd.DataFrame, fc_horizon: int):
+def build_features_train(df_split: pd.DataFrame, fc_horizon: int):
     """
     Build feature matrix X using dict assembly to reduce pandas overhead.
     IMPORTANT: keep index labels exactly as df_split.columns (no str()).
     """
     from .helpers import prep_X
-    X_raw, X_reduced, pca_pipe, X = prep_X(df_split.iloc[:-fc_horizon])
+    X_raw, X_reduced, pca_pipe, X, meta = prep_X(df_split.iloc[:-fc_horizon])
 
-    return X_raw, X_reduced, pca_pipe, X
+    return X_raw, X_reduced, pca_pipe, X, meta
+
+def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_reduced_train: pd.DataFrame, pca_pipe_train, meta, fc_horizon: int):
+    """
+    Build feature matrix X_target using dict assembly to reduce pandas overhead.
+    """
+    from .helpers import prep_x
+    X_target = prep_x(Y_target.iloc[:-fc_horizon], pca_pipe_train, meta)
+
+    return X_target
 
 def get_features_selected(df_split: pd.DataFrame, fc_horizon: int):
     """
@@ -154,13 +163,16 @@ def make_predictions(df_split: pd.DataFrame,
                      X_raw: pd.DataFrame,
                      X_reduced: pd.DataFrame,
                      pca_pipe,
+                     meta,
                      df_train: pd.DataFrame,
-                     X: pd.DataFrame,
+                     X_train: pd.DataFrame,
+                     X_target: pd.DataFrame,
                      fc: Dict[str, Any],
                      model_name: str,
                      model_params: dict,
                      fc_horizon: int,
                      PREDICTORS: Dict[str, Any],
+                     dict_df_cluster_train,
                      exclude: Optional[Set[str]] = None,
                      split_name: str = 'undefined'):
     """
@@ -173,36 +185,45 @@ def make_predictions(df_split: pd.DataFrame,
     predictors_to_run = [name for name in PREDICTORS.keys()
                          if name.lower() != "best_method" and name.lower() not in ex_lower]
 
-    payload_path = stash_simcv_payload(df_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, X_train=X, fc_train=fc)
-
     pred: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dict_nearest_ts: Dict[str, Dict] = {}
+    dict_info_all: Dict[str, Dict] = {}
 
     for predictor_name in predictors_to_run:
         with timed(f"{split_name}: {predictor_name}: preds"):
+            if split_name == "val" or predictor_name not in dict_df_cluster_train.keys():
+                df_cluster_train = None
+            else:
+                df_cluster_train = dict_df_cluster_train[predictor_name]
+            payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, meta=meta, X_train=X_train, X_target=X_target, fc_train=fc, df_cluster_train=df_cluster_train)
             per_ts, dict_info = get_pred_values(
                         name=predictor_name,
                         df=df_train,
                         Y=df_split.iloc[:-fc_horizon],
+                        Y_to_pred=df_split.iloc[:-fc_horizon],
                         model_name=model_name,
                         model_params={
                             "__user__": dict(model_params),
                             "__meta__": {"_simcv_payload_path": payload_path},
                         },
                         fc_horizon=fc_horizon,
-                        df_train=df_train,
-                        X_train=X,
+                        Y_train=df_train,
+                        X_train=X_train,
                         X_raw_train=X_raw,
                         X_reduced_train=X_reduced,
                         pca_pipe_train=pca_pipe,
-                        fc_train=fc
-                        ) 
-            for ts_name in df_split.columns:
-                if isinstance(dict_info, dict) and 'nearest_ts' in dict_info:
-                    dict_nearest_ts[str(ts_name)] = dict_info['nearest_ts']
+                        meta=meta,
+                        fc_train=fc,
+                        df_cluster_train=df_cluster_train
+                        )
+            if isinstance(dict_info, dict) and predictor_name == "sim_cv": # 'X_train' in dict_info:
+                for ts_name in df_split.columns:
+                    dict_nearest_ts[str(ts_name)] = dict_info['per_ts'][ts_name]['nearest_ts']
+            if isinstance(dict_info, dict) and "df_cluster_train" in dict_info:
+                dict_info_all[predictor_name] = dict_info
             pred[predictor_name] = per_ts
 
-    return pred, payload_path, dict_nearest_ts
+    return pred, payload_path, dict_nearest_ts, dict_info_all
 
 def evaluate_predictions(fc_eval: Dict[str, Dict[str, float]],
                          pred: Dict[str, Dict[str, Dict[str, Any]]],
@@ -1361,97 +1382,101 @@ def run_experiment_split(df: pd.DataFrame,
     with timed(f"{split_name}: fc_eval"):
         fc_eval = evaluate_fc(df_split, fc, METRICS, fc_horizon)
     with timed(f"{split_name}: features"):
-        X_raw, X_reduced, pca_pipe, X = build_features(df_split, fc_horizon)
+        X_raw, X_reduced, pca_pipe, X_train, meta = build_features_train(df_split, fc_horizon)
+        if split_name == 'train':
+            X_target = build_features_target(df_split, X_raw, X_reduced, pca_pipe, meta, fc_horizon)
+        else:
+            X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]      ["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
         X_sel = get_features_selected(df_split, fc_horizon)
-    out["splits"][split_name] = {
+        out["splits"][split_name] = {
                 "df": df_split,
-                "features": X,
-                "features_sel": X_sel,
                 "fc": fc,
                 "fc_eval": fc_eval,
+                "X_train": X_train,
+                "X_raw": X_raw,
+                "X_reduced": X_reduced,
+                "pca_pipe": pca_pipe,
+                "meta": meta,
+                "X_target": X_target,
+                "X_sel": X_sel,
             }
-    with timed(f"{split_name}: preds"):
-        pred, payload_path, dict_nearest_ts = make_predictions(
-            df_split=df_split,
+    if split_name != "train":
+        with timed(f"{split_name}: preds"):
+            if split_name == 'val':
+                dict_df_cluster_train = None
+            else:
+                dict_df_cluster_train = out["splits"]["train"]["df_cluster_train"]
+            pred, payload_path, dict_nearest_ts, dict_info = make_predictions(
+                df_split=df_split,
                 df_train=out["splits"]["train"]["df"],
-                X=out["splits"]["train"]["features"], #X,
+                X_train=out["splits"]["train"]["X_train"], #X,
                 X_raw=out["splits"]["train"]["X_raw"],
                 X_reduced=out["splits"]["train"]["X_reduced"],
                 pca_pipe=out["splits"]["train"]["pca_pipe"],
-                fc=out["splits"]["train"]["fc"], #fc,
+                meta=out["splits"]["train"]["meta"],
+                X_target=X_target,
+                fc=out["splits"]["train"]["fc"], #fc, # TODO warum übergebe ich nicht direkt die fc_eval von train?
                 model_name=model_name,
                 model_params=model_params,
                 fc_horizon=fc_horizon,
                 PREDICTORS=PREDICTORS,
                 exclude=exclude_predictors,
-                split_name=split_name
-        )
-    with timed(f"{split_name}: pred_eval"):
-        pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
-    with timed(f"{split_name}: best_method"):
-        best_method = compute_best_method_for_split(
-            pred_eval=pred_eval,
-            PREDICTOR_METRICS=PREDICTOR_METRICS,
-            METRICS=METRICS,
-            ts_names=df_split.columns,
-        )
+                split_name=split_name,
+                dict_df_cluster_train=dict_df_cluster_train
+            )
+            if split_name == "val":
+                for predictor in list(dict_info.keys()):
+                    out["splits"]["train"]["df_cluster_train"] = {}
+                    out["splits"]["train"]["df_cluster_train"][predictor] = dict_info[predictor]["df_cluster_train"]
+            if split_name == "val" or split_name == "test":
+                for predictor in list(dict_info.keys()):
+                    out["splits"][split_name]["df_cluster_target"] = {}
+                    out["splits"][split_name]["df_cluster_target"][predictor] = dict_info[predictor]["df_cluster_target"]
+        with timed(f"{split_name}: pred_eval"):
+            pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
+        with timed(f"{split_name}: best_method"):
+            best_method = compute_best_method_for_split(
+                pred_eval=pred_eval,
+                PREDICTOR_METRICS=PREDICTOR_METRICS,
+                METRICS=METRICS,
+                ts_names=df_split.columns,
+            )
 
-    with timed(f"{split_name}: assoc"):
-        pred_eval_stat = compute_pred_eval_stat(pred_eval=pred_eval)
-        assoc = compute_associations_for_split(
-            fc_eval=fc_eval,
-            pred_eval=pred_eval,
-            features_df=X_sel,
-        )
-
-    if split_name == 'train':
-        out["splits"][split_name] = {
-            "df": df_split,
-            "features": X,
-            "features_sel": X_sel,
-            "fc": fc,
-            "fc_eval": fc_eval,
-            "pred": pred,
-            "pred_eval": pred_eval,
-            "best_method": best_method,
-            "pred_eval_stat": pred_eval_stat,
-            "assoc": assoc,
-            "pred_eval_stat": pred_eval_stat,
-        }
-    else:
-        out["splits"][split_name] = {
-            "df": df_split,
-            "features": X,
-            "features_sel": X_sel,
-            "fc": fc,
-            "fc_eval": fc_eval,
+        with timed(f"{split_name}: assoc"):
+            pred_eval_stat = compute_pred_eval_stat(pred_eval=pred_eval)
+            assoc = compute_associations_for_split(
+                fc_eval=fc_eval,
+                pred_eval=pred_eval,
+                features_df=X_sel,
+            )
+        out["splits"][split_name].update({
             "pred": pred,
             "pred_eval": pred_eval,
             "best_method": best_method,
             "assoc": assoc,
             "nearest_ts_train": dict_nearest_ts
-        }
+        })
 
-    if (model_params or {}).get("_simcv_cleanup"):
-        try:
-            os.remove(payload_path)
-        except OSError:
-            pass
+        if (model_params or {}).get("_simcv_cleanup"):
+            try:
+                os.remove(payload_path)
+            except OSError:
+                pass
 
     if split_name == 'test':
         # nearest validation series for each test series
         from afmo.helpers import find_nearest_series_euclidean
         dict_nearest_ts = {}
         with timed(f"nearest series test val"):
-            feat_val = build_features(df_split_val, fc_horizon)[-1] # out["splits"]["val"]["features"]
-            feat_test = out["splits"]["test"]["features"]
+            feat_val = out["splits"]["val"]["X_target"]
+            feat_test = out["splits"]["test"]["X_target"]
             for ts in out["splits"]["test"]["df"].columns:
                 # robust lookup: support original label and its string form
                 x_ts = _loc_flexible(feat_test, ts)
                 dict_nearest_ts[str(ts)] = find_nearest_series_euclidean(
                     feat_val,
                     x_ts,
-                    k=len(df_split_val.columns),
+                    k=len(out["splits"]["val"]["df"].columns),
                 )
         out["splits"]["test"]["nearest_ts_val"] = dict_nearest_ts
 
@@ -1472,6 +1497,7 @@ def run_experiment_split(df: pd.DataFrame,
                 PREDICTOR_METRICS=PREDICTOR_METRICS,
                 use_distance_weights=False,  # oder True
             )
+            
         out["splits"]["test"]["rank_deviation"] = rank_dev
 
     return out
@@ -1494,7 +1520,7 @@ def run_experiment(df: pd.DataFrame,
       - out["splits"]["test"]["rank_deviation"] with per-series ranks and histogram.
     """
     if exclude_predictors is None:
-        exclude_predictors = {"best_method"}  # {predictor for predictor in list(_resolve_registry(PREDICTORS, REG_PREDICTORS, "PREDICTORS").keys())[2:]}
+        exclude_predictors = {"best_method"}   # {predictor for predictor in list(_resolve_registry(PREDICTORS, REG_PREDICTORS, "PREDICTORS").keys())[:-2]}# {"best_method"}  
 
     # default to QUAL_FC_METRICS to match downstream UI (e.g., Predictability)
     METRICS = _resolve_registry(METRICS, FC_METRICS_SCORES, "FC_METRICS_SCORES")
@@ -1515,88 +1541,103 @@ def run_experiment(df: pd.DataFrame,
         "splits": {}
     }
 
+    # for train, val and test
     for count_split, (split_name, df_split) in enumerate(splits.items()):
         with timed(f"{split_name}: fc"):
             fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)
-            print('AAA ', fc)
         with timed(f"{split_name}: fc_eval"):
             fc_eval = evaluate_fc(df_split, fc, METRICS, fc_horizon)
         with timed(f"{split_name}: features"):
-            X_raw, X_reduced, pca_pipe, X = build_features(df_split, fc_horizon)
+            # calculate features for train model
+            X_raw, X_reduced, pca_pipe, X_train, meta = build_features_train(df_split, fc_horizon)
+            if split_name == 'train':
+                X_target = build_features_target(df_split, X_raw, X_reduced, pca_pipe, meta, fc_horizon)
+            else:
+                X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]      ["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
             X_sel = get_features_selected(df_split, fc_horizon)
         out["splits"][split_name] = {
                 "df": df_split,
-                "features": X,
+                "fc": fc,
+                "fc_eval": fc_eval,
+                "X_train": X_train,
                 "X_raw": X_raw,
                 "X_reduced": X_reduced,
                 "pca_pipe": pca_pipe,
-                "features_sel": X_sel,
-                "fc": fc,
-                "fc_eval": fc_eval,
+                "meta": meta,
+                "X_target": X_target,
+                "X_sel": X_sel,
             }
-        with timed(f"{split_name}: preds"):
-            pred, payload_path, dict_nearest_ts = make_predictions(
-                df_split=df_split,
-                df_train=out["splits"]["train"]["df"],
-                X=out["splits"]["train"]["features"], #X,
-                X_raw=out["splits"]["train"]["X_raw"],
-                X_reduced=out["splits"]["train"]["X_reduced"],
-                pca_pipe=out["splits"]["train"]["pca_pipe"],
-                fc=out["splits"]["train"]["fc"], #fc,
-                model_name=model_name,
-                model_params=model_params,
-                fc_horizon=fc_horizon,
-                PREDICTORS=PREDICTORS,
-                exclude=exclude_predictors,
-                split_name=split_name
-            )
-        with timed(f"{split_name}: pred_eval"):
-            pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
-        with timed(f"{split_name}: best_method"):
-            best_method = compute_best_method_for_split(
-                pred_eval=pred_eval,
-                PREDICTOR_METRICS=PREDICTOR_METRICS,
-                METRICS=METRICS,
-                ts_names=df_split.columns,
-            )
+        # for val and test only
+        if split_name != "train":
+            with timed(f"{split_name}: preds"):
+                if split_name == 'val':
+                    dict_df_cluster_train = None
+                else:
+                    dict_df_cluster_train = out["splits"]["train"]["df_cluster_train"]
+                pred, payload_path, dict_nearest_ts, dict_info = make_predictions(
+                    df_split=df_split,
+                    df_train=out["splits"]["train"]["df"],
+                    X_train=out["splits"]["train"]["X_train"], #X,
+                    X_raw=out["splits"]["train"]["X_raw"],
+                    X_reduced=out["splits"]["train"]["X_reduced"],
+                    pca_pipe=out["splits"]["train"]["pca_pipe"],
+                    meta=out["splits"]["train"]["meta"],
+                    X_target=X_target,
+                    fc=out["splits"]["train"]["fc"], #fc, # TODO warum übergebe ich nicht direkt die fc_eval von train?
+                    model_name=model_name,
+                    model_params=model_params,
+                    fc_horizon=fc_horizon,
+                    PREDICTORS=PREDICTORS,
+                    exclude=exclude_predictors,
+                    split_name=split_name,
+                    dict_df_cluster_train=dict_df_cluster_train
+                )
+                if split_name == "val":
+                    out["splits"]["train"]["df_cluster_train"] = {}
+                    for predictor in list(dict_info.keys()):
+                        out["splits"]["train"]["df_cluster_train"][predictor] = dict_info[predictor]["df_cluster_train"]
+                if split_name == "val" or split_name == "test":
+                    out["splits"][split_name]["df_cluster_target"] = {}
+                    for predictor in list(dict_info.keys()):
+                        out["splits"][split_name]["df_cluster_target"][predictor] = dict_info[predictor]["df_cluster_target"]
+            with timed(f"{split_name}: pred_eval"):
+                pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
+            with timed(f"{split_name}: best_method"):
+                best_method = compute_best_method_for_split(
+                    pred_eval=pred_eval,
+                    PREDICTOR_METRICS=PREDICTOR_METRICS,
+                    METRICS=METRICS,
+                    ts_names=df_split.columns,
+                )
 
-        with timed(f"{split_name}: assoc"):
-            pred_eval_stat = compute_pred_eval_stat(pred_eval=pred_eval)
-            assoc = compute_associations_for_split(
-                fc_eval=fc_eval,
-                pred_eval=pred_eval,
-                features_df=X_sel,
-            )
+            with timed(f"{split_name}: assoc"):
+                #pred_eval_stat = compute_pred_eval_stat(pred_eval=pred_eval) #TODO nicht löschen
+                assoc = compute_associations_for_split(
+                    fc_eval=fc_eval,
+                    pred_eval=pred_eval,
+                    features_df=X_sel,
+                )
 
-        if count_split == 0:
             out["splits"][split_name].update({
-                "pred": pred,
-                "pred_eval": pred_eval,
-                "best_method": best_method,
-                "pred_eval_stat": pred_eval_stat,
-                "assoc": assoc,
-            })
-        else:
-            out["splits"][split_name].update({
-                "pred": pred,
-                "pred_eval": pred_eval,
-                "best_method": best_method,
-                "assoc": assoc,
-                "nearest_ts_train": dict_nearest_ts
-            })
+                    "pred": pred,
+                    "pred_eval": pred_eval,
+                    "best_method": best_method,
+                    "assoc": assoc,
+                    "nearest_ts_train": dict_nearest_ts
+                })
 
-        if (model_params or {}).get("_simcv_cleanup"):
-            try:
-                os.remove(payload_path)
-            except OSError:
-                pass
+            if (model_params or {}).get("_simcv_cleanup"):
+                try:
+                    os.remove(payload_path)
+                except OSError:
+                    pass
 
     # nearest validation series for each test series
     from afmo.helpers import find_nearest_series_euclidean
     dict_nearest_ts = {}
     with timed(f"nearest series test val"):
-        feat_val = out["splits"]["val"]["features"]
-        feat_test = out["splits"]["test"]["features"]
+        feat_val = out["splits"]["val"]["X_target"]
+        feat_test = out["splits"]["test"]["X_target"]
         for ts in out["splits"]["test"]["df"].columns:
             # robust lookup: support original label and its string form
             x_ts = _loc_flexible(feat_test, ts)
