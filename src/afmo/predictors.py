@@ -1052,6 +1052,9 @@ cl_density_cv.name = "ClDensityCV"
 @register
 def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
     """Determine Best Method based on features of the whole data set."""
+    print(f"[AUTO] Starting best_method evaluation for series '{y.name}' with horizon {fc_horizon}")
+    print(f"[AUTO] Dataset has {len(df.columns)} series, using {n} windows")
+
     df_train = split_windows(df.iloc[:-fc_horizon].copy(), n, fc_horizon)
     from .helpers import prep_X
     X_raw_train, X_reduced_train, pca_pipe_train, X_train = prep_X(df_train.iloc[:-fc_horizon])
@@ -1062,9 +1065,11 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
     dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
     # nearest series
     nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(min(np.ceil(len(df.columns)*0.1), 10)))
+    print(f"[AUTO] Found {len(nearest_ts)} nearest series for comparison")
     # fc results
     y_sets = []
-    for ts in list(nearest_ts.index):
+    print(f"[AUTO] Generating forecasts for nearest series...")
+    for i, ts in enumerate(list(nearest_ts.index)):
         s = df_train[ts]
         # Train on the window's history and validate on the last H points
         y_train = s.iloc[:-fc_horizon]
@@ -1079,6 +1084,8 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
         y_high = df_fc["upper"].dropna()
         if len(y_pred) == fc_horizon:
             y_sets.append((y_true, y_pred, y_train, y_low, y_high))
+        print(f"[AUTO] Forecast {i+1}/{len(nearest_ts)}: {ts}")
+    print(f"[AUTO] Generated {len(y_sets)} valid forecast sets")
 
     # Evaluate metrics using the cached forecasts
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_F_SCORES.items()]
@@ -1099,20 +1106,30 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
 
     # Build predictions per evaluator × ts
     evaluator_names = [getattr(f, "name", k) for k, f in PREDICTORS.items()]
-    dict_preds = {e: {} for e in evaluator_names[:-1]}
+    # Exclude "BestMethod" specifically to avoid circular dependency
+    evaluator_names_filtered = [name for name in evaluator_names if name != "BestMethod"]
+    dict_preds = {e: {} for e in evaluator_names_filtered}
     ts_list = list(nearest_ts.index)
 
+    print(f"[AUTO] Evaluating {len(evaluator_names_filtered)} predictors on {len(ts_list)} series...")
     # get evaluations from each evaluator for splitted df
-    for count, e in enumerate(evaluator_names[:-1]):
+    for count, e in enumerate(evaluator_names_filtered):
+        print(f"[AUTO] Evaluating predictor {count+1}/{len(evaluator_names_filtered)}: {e}")
         for i, ts in enumerate(ts_list):
+            # Find the original function name for get_pred_value
+            original_name = next((k for k, f in PREDICTORS.items() if getattr(f, "name", k) == e), None)
+            if original_name is None:
+                continue
             dict_preds[e][ts], _ = get_pred_value(
-                name=list(PREDICTORS.items())[count][0],
+                name=original_name,
                 df=df_train.iloc[:-fc_horizon],
                 y=df_train[ts].iloc[:-fc_horizon],
                 model_name=model_name,
                 model_params=model_params,
                 fc_horizon=int(fc_horizon),
             )
+            if (i + 1) % 5 == 0 or i + 1 == len(ts_list):
+                print(f"[AUTO]   Series {i+1}/{len(ts_list)}: {ts}")
 
     # Extract the actual summary for each metric into a plain dictionary for easy access
     actual_summary = {}
@@ -1209,6 +1226,12 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
         "combined_rank": combined_rank
     }).sort_values("combined_rank")
 
+    print(f"[AUTO] Ranking results:")
+    for idx, row in ranking_df.iterrows():
+        print(f"[AUTO]   {idx}: mean_error={row['mean_error']:.4f}, interval_miss={row['interval_miss_rate']:.4f}, combined_rank={row['combined_rank']:.2f}")
+    print(f"[AUTO] Selected best predictor: {best_evaluator}")
+
+    print(f"[AUTO] Running final evaluation with best predictor...")
     dict_res_best, _ = get_pred_value(
             name=next((f.__name__ for f in PREDICTORS.values()
                   if getattr(f, "name", None) == best_evaluator), None),
@@ -1219,6 +1242,7 @@ def best_method(df: pd.DataFrame, y: pd.Series, model_name: str, model_params: d
             fc_horizon=int(fc_horizon),
         )
 
+    print(f"[AUTO] Best method evaluation completed for series '{y.name}'")
     return dict_res_best, {}
 best_method.name = "BestMethod"
 
@@ -1227,20 +1251,65 @@ best_method.name = "BestMethod"
 def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, model_params: Optional[dict] = None,
                             fc_horizon: Optional[int] = None,
                             **kwargs):
-    """Meta-Learning (Pretrained): estimate metrics using a fitted regressor bundle.
+    """Meta-Learning: estimate metrics using a fitted regressor bundle.
 
-    Expects `model_path` to point to a pickle created by `train_meta_metric_model`.
-    The bundle must store per-metric estimators and the feature pipeline metadata.
+    If `model_path` is provided, loads a pre-trained model.
+    If no model is provided, automatically trains a new model using the entire dataset.
     """
     import pickle
     from pathlib import Path
+
+    # Extract dataset from kwargs for automatic training
+    df = kwargs.get('df', None)
 
     final_model_path = model_path
     if final_model_path is None and model_params:
         final_model_path = (model_params.get("__meta__", {}) or {}).get("meta_model_path")
 
+    # If no model path provided and we have access to the full dataset, train automatically
+    if not final_model_path and df is not None:
+        try:
+            from .meta_trainer import train_and_save_meta_model
+
+            # Create a temporary file for the model
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp_file:
+                tmp_model_path = tmp_file.name
+
+            # Train the model using the entire dataset
+            print(f"Auto-training meta-learning model on dataset with {len(df.columns)} series...")
+            # Use default parameters for automatic training
+            training_results = train_and_save_meta_model(
+                data=df,
+                target_model_family="LightGBM",  # Default model for metric prediction
+                target_output_name="metric",
+                horizon=fc_horizon or 12,
+                ground_truth_mode="fast",
+                n_windows=5,
+                model_path=tmp_model_path
+            )
+
+            # Get the model path from training results
+            final_model_path = training_results.get('model_path')
+            if not final_model_path:
+                return {}, {"error": "Auto-training completed but no model path returned"}
+
+            # Store the model path for potential reuse
+            if model_params is None:
+                model_params = {}
+            if "__meta__" not in model_params:
+                model_params["__meta__"] = {}
+            model_params["__meta__"]["meta_model_path"] = final_model_path
+
+            # Mark this as a temporary file for cleanup
+            model_params["__meta__"]["is_temporary"] = True
+
+        except Exception as e:
+            print(f"Auto-training failed: {e}")
+            return {}, {"error": f"Auto-training failed: {e}"}
+
     if not final_model_path:
-        return {}, {"error": "No meta-model path was provided or found in model_params."}
+        return {}, {"error": "No meta-model path was provided and auto-training not possible (no dataset available)."}
 
     try:
         with open(Path(final_model_path), "rb") as f:
@@ -1250,8 +1319,15 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
     except Exception as e:
         return {}, {"error": f"Failed to load meta-model: {e}"}
 
-    # 3. Featurize the target series (Rest der Logik bleibt identisch)
-    feats = get_feature_values(y)
+    # 3. Featurize the target series using meta-learning features
+    from afmo import get_feature_names_by_group, compute_features
+    meta_feature_names = get_feature_names_by_group('meta_learning')
+    feats = compute_features(y, features=meta_feature_names)
+
+    # Add horizon and series length as features (same as during training)
+    feats['horizon'] = float(fc_horizon)
+    feats['series_length'] = float(len(y))
+
     feature_df = pd.DataFrame([feats])
 
     meta = models.get("__meta__", {})
@@ -1266,19 +1342,130 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
     feature_df = feature_df.fillna(feature_df.mean(numeric_only=True))
 
     if scaler is not None:
-        feature_df = pd.DataFrame(scaler.transform(feature_df), columns=feature_names)
+        try:
+            feature_df = pd.DataFrame(scaler.transform(feature_df), columns=feature_names)
+        except Exception as e:
+            print(f"Warning: Failed to scale features: {e}")
+            # Continue without scaling
 
-    # 4) Predict each registered metric
+    # 4) Predict each individual metric with intervals
     dict_res = {}
-    for metric_name in FC_METRICS_SCORES.keys():
-        pipeline = models.get(metric_name)
-        if pipeline is None:
+    info = {"model_path": str(model_path)}
+
+    # Use individual metrics from both predictability and effectiveness registries
+    # Import metrics modules first to ensure registration
+    from . import fc_metrics_predictability, fc_metrics_effectiveness
+    from .core.registry import FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS
+    all_metrics = list(FC_METRICS_PREDICTABILITY.keys()) + list(FC_METRICS_EFFECTIVENESS.keys())
+
+    # Store predictions for individual metrics
+    individual_predictions = {}
+
+    for metric_name in all_metrics:
+        # Get mean prediction
+        pipeline_mean = models.get(metric_name)
+        if pipeline_mean is None:
             continue
-        pred = float(pipeline.predict(feature_df)[0])
-        dfm = pd.DataFrame([[pred, np.nan, np.nan]], columns=["mean", "lower", "upper"])
-        dict_res[metric_name] = np.around(dfm, 4)
 
-    return dict_res, {"model_path": str(model_path)}
+        mean_pred = float(pipeline_mean.predict(feature_df)[0])
+
+        # Try to get quantile predictions for intervals
+        pipeline_q05 = models.get(f"{metric_name}__q05")
+        pipeline_q95 = models.get(f"{metric_name}__q95")
+
+        if pipeline_q05 is not None and pipeline_q95 is not None:
+            # Use quantile regressors for intervals
+            lower_pred = float(pipeline_q05.predict(feature_df)[0])
+            upper_pred = float(pipeline_q95.predict(feature_df)[0])
+        else:
+            # Fallback: use residual quantiles from training
+            residual_quantiles = meta.get("residual_quantiles", {})
+            if metric_name in residual_quantiles:
+                q05, q95 = residual_quantiles[metric_name]
+                lower_pred = mean_pred + q05
+                upper_pred = mean_pred + q95
+            else:
+                # Final fallback: use symmetric intervals based on typical error
+                lower_pred = mean_pred * 0.8  # Conservative 20% interval
+                upper_pred = mean_pred * 1.2
+
+        # Ensure value ranges for specific metrics
+        if metric_name in ['rpe', 'rqe', 'mie', 'bds', 'ljb', 'runs']:
+            mean_pred = np.clip(mean_pred, 0, 1)
+            lower_pred = np.clip(lower_pred, 0, 1)
+            upper_pred = np.clip(upper_pred, 0, 1)
+
+        dfm = pd.DataFrame([[mean_pred, lower_pred, upper_pred]], columns=["mean", "lower", "upper"])
+        individual_predictions[metric_name] = np.around(dfm, 4)
+
+    # 5) Compute aggregate scores (predictability and effectiveness) from individual predictions
+    # This matches the structure returned by other predictors
+    from .core.registry import FC_METRICS_SCORES
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
+
+    for score_name in names_fc_metric_scores:
+        if score_name == "predictability":
+            # Predictability = 1 - mean(rpe, rqe, mie)
+            predictability_metrics = ['rpe', 'rqe', 'mie']
+            values = []
+            for metric in predictability_metrics:
+                if metric in individual_predictions:
+                    values.append(float(individual_predictions[metric].iloc[0]['mean']))
+
+            if values:
+                predictability_score = 1.0 - np.mean(values)
+                # Create interval for predictability score
+                predictability_lower = max(0.0, predictability_score * 0.8)
+                predictability_upper = min(1.0, predictability_score * 1.2)
+
+                df_predictability = pd.DataFrame(
+                    [[predictability_score, predictability_lower, predictability_upper]],
+                    columns=["mean", "lower", "upper"]
+                )
+                dict_res["predictability"] = np.around(df_predictability, 4)
+
+                # Also include individual predictability metrics
+                for metric in predictability_metrics:
+                    if metric in individual_predictions:
+                        dict_res[metric] = individual_predictions[metric]
+
+        elif score_name == "effectiveness":
+            # Effectiveness = mean(bds, ljb, runs)
+            effectiveness_metrics = ['bds', 'ljb', 'runs']
+            values = []
+            for metric in effectiveness_metrics:
+                if metric in individual_predictions:
+                    values.append(float(individual_predictions[metric].iloc[0]['mean']))
+
+            if values:
+                effectiveness_score = np.mean(values)
+                # Create interval for effectiveness score
+                effectiveness_lower = max(0.0, effectiveness_score * 0.8)
+                effectiveness_upper = min(1.0, effectiveness_score * 1.2)
+
+                df_effectiveness = pd.DataFrame(
+                    [[effectiveness_score, effectiveness_lower, effectiveness_upper]],
+                    columns=["mean", "lower", "upper"]
+                )
+                dict_res["effectiveness"] = np.around(df_effectiveness, 4)
+
+                # Also include individual effectiveness metrics
+                for metric in effectiveness_metrics:
+                    if metric in individual_predictions:
+                        dict_res[metric] = individual_predictions[metric]
+
+    # Clean up temporary files if this was an auto-trained model
+    if model_params and model_params.get("__meta__", {}).get("is_temporary", False):
+        try:
+            import os
+            temp_path = model_params["__meta__"]["meta_model_path"]
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+                print(f"Cleaned up temporary model file: {temp_path}")
+        except Exception as e:
+            print(f"Warning: Failed to clean up temporary model file: {e}")
+
+    return dict_res, info
 
 
-meta_learning_regressor.name = "Meta-Learning (Pretrained)"
+meta_learning_regressor.name = "Meta-Learning"
