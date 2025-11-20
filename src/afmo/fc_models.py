@@ -430,6 +430,8 @@ def ETS(y: pd.Series,
 
     return dict_res
 
+import pandas as pd
+
 @register
 def LightGBM(Y: pd.DataFrame,
              steps,
@@ -457,7 +459,19 @@ def LightGBM(Y: pd.DataFrame,
         Y = Y.to_frame()
 
     steps = int(steps)
+
     X_all = prep_X(Y)[3]
+    # if isinstance(prep_out, (list, tuple)):
+    #     # old: (X_raw, X_reduced, pca_pipe, X_scaled)
+    #     # new: (X_raw, X_reduced, pca_pipe, X_scaled, meta)
+    #     if len(prep_out) < 4:
+    #         raise ValueError("prep_X(Y) must return at least 4 values.")
+    #     X_all = prep_out[0]
+    # else:
+    #     # very defensive: if someone returns just the feature DF
+    #     X_all = prep_out
+    # # -------------------------------------------------------------------------------
+
     if not isinstance(X_all, pd.DataFrame):
         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
 
@@ -610,16 +624,13 @@ def LightGBM(Y: pd.DataFrame,
         fut_idx = infer_future_index(y_hist.index, steps)
         y_ext = y_hist.copy()
 
-        # best-iteration lookup stays unchanged
         m_iter = models.get("best_iterations", {})
         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
 
-        # capture the exact training columns to force alignment later
         features_used = models.get("features_used")
         if features_used is None and hasattr(models["point"], "feature_name_"):
-            # fallback to model’s stored feature names if available
             features_used = list(models["point"].feature_name_)
 
         mean_list, lo_list, up_list = [], [], []
@@ -627,23 +638,20 @@ def LightGBM(Y: pd.DataFrame,
         for t in range(len(fut_idx)):
             df_t = pd.DataFrame(index=[fut_idx[t]])
 
-            # use the same seasonal/lag rules as in build_design (strictly <, not <=)
             base_lags = [1, 2, 3, 7, 14, 28]
             if seasonal and m is not None and m > 1:
                 base_lags += [m]
-                if 2 * m < len(y_ext):  # mirror training condition
+                if 2 * m < len(y_ext):
                     base_lags += [2 * m]
-            lags = sorted({lag for lag in base_lags if lag < len(y_ext)})  # strictly <
+            lags = sorted({lag for lag in base_lags if lag < len(y_ext)})
             for lag in lags:
                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
 
-            # mirror rolling-window rules from training (strictly <, not <=)
             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
             for w in roll_windows:
                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
 
-            # calendar features are deterministic from the target index
             if isinstance(y_ext.index, pd.DatetimeIndex):
                 d = fut_idx[t]
                 dow, month = d.weekday(), d.month
@@ -654,23 +662,19 @@ def LightGBM(Y: pd.DataFrame,
                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
 
-            # exogenous features get the same constant row as in training
             if isinstance(X_row, pd.Series):
                 for c, v in X_row.items():
                     df_t[f"xf_{c}"] = v
 
-            # force the exact same columns and order as training; fill missing with zeros
             if features_used is not None:
                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
 
-            # handle the degenerate case where all features are NaN (shouldn’t happen after reindex)
             if df_t.isna().all(axis=1).item():
                 mean_list.append(np.nan)
                 lo_list.append(np.nan)
                 up_list.append(np.nan)
                 continue
 
-            # predict with the same iterations that were early-stopped on
             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
             mean_list.append(mean_hat)
 
@@ -679,7 +683,6 @@ def LightGBM(Y: pd.DataFrame,
             lo_list.append(lo_hat)
             up_list.append(up_hat)
 
-            # recursive update for next-step features
             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
 
         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
@@ -788,3 +791,362 @@ def LightGBM(Y: pd.DataFrame,
         }
 
     return results
+
+
+# def LightGBM(Y: pd.DataFrame,
+#              steps,
+#              seasonal: bool = True,
+#              m: int = 52,
+#              pretrained=None,
+#              **kwargs) -> dict:
+#     try:
+#         import lightgbm as lgb
+#         from lightgbm import LGBMRegressor
+#     except Exception as e:
+#         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+    
+#     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
+#     if pretrained is None:
+#         try:
+#             v = kwargs.get("pretrained")
+#             pretrained = v
+#         except:
+#             pass
+
+#     from .helpers import prep_X
+
+#     if isinstance(Y, pd.Series):
+#         Y = Y.to_frame()
+
+#     steps = int(steps)
+#     X_all = prep_X(Y)[3]
+#     if not isinstance(X_all, pd.DataFrame):
+#         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+#     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
+#         if steps <= 0:
+#             return idx[:0]
+#         if isinstance(idx, pd.DatetimeIndex):
+#             freq = pd.infer_freq(idx)
+#             if freq is not None:
+#                 start = idx[-1] + pd.tseries.frequencies.to_offset(freq)
+#                 return pd.date_range(start=start, periods=steps, freq=freq)
+#             if len(idx) >= 2:
+#                 delta = idx[-1] - idx[-2]
+#                 if not isinstance(delta, pd.Timedelta) or delta <= pd.Timedelta(0):
+#                     delta = pd.Timedelta(days=1)
+#                 return pd.date_range(start=idx[-1] + delta, periods=steps, freq=delta)
+#             return pd.date_range(start=idx[-1] + pd.Timedelta(days=1), periods=steps, freq="D")
+#         if np.issubdtype(np.array(idx[-1]).dtype, np.number):
+#             start = int(idx[-1]) + 1
+#             return pd.Index(range(start, start + steps))
+#         return pd.RangeIndex(start=0, stop=steps, step=1)
+
+#     def build_design(y: pd.Series, xrow: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
+#         df = pd.DataFrame(index=y.index)
+
+#         base_lags = [1, 2, 3, 7, 14, 28]
+#         if seasonal and m is not None and m > 1:
+#             base_lags += [m]
+#             if 2 * m < len(y):
+#                 base_lags += [2 * m]
+#         lags = sorted({lag for lag in base_lags if lag < len(y)})
+#         for lag in lags:
+#             df[f"lag{lag}"] = y.shift(lag)
+
+#         roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y)]
+#         s = y.shift(1)
+#         for w in roll_windows:
+#             df[f"roll_mean_{w}"] = s.rolling(w).mean()
+#             df[f"roll_std_{w}"] = s.rolling(w).std()
+
+#         if isinstance(y.index, pd.DatetimeIndex):
+#             di = y.index
+#             df["dow"] = di.weekday
+#             df["month"] = di.month
+#             df["dow_sin"] = np.sin(2 * np.pi * (df["dow"] / 7))
+#             df["dow_cos"] = np.cos(2 * np.pi * (df["dow"] / 7))
+#             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
+#             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
+
+#         if isinstance(xrow, pd.Series):
+#             for c, v in xrow.items():
+#                 df[f"xf_{c}"] = v
+
+#         df = df.dropna()
+#         y_aligned = y.reindex(df.index)
+#         return df, y_aligned
+
+#     def time_split(X: pd.DataFrame, y: pd.Series, val_frac: float = 0.2):
+#         n = len(X)
+#         v = max(1, int(np.floor(n * val_frac)))
+#         if n - v < 1:
+#             v = 1
+#         X_tr, y_tr = X.iloc[: n - v], y.iloc[: n - v]
+#         X_va, y_va = X.iloc[n - v :], y.iloc[n - v :]
+#         return X_tr, y_tr, X_va, y_va
+
+#     def random_params(rng: np.random.Generator):
+#         return dict(
+#             num_leaves=int(rng.choice([31, 63, 127])),
+#             min_data_in_leaf=int(rng.choice([20, 50, 100, 200])),
+#             feature_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_freq=int(rng.choice([0, 1])),
+#             lambda_l1=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             lambda_l2=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             learning_rate=float(rng.choice([0.05, 0.1])),
+#         )
+
+#     def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+#         rng = np.random.default_rng(seed)
+#         best = dict(score=np.inf, params=None, best_iteration=None, model=None)
+#         use_train_as_valid = len(X_va) < 5
+
+#         for _ in range(n_iter):
+#             params = random_params(rng)
+#             base = dict(objective="regression", metric="rmse", verbose=-1, **params)
+#             mdl = LGBMRegressor(**base, n_estimators=5000, random_state=seed)
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             mdl.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 eval_metric="rmse",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             score_key = "training" if use_train_as_valid else "valid_0"
+#             score = mdl.best_score_[score_key]["rmse"]
+#             if score < best["score"]:
+#                 best = dict(score=score, params=params,
+#                             best_iteration=mdl.best_iteration_, model=mdl)
+
+#         q_models = {}
+#         for q, key in [(0.05, "q05"), (0.95, "q95")]:
+#             qm = LGBMRegressor(objective="quantile", alpha=q, metric="quantile",
+#                                n_estimators=5000, random_state=seed, **best["params"])
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             qm.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             q_models[key] = dict(model=qm, best_iteration=qm.best_iteration_)
+
+#         return dict(
+#             point=best["model"],
+#             q05=q_models["q05"]["model"],
+#             q95=q_models["q95"]["model"],
+#             params=best["params"],
+#             best_iterations=dict(point=best["best_iteration"],
+#                                  q05=q_models["q05"]["best_iteration"],
+#                                  q95=q_models["q95"]["best_iteration"]),
+#             val_rmse=float(best["score"]),
+#         )
+
+#     def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+#         is_idx = X_hist.index
+#         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_lo   = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_up   = pd.Series(np.nan, index=y_index, dtype=float)
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         pred_mean.loc[is_idx] = models["point"].predict(X_hist, num_iteration=it_point)
+#         if "q05" in models and models["q05"] is not None:
+#             pred_lo.loc[is_idx] = models["q05"].predict(X_hist, num_iteration=it_q05)
+#         if "q95" in models and models["q95"] is not None:
+#             pred_up.loc[is_idx] = models["q95"].predict(X_hist, num_iteration=it_q95)
+#         return pred_mean, pred_lo, pred_up
+
+#     def predict_recursive_future(models,
+#                                  y_hist: pd.Series,
+#                                  X_row: pd.Series,
+#                                  steps: int,
+#                                  seasonal: bool,
+#                                  m: int):
+#         fut_idx = infer_future_index(y_hist.index, steps)
+#         y_ext = y_hist.copy()
+
+#         # best-iteration lookup stays unchanged
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         # capture the exact training columns to force alignment later
+#         features_used = models.get("features_used")
+#         if features_used is None and hasattr(models["point"], "feature_name_"):
+#             # fallback to model’s stored feature names if available
+#             features_used = list(models["point"].feature_name_)
+
+#         mean_list, lo_list, up_list = [], [], []
+
+#         for t in range(len(fut_idx)):
+#             df_t = pd.DataFrame(index=[fut_idx[t]])
+
+#             # use the same seasonal/lag rules as in build_design (strictly <, not <=)
+#             base_lags = [1, 2, 3, 7, 14, 28]
+#             if seasonal and m is not None and m > 1:
+#                 base_lags += [m]
+#                 if 2 * m < len(y_ext):  # mirror training condition
+#                     base_lags += [2 * m]
+#             lags = sorted({lag for lag in base_lags if lag < len(y_ext)})  # strictly <
+#             for lag in lags:
+#                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
+
+#             # mirror rolling-window rules from training (strictly <, not <=)
+#             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
+#             for w in roll_windows:
+#                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
+#                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
+
+#             # calendar features are deterministic from the target index
+#             if isinstance(y_ext.index, pd.DatetimeIndex):
+#                 d = fut_idx[t]
+#                 dow, month = d.weekday(), d.month
+#                 df_t["dow"] = dow
+#                 df_t["month"] = month
+#                 df_t["dow_sin"] = np.sin(2 * np.pi * (dow / 7))
+#                 df_t["dow_cos"] = np.cos(2 * np.pi * (dow / 7))
+#                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
+#                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
+
+#             # exogenous features get the same constant row as in training
+#             if isinstance(X_row, pd.Series):
+#                 for c, v in X_row.items():
+#                     df_t[f"xf_{c}"] = v
+
+#             # force the exact same columns and order as training; fill missing with zeros
+#             if features_used is not None:
+#                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
+
+#             # handle the degenerate case where all features are NaN (shouldn’t happen after reindex)
+#             if df_t.isna().all(axis=1).item():
+#                 mean_list.append(np.nan)
+#                 lo_list.append(np.nan)
+#                 up_list.append(np.nan)
+#                 continue
+
+#             # predict with the same iterations that were early-stopped on
+#             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
+#             mean_list.append(mean_hat)
+
+#             lo_hat = models["q05"].predict(df_t, num_iteration=it_q05)[0] if "q05" in models and models["q05"] is not None else np.nan
+#             up_hat = models["q95"].predict(df_t, num_iteration=it_q95)[0] if "q95" in models and models["q95"] is not None else np.nan
+#             lo_list.append(lo_hat)
+#             up_list.append(up_hat)
+
+#             # recursive update for next-step features
+#             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
+
+#         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
+
+#     def assemble_df(y_index, fut_index, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up):
+#         full_index = y_index.append(fut_index)
+#         df = pd.DataFrame(index=full_index,
+#                           columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                           dtype=object)
+#         df.loc[y_index, 'is'] = is_mean.reindex(y_index).astype(float).values
+#         if isinstance(is_lo, pd.Series):
+#             df.loc[y_index, 'is_lower'] = is_lo.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_lower'] = np.nan
+#         if isinstance(is_up, pd.Series):
+#             df.loc[y_index, 'is_upper'] = is_up.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_upper'] = np.nan
+#         df.loc[y_index, ['mean', 'lower', 'upper']] = np.nan
+
+#         to_scalar = lambda v: None if pd.isna(v) else float(v)
+#         df.loc[fut_index, 'mean'] = list(map(to_scalar, fc_mean))
+#         df.loc[fut_index, 'lower'] = list(map(to_scalar, fc_lo))
+#         df.loc[fut_index, 'upper'] = list(map(to_scalar, fc_up))
+#         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
+#         return df
+
+#     def resolve_pretrained_for_series(ts_name: str):
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if ts_name in pretrained:
+#                 return pretrained[ts_name]
+#         return None
+
+#     results = {}
+#     for ts in Y.columns:
+#         y = Y[ts].dropna()
+#         if y.empty:
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": pd.DataFrame(columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper']),
+#                 "model": None
+#             }
+#             continue
+
+#         xrow = X_all.loc[ts] if ts in X_all.index else pd.Series(dtype=float)
+#         X_hist, y_hist = build_design(y, xrow)
+
+#         if len(X_hist) < 5:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         pretrained_bundle = resolve_pretrained_for_series(ts)
+#         if pretrained_bundle is None or "point" not in pretrained_bundle:
+#             X_tr, y_tr, X_va, y_va = time_split(X_hist, y_hist, val_frac=0.2)
+#             models = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+#         else:
+#             models = {
+#                 "point": pretrained_bundle["point"],
+#                 "q05": pretrained_bundle.get("q05"),
+#                 "q95": pretrained_bundle.get("q95"),
+#                 "params": getattr(pretrained_bundle.get("point"), "get_params", lambda: {})(),
+#                 "best_iterations": {
+#                     "point": getattr(pretrained_bundle["point"], "best_iteration_", None),
+#                     "q05": getattr(pretrained_bundle.get("q05", None), "best_iteration_", None)
+#                            if pretrained_bundle.get("q05") is not None else None,
+#                     "q95": getattr(pretrained_bundle.get("q95", None), "best_iteration_", None)
+#                            if pretrained_bundle.get("q95") is not None else None,
+#                 },
+#                 "val_rmse": np.nan,
+#             }
+
+#         is_mean, is_lo, is_up = predict_insample(models, X_hist, y.index)
+#         fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+#         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
+
+#         model_bundle = {
+#             "point": models["point"],
+#             "q05": models.get("q05"),
+#             "q95": models.get("q95"),
+#             "params": models.get("params"),
+#             "best_iterations": models.get("best_iterations"),
+#             "val_rmse": models.get("val_rmse"),
+#             "features_used": list(X_hist.columns),
+#         }
+
+#         results[ts] = {
+#             "model_key": f"LightGBM|{str(steps)}|{ts}",
+#             "forecast": df_fc,
+#             "model": model_bundle
+#         }
+
+#     return results

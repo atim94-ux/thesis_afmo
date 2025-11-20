@@ -1,4 +1,3 @@
-
 # utils/persist_utils.py
 from __future__ import annotations
 from typing import Any, Dict
@@ -7,12 +6,16 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, date, time, timedelta
 from collections import defaultdict, OrderedDict
+import pickle  # for serializing arbitrary Python objects (e.g. sklearn pipelines)
+import base64  # for encoding pickled bytes into JSON-friendly strings
 
 _TAG = "__type__"
 _VAL = "value"
 
+
 def _is_primitive(x: Any) -> bool:
     return x is None or isinstance(x, (str, bool, int, float))
+
 
 def _finite_number(x: Any) -> Any:
     if isinstance(x, (int, np.integer)):
@@ -27,16 +30,25 @@ def _finite_number(x: Any) -> Any:
         return _finite_number(x.item())
     return x
 
+
 def _factory_name(f):
-    # Recognize common default factories so defaultdicts can be restored
-    if f is None: return None
-    if f is list: return "list"
-    if f is dict: return "dict"
-    if f is set: return "set"
-    if f is int: return "int"
-    if f is float: return "float"
-    if f is str: return "str"
+    # recognize common default factories so defaultdicts can be restored
+    if f is None:
+        return None
+    if f is list:
+        return "list"
+    if f is dict:
+        return "dict"
+    if f is set:
+        return "set"
+    if f is int:
+        return "int"
+    if f is float:
+        return "float"
+    if f is str:
+        return "str"
     return None
+
 
 def _factory_from_name(name):
     return {
@@ -48,6 +60,7 @@ def _factory_from_name(name):
         "float": float,
         "str": str,
     }.get(name, None)
+
 
 def _pack(obj: Any) -> Any:
     if _is_primitive(obj):
@@ -67,17 +80,28 @@ def _pack(obj: Any) -> Any:
     if isinstance(obj, np.ndarray):
         flat = obj.ravel().tolist()
         flat = [_finite_number(x) for x in flat]
-        return {_TAG: "np.ndarray", "dtype": str(obj.dtype), "shape": list(obj.shape), _VAL: flat}
+        return {
+            _TAG: "np.ndarray",
+            "dtype": str(obj.dtype),
+            "shape": list(obj.shape),
+            _VAL: flat,
+        }
 
     if isinstance(obj, pd.DataFrame):
-        split = obj.to_dict(orient='split')
+        split = obj.to_dict(orient="split")
         split["data"] = _pack(split["data"])
         split["index"] = _pack(split["index"])
         split["columns"] = _pack(split["columns"])
         dtypes = {c: str(dt) for c, dt in obj.dtypes.items()}
         index_name = obj.index.name
-        columns_name = obj.columns.name if hasattr(obj.columns, 'name') else None
-        return {_TAG: "pd.DataFrame", _VAL: split, "dtypes": dtypes, "index_name": index_name, "columns_name": columns_name}
+        columns_name = obj.columns.name if hasattr(obj.columns, "name") else None
+        return {
+            _TAG: "pd.DataFrame",
+            _VAL: split,
+            "dtypes": dtypes,
+            "index_name": index_name,
+            "columns_name": columns_name,
+        }
 
     if isinstance(obj, pd.Series):
         return {
@@ -91,7 +115,7 @@ def _pack(obj: Any) -> Any:
     if isinstance(obj, pd.Index):
         return {_TAG: "pd.Index", _VAL: _pack(obj.tolist()), "name": obj.name}
 
-    # Ordered dict preserves insertion order explicitly
+    # OrderedDict: preserve insertion order explicitly
     if isinstance(obj, OrderedDict):
         items = [[_pack(k), _pack(v)] for k, v in obj.items()]
         return {_TAG: "collections.OrderedDict", _VAL: items}
@@ -100,7 +124,11 @@ def _pack(obj: Any) -> Any:
     if isinstance(obj, defaultdict):
         factory = _factory_name(obj.default_factory)
         items = [[_pack(k), _pack(v)] for k, v in obj.items()]
-        return {_TAG: "collections.defaultdict", "factory": factory, _VAL: items}
+        return {
+            _TAG: "collections.defaultdict",
+            "factory": factory,
+            _VAL: items,
+        }
 
     if isinstance(obj, set):
         return {_TAG: "set", _VAL: [_pack(x) for x in obj]}
@@ -115,7 +143,20 @@ def _pack(obj: Any) -> Any:
         items = [[_pack(k), _pack(v)] for k, v in obj.items()]
         return {_TAG: "dict", "string_keys": False, _VAL: items}
 
-    return {_TAG: "str", _VAL: str(obj)}
+    # fallback to pickle for arbitrary Python objects (e.g. sklearn PCA, pipelines)
+    try:
+        data = pickle.dumps(obj)
+        b64 = base64.b64encode(data).decode("ascii")
+        return {
+            _TAG: "pickle",
+            "cls_module": obj.__class__.__module__,
+            "cls_name": obj.__class__.__name__,
+            _VAL: b64,
+        }
+    except Exception:
+        # last resort: store string representation
+        return {_TAG: "str", _VAL: str(obj)}
+
 
 def pack_study_results(results: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(results, dict) and _TAG in results and _VAL in results:
@@ -126,6 +167,7 @@ def pack_study_results(results: Dict[str, Any]) -> Dict[str, Any]:
         return _pack(results)
     return {k: _pack(v) for k, v in results.items()}
 
+
 def _unpack(obj: Any) -> Any:
     if _is_primitive(obj):
         return obj
@@ -135,12 +177,12 @@ def _unpack(obj: Any) -> Any:
         v = obj.get(_VAL)
         if t == "float":
             if v == "nan":
-                return float('nan')
+                return float("nan")
             if v == "inf":
-                return float('inf')
+                return float("inf")
             if v == "-inf":
-                return float('-inf')
-            return float('nan')
+                return float("-inf")
+            return float("nan")
         if t == "datetime":
             return datetime.fromisoformat(v)
         if t == "date":
@@ -159,7 +201,10 @@ def _unpack(obj: Any) -> Any:
                 return arr
         if t == "pd.DataFrame":
             split = v
-            split = {k: _unpack(val) if k in ("data","index","columns") else val for k, val in split.items()}
+            split = {
+                k: _unpack(val) if k in ("data", "index", "columns") else val
+                for k, val in split.items()
+            }
             df = pd.DataFrame(**split)
             dtypes = obj.get("dtypes", {})
             for c, dt in dtypes.items():
@@ -199,6 +244,9 @@ def _unpack(obj: Any) -> Any:
             return tuple(_unpack(x) for x in v)
         if t == "dict":
             return {_unpack(k): _unpack(val) for k, val in v}
+        if t == "pickle":
+            data = base64.b64decode(v.encode("ascii"))
+            return pickle.loads(data)
         if t == "str":
             return str(v)
         if t == "root":
@@ -211,6 +259,7 @@ def _unpack(obj: Any) -> Any:
         return {k: _unpack(v) for k, v in obj.items()}
 
     return obj
+
 
 def unpack_study_results(packed: Dict[str, Any]) -> Dict[str, Any]:
     return _unpack(packed)

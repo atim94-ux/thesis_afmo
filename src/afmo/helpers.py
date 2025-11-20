@@ -19,156 +19,530 @@ from sklearn.pipeline import Pipeline
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import acf
 
+# def prep_X(df):
+#     from .helpers import fit_pca_feature_reducer, minmax_01_pandas, prep_X
+#     # get feature matrix X
+#     X_raw = extract_efficient_tsfresh_features(df)
+#     # z standardize X
+#     X_z = zscore_pandas(X_raw)
+#     # perform PCA on X
+#     X_reduced, pca_pipe, meta = fit_pca_feature_reducer(X_z)
+#     # normalise X between 0 and 1
+#     X = minmax_01_pandas(X_reduced)
+#     return X_raw, X_reduced, pca_pipe, X
+
+# def prep_x(df, X_raw, X_reduced, pca_pipe):
+#     # get feature matrix x
+#     x_raw = extract_efficient_tsfresh_features(df)
+#     # z normalise
+#     x_z = scale_Y_like_X_zscore(X_raw, x_raw)
+#     # apply pca
+#     x_reduced = apply_pca_reducer(x_z, pca_pipe)
+#     # normalise between 0 and 1
+#     x = scale_Y_like_X_minmax(X_reduced, x_reduced)
+#     return x
+
+# def zscore_pandas(X: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
+#     """
+#     Z-standardize each feature column to mean=0 and std=1 using population std (ddof=0 by default).
+#     Constant columns get mapped to 0.0 to avoid division by zero.
+#     """
+#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     mu = Xn.mean(axis=0)
+#     sigma = Xn.std(axis=0, ddof=ddof)
+
+#     # Prevent division by zero for constant features
+#     sigma_safe = sigma.replace(0.0, 1.0)
+
+#     Z = (Xn - mu) / sigma_safe
+
+#     return Z
+
+
+# def scale_Y_like_X_zscore(X_ref: pd.DataFrame, Y: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
+#     """
+#     Z-standardize Y using per-feature mean/std computed from X_ref (reference dataset).
+#     Assumes Y's columns are a subset (or equal) of X_ref's columns.
+#     This keeps Y comparable to X in the same standardized space.
+
+#     Notes:
+#       - If a feature is constant in X_ref (std=0), the scaled Y values for that feature are set to 0.0.
+#       - Aligns strictly by column names; raises if Y has unknown columns.
+#     """
+#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
+#         raise TypeError("X_ref and Y must be pandas DataFrames.")
+
+#     if len(Y.columns) > len(X_ref.columns):
+#         Y = Y[X_ref.columns].copy()
+
+#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+#     missing = [c for c in Yn.columns if c not in Xn.columns]
+#     if missing:
+#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
+
+#     cols = list(Yn.columns)
+#     mu = Xn[cols].mean(axis=0)
+#     sigma = Xn[cols].std(axis=0, ddof=ddof)
+
+#     sigma_safe = sigma.replace(0.0, 1.0)
+
+#     Yz = (Yn[cols] - mu) / sigma_safe
+#     # Constant-in-X features → exactly 0.0 after scaling
+#     const_cols = sigma.index[sigma == 0.0]
+#     if len(const_cols) > 0:
+#         Yz[const_cols] = 0.0
+
+#     return Yz
+
+# def minmax_01_pandas(X: pd.DataFrame) -> pd.DataFrame:
+#     """
+#     Scales each feature column to [0, 1] using min-max normalization.
+#     Constant columns map to 0.0 to avoid division by zero.
+#     """
+#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     col_min = Xn.min(axis=0)
+#     col_max = Xn.max(axis=0)
+#     denom = (col_max - col_min).replace(0, 1.0)  # prevent division by zero
+#     X01 = (Xn - col_min) / denom
+#     # Optional safety clip in case of numeric quirks
+#     X01 = X01.clip(lower=0.0, upper=1.0)
+#     return X01
+
+# def scale_Y_like_X_minmax(
+#     X_ref: pd.DataFrame,
+#     Y: pd.DataFrame,
+#     clip: bool = True,
+# ) -> pd.DataFrame:
+#     """
+#     Scales Y to [0, 1] using per-feature min/max computed from X_ref.
+#     Assumes Y's columns are a subset of X_ref's columns.
+
+#     Steps:
+#       - numeric coercion and inf→NaN handling
+#       - compute min/max on X_ref for Y's columns
+#       - apply (Y - min_X) / (max_X - min_X)
+#       - constant features in X_ref map to 0.0 in Y_scaled
+#       - optional clipping to [0, 1]
+#     """
+
+#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
+#         raise TypeError("X_ref and Y must be pandas DataFrames.")
+
+#     # Basic sanitation
+#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+#     # Ensure Y columns exist in X
+#     missing = [c for c in Yn.columns if c not in Xn.columns]
+#     if missing:
+#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
+
+#     # Warn if X_ref looks already scaled; we need unscaled reference statistics
+#     if (Xn.min().min() >= 0.0) and (Xn.max().max() <= 1.0):
+#         raise ValueError("X_ref scheint bereits min-max skaliert zu sein. "
+#                          "Bitte die unskalierte X-Referenz übergeben oder die beim X-Scaling verwendeten min/max bereitstellen.")
+
+#     # Compute per-feature min and max on X_ref restricted to Y's columns
+#     cols = list(Yn.columns)
+#     col_min = Xn[cols].min(axis=0)
+#     col_max = Xn[cols].max(axis=0)
+#     denom = col_max - col_min
+
+#     # Avoid division by zero for constant features in X_ref
+#     zero_mask = denom == 0.0
+#     denom_safe = denom.copy()
+#     denom_safe[zero_mask] = 1.0
+
+#     Y_scaled = (Yn[cols] - col_min) / denom_safe
+
+#     # Constant features: everything becomes 0.0
+#     if zero_mask.any():
+#         Y_scaled.loc[:, zero_mask.index[zero_mask]] = 0.0
+
+#     # Replace residual NaNs (from missing Y values) with 0.0 to keep matrix dense
+#     Y_scaled = Y_scaled.fillna(0.0)
+
+#     if clip:
+#         Y_scaled = Y_scaled.clip(lower=0.0, upper=1.0)
+
+#     # Preserve Y's original column order and index
+#     return Y_scaled
+
+import pandas as pd
+import numpy as np
+
 def prep_X(df):
-    from .helpers import fit_pca_feature_reducer, minmax_01_pandas, prep_X
-    # get feature matrix X
+    """
+    Extract features, z-score, fit PCA, store all stats for later.
+    """
+    from .helpers import fit_pca_feature_reducer
+
+    # extract features
     X_raw = extract_efficient_tsfresh_features(df)
-    # z standardize X
-    X_z = zscore_pandas(X_raw)
-    # perform PCA on X
-    X_reduced, pca_pipe, meta = fit_pca_feature_reducer(X_z)
-    # normalise X between 0 and 1
-    X = minmax_01_pandas(X_reduced)
-    return X_raw, X_reduced, pca_pipe, X
+    X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-def prep_x(df, X_raw, X_reduced, pca_pipe):
-    # get feature matrix x
+    # z-score stats from training
+    z_mu = X_raw.mean(axis=0)
+    z_sigma = X_raw.std(axis=0, ddof=0).replace(0.0, 1.0)
+    X_z = (X_raw - z_mu) / z_sigma
+
+    # fit PCA (or pipeline) on z-scored data
+    # NOTE: we store the real model in meta so we can always get it back
+    X_reduced, pca_model, _ = fit_pca_feature_reducer(X_z)
+
+    # min/max on PCA space from training
+    pca_min = X_reduced.min(axis=0)
+    pca_max = X_reduced.max(axis=0)
+    pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
+
+    X_01 = (X_reduced - pca_min) / pca_denom
+
+    meta = {
+        "feature_columns": list(X_raw.columns),
+        "z_mu": z_mu,
+        "z_sigma": z_sigma,
+        "pca_columns": list(X_reduced.columns),
+        "pca_min": pca_min,
+        "pca_max": pca_max,
+        "pca_model": pca_model,  # this is the important part
+    }
+
+    # return both: raw PCA + scaled PCA
+    return X_raw, X_reduced, pca_model, X_01, meta
+
+def prep_x(df, pca_model, meta):
     x_raw = extract_efficient_tsfresh_features(df)
-    # z normalise
-    x_z = scale_Y_like_X_zscore(X_raw, x_raw)
-    # apply pca
-    x_reduced = apply_pca_reducer(x_z, pca_pipe)
-    # normalise between 0 and 1
-    x = scale_Y_like_X_minmax(X_reduced, x_reduced)
-    return x
+    x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-def zscore_pandas(X: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-    """
-    Z-standardize each feature column to mean=0 and std=1 using population std (ddof=0 by default).
-    Constant columns get mapped to 0.0 to avoid division by zero.
-    """
-    Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-    mu = Xn.mean(axis=0)
-    sigma = Xn.std(axis=0, ddof=ddof)
+    train_cols = meta["feature_columns"]
+    x_raw_aligned = x_raw.reindex(columns=train_cols)
+    x_raw_aligned = x_raw_aligned.apply(pd.to_numeric, errors="coerce")
 
-    # Prevent division by zero for constant features
-    sigma_safe = sigma.replace(0.0, 1.0)
+    z_mu = meta["z_mu"]
+    z_sigma = meta["z_sigma"]
+    if not isinstance(z_mu, pd.Series):
+        z_mu = pd.Series(z_mu)
+    if not isinstance(z_sigma, pd.Series):
+        z_sigma = pd.Series(z_sigma)
+    z_mu = z_mu.astype(float)
+    z_sigma = z_sigma.astype(float).replace(0.0, 1.0)
 
-    Z = (Xn - mu) / sigma_safe
+    x_z = (x_raw_aligned - z_mu) / z_sigma
+    x_z = x_z.fillna(0.0)
 
-    return Z
+    if isinstance(pca_model, pd.DataFrame):
+        pca_model = meta["pca_model"]
+
+    x_red_arr = pca_model.transform(x_z)
+    x_reduced = pd.DataFrame(
+        x_red_arr,
+        index=x_z.index,
+        columns=meta["pca_columns"],
+    )
+
+    pca_min = meta["pca_min"]
+    pca_max = meta["pca_max"]
+    if not isinstance(pca_min, pd.Series):
+        pca_min = pd.Series(pca_min)
+    if not isinstance(pca_max, pd.Series):
+        pca_max = pd.Series(pca_max)
+    pca_min = pca_min.astype(float)
+    pca_max = pca_max.astype(float)
+    pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
+
+    x_scaled = (x_reduced - pca_min) / pca_denom
+    x_scaled = x_scaled.fillna(0.0)
 
 
-def scale_Y_like_X_zscore(X_ref: pd.DataFrame, Y: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-    """
-    Z-standardize Y using per-feature mean/std computed from X_ref (reference dataset).
-    Assumes Y's columns are a subset (or equal) of X_ref's columns.
-    This keeps Y comparable to X in the same standardized space.
+    return x_scaled
 
-    Notes:
-      - If a feature is constant in X_ref (std=0), the scaled Y values for that feature are set to 0.0.
-      - Aligns strictly by column names; raises if Y has unknown columns.
-    """
-    if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-        raise TypeError("X_ref and Y must be pandas DataFrames.")
 
-    if len(Y.columns) > len(X_ref.columns):
-        Y = Y[X_ref.columns].copy()
+# def prep_x(df, pca_pipe, meta):
+#     """
+#     Apply the same feature → z-score → PCA → min-max chain to new data.
+#     Uses the PCA model stored in meta if pca_pipe is not a real model.
+#     Does NOT clip to [0,1] to avoid flattening values outside the training range.
+#     """
+#     # extract features
+#     x_raw = extract_efficient_tsfresh_features(df)
+#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-    Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     # align to training feature set
+#     train_cols = meta["feature_columns"]
+#     x_raw_aligned = x_raw.reindex(columns=train_cols)
 
-    missing = [c for c in Yn.columns if c not in Xn.columns]
-    if missing:
-        raise ValueError(f"Columns in Y not found in X_ref: {missing}")
+#     # z-score with training stats
+#     z_mu = meta["z_mu"]
+#     z_sigma = meta["z_sigma"]
+#     x_z = (x_raw_aligned - z_mu) / z_sigma
+#     x_z = x_z.fillna(0.0)
 
-    cols = list(Yn.columns)
-    mu = Xn[cols].mean(axis=0)
-    sigma = Xn[cols].std(axis=0, ddof=ddof)
+#     # get a real PCA model
+#     #    if the passed-in pca_pipe is actually a DataFrame, fall back to meta["pca_model"]
+#     pca_model = meta.get("pca_model", None)
 
-    sigma_safe = sigma.replace(0.0, 1.0)
+#     if hasattr(pca_pipe, "transform") and not isinstance(pca_pipe, pd.DataFrame):
+#         model_to_use = pca_pipe
+#     elif pca_model is not None and hasattr(pca_model, "transform"):
+#         model_to_use = pca_model
+#     else:
+#         raise TypeError("No valid PCA model found. Expected a sklearn-like object with .transform().")
 
-    Yz = (Yn[cols] - mu) / sigma_safe
-    # Constant-in-X features → exactly 0.0 after scaling
-    const_cols = sigma.index[sigma == 0.0]
-    if len(const_cols) > 0:
-        Yz[const_cols] = 0.0
+#     # apply PCA
+#     x_reduced_arr = model_to_use.transform(x_z)
 
-    return Yz
+#     x_reduced = pd.DataFrame(
+#         x_reduced_arr,
+#         index=x_z.index,
+#         columns=meta["pca_columns"],
+#     )
 
-def minmax_01_pandas(X: pd.DataFrame) -> pd.DataFrame:
-    """
-    Scales each feature column to [0, 1] using min-max normalization.
-    Constant columns map to 0.0 to avoid division by zero.
-    """
-    Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-    col_min = Xn.min(axis=0)
-    col_max = Xn.max(axis=0)
-    denom = (col_max - col_min).replace(0, 1.0)  # prevent division by zero
-    X01 = (Xn - col_min) / denom
-    # Optional safety clip in case of numeric quirks
-    X01 = X01.clip(lower=0.0, upper=1.0)
-    return X01
+#     # scale with training PCA min/max, but do not clip
+#     pca_min = meta["pca_min"]
+#     pca_max = meta["pca_max"]
+#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
 
-def scale_Y_like_X_minmax(
-    X_ref: pd.DataFrame,
-    Y: pd.DataFrame,
-    clip: bool = True,
+#     x_01 = (x_reduced - pca_min) / pca_denom
+#     x_01 = x_01.fillna(0.0)
+
+#     return x_01 # x_reduced,
+
+def extract_efficient_tsfresh_features(
+    wide_df: pd.DataFrame,
+    n_jobs: int = 0,
+    disable_fragile: bool = True,
+    extra_disable: Optional[Iterable[str]] = None,
+    clean_strategy: str = "ffill_bfill_median",
+    jitter_on_constant: bool = True,
+    jitter_epsilon: float = 1e-9,
+    jitter_seed: Optional[int] = 0,
+    feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
 ) -> pd.DataFrame:
     """
-    Scales Y to [0, 1] using per-feature min/max computed from X_ref.
-    Assumes Y's columns are a subset of X_ref's columns.
+    Extracts hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
 
-    Steps:
-      - numeric coercion and inf→NaN handling
-      - compute min/max on X_ref for Y's columns
-      - apply (Y - min_X) / (max_X - min_X)
-      - constant features in X_ref map to 0.0 in Y_scaled
-      - optional clipping to [0, 1]
+    Input:
+      wide_df: one time series per column, index is the time axis (numeric or datetime)
+
+    Output:
+      DataFrame with series labels in the index (original column names) and one feature per column.
+
+    Notes:
+      - No imputation to zeros; NaNs are preserved.
+      - After extraction, drop feature columns where the NaN fraction > feature_nan_cut.
+      - Optionally disables fragile calculators that often yield NaNs on short/flat signals.
     """
 
-    if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-        raise TypeError("X_ref and Y must be pandas DataFrames.")
+    if not isinstance(wide_df, pd.DataFrame):
+        raise TypeError("wide_df must be a pandas DataFrame with one time series per column.")
 
-    # Basic sanitation
-    Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-    Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    df = wide_df.copy()
+    df.columns = df.columns.map(str)
 
-    # Ensure Y columns exist in X
-    missing = [c for c in Yn.columns if c not in Xn.columns]
-    if missing:
-        raise ValueError(f"Columns in Y not found in X_ref: {missing}")
+    # Coerce to float, treat ±inf as missing
+    df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    # Warn if X_ref looks already scaled; we need unscaled reference statistics
-    if (Xn.min().min() >= 0.0) and (Xn.max().max() <= 1.0):
-        raise ValueError("X_ref scheint bereits min-max skaliert zu sein. "
-                         "Bitte die unskalierte X-Referenz übergeben oder die beim X-Scaling verwendeten min/max bereitstellen.")
+    # Basic gap handling (no zero-fills)
+    if clean_strategy == "ffill_bfill_median":
+        df = df.ffill().bfill()
+        if df.isna().any().any():
+            med = df.median(numeric_only=True)
+            df = df.fillna(med)
+        # If a column is entirely NaN even after this, drop that series
+        df = df.loc[:, ~df.isna().all(axis=0)]
+    elif clean_strategy == "none":
+        pass
+    else:
+        raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
 
-    # Compute per-feature min and max on X_ref restricted to Y's columns
-    cols = list(Yn.columns)
-    col_min = Xn[cols].min(axis=0)
-    col_max = Xn[cols].max(axis=0)
-    denom = col_max - col_min
+    # Optional tiny jitter for perfectly constant series to stabilize entropy-like calculators
+    if jitter_on_constant and df.shape[1] > 0:
+        rng = np.random.default_rng(jitter_seed)
+        for c in df.columns:
+            col = df[c].to_numpy()
+            if np.nanstd(col) == 0.0:
+                df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
 
-    # Avoid division by zero for constant features in X_ref
-    zero_mask = denom == 0.0
-    denom_safe = denom.copy()
-    denom_safe[zero_mask] = 1.0
+    # If nothing left, return empty feature matrix
+    if df.shape[1] == 0 or df.shape[0] == 0:
+        return pd.DataFrame(index=pd.Index([], name="id"))
 
-    Y_scaled = (Yn[cols] - col_min) / denom_safe
+    # Build long-format (id, time, value)
+    if not df.index.is_monotonic_increasing:
+        df = df.sort_index()
+    long_df = (
+        df.reset_index(drop=False)
+          .rename(columns={df.index.name if df.index.name else "index": "time"})
+          .melt(id_vars=["time"], var_name="id", value_name="value")
+          .sort_values(["id", "time"], kind="mergesort")
+    )
 
-    # Constant features: everything becomes 0.0
-    if zero_mask.any():
-        Y_scaled.loc[:, zero_mask.index[zero_mask]] = 0.0
+    # Configure Efficient feature calculators and optionally drop fragile ones
+    fc_params = EfficientFCParameters()
+    fragile_calculators = {
+        # keep the most problematic ones disabled by default
+        "cwt_coefficients",
+        "spkt_welch_density",
+        "fft_aggregated",
+        "friedrich_coefficients",
+        "change_quantiles",
+        "c3",
+    }
+    if disable_fragile:
+        for key in fragile_calculators:
+            fc_params.pop(key, None)
+    if extra_disable:
+        for key in extra_disable:
+            fc_params.pop(str(key), None)
 
-    # Replace residual NaNs (from missing Y values) with 0.0 to keep matrix dense
-    Y_scaled = Y_scaled.fillna(0.0)
+    # Feature extraction (fully parallel if n_jobs=0)
+    X = extract_features(
+        long_df,
+        column_id="id",
+        column_sort="time",
+        column_value="value",
+        default_fc_parameters=fc_params,
+        disable_progressbar=True,
+        n_jobs=n_jobs,
+    )
 
-    if clip:
-        Y_scaled = Y_scaled.clip(lower=0.0, upper=1.0)
+    # Preserve NaNs – do NOT impute.
+    # Drop feature columns whose NaN share exceeds the threshold.
+    if feature_nan_cut is not None:
+        na_frac = X.isna().mean(axis=0)
+        keep_mask = na_frac <= float(feature_nan_cut)
+        X = X.loc[:, keep_mask]
 
-    # Preserve Y's original column order and index
-    return Y_scaled
+    # Tidy index/order
+    X.index.name = None
+    X = X.sort_index(axis=0)
+    X = X.reindex(sorted(X.columns), axis=1)
+
+    try:
+        X = X.fillna(X.median(numeric_only=True))
+    except:
+        pass
+
+    return X
+
+
+def fit_pca_feature_reducer(
+    X: pd.DataFrame,
+    var_keep: float = 0.95,
+    max_components: int = 3,
+    scaler: Literal["robust", "standard"] = "robust",
+    random_state: Optional[int] = 0,
+    min_components: int = 3,
+) -> Tuple[pd.DataFrame, Pipeline, Dict[str, Any]]:
+    """
+    Fits a PCA-based reducer on a feature matrix (rows = series labels, columns = features)
+    and returns the reduced matrix, the fitted pipeline (scaler + PCA), and some metadata.
+    """
+    if not isinstance(X, pd.DataFrame):
+        raise TypeError("X must be a pandas DataFrame.")
+    if not (0.0 < var_keep <= 1.0):
+        raise ValueError("var_keep must be in (0, 1].")
+    if max_components < 1:
+        raise ValueError("max_components must be >= 1.")
+    if min_components < 1:
+        raise ValueError("min_components must be >= 1.")
+
+    # Ensure numeric dtype and handle infinities/NaNs conservatively
+    Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    # Fill NaNs with scaler-specific center so that the learned center is consistent
+    center_fit = Xn.median(axis=0) if scaler == "robust" else Xn.mean(axis=0)
+    Xn = Xn.fillna(center_fit)
+    # drop columns that are still all-NaN after fill (e.g., all-NaN columns)
+    if Xn.shape[1] == 0:
+        raise ValueError("No features left after sanitation.")
+    all_nan_cols = Xn.columns[Xn.isna().all(axis=0)]
+    if len(all_nan_cols) > 0:
+        Xn = Xn.drop(columns=all_nan_cols)
+
+    # Choose scaler
+    if scaler == "robust":
+        scaler_step = RobustScaler()
+    elif scaler == "standard":
+        scaler_step = StandardScaler()
+    else:
+        raise ValueError("scaler must be 'robust' or 'standard'.")
+
+    # First pass: PCA by variance retention
+    pca = PCA(n_components=var_keep, svd_solver="full", random_state=random_state)
+    pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca)])
+    pipe.fit(Xn.values)
+
+    # Clamp number of components to [min_components, max_components] and <= rank
+    n_kept = int(pipe.named_steps["pca"].n_components_)
+    rank_cap = int(min(Xn.shape[0], Xn.shape[1]))  # PCA can't exceed data rank
+    n_target = n_kept
+    n_target = min(n_target, max_components, rank_cap)
+    n_target = max(n_target, min(min_components, rank_cap))
+    if n_target != n_kept:
+        pca_cap = PCA(n_components=n_target, svd_solver="full", random_state=random_state)
+        pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca_cap)])
+        pipe.fit(Xn.values)
+        n_kept = int(pipe.named_steps["pca"].n_components_)
+
+    # persist feature order and scaler center for reproducible transforms
+    pipe.feature_names_fit_ = list(Xn.columns)
+    scaler_fitted = pipe.named_steps["scaler"]
+    if hasattr(scaler_fitted, "mean_") and scaler_fitted.mean_ is not None:
+        pipe.center_series_ = pd.Series(scaler_fitted.mean_, index=pipe.feature_names_fit_)
+    elif hasattr(scaler_fitted, "center_") and scaler_fitted.center_ is not None:
+        pipe.center_series_ = pd.Series(scaler_fitted.center_, index=pipe.feature_names_fit_)
+    else:
+        pipe.center_series_ = pd.Series(0.0, index=pipe.feature_names_fit_)
+
+    # Transform to reduced space
+    Z = pipe.transform(Xn.values)
+    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
+    X_reduced = pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
+
+    # Collect metadata for inspection/reports
+    evr = pipe.named_steps["pca"].explained_variance_ratio_
+    evr_cum = np.cumsum(evr)
+    meta = {
+        "n_components": int(n_kept),
+        "explained_variance_ratio": pd.Series(evr, index=pc_cols),
+        "explained_variance_ratio_cum": pd.Series(evr_cum, index=pc_cols),
+        "scaler": scaler,
+        "var_keep_target": var_keep,
+        "max_components_cap": max_components,
+        "min_components": min_components,             # NEW
+        "random_state": random_state,
+        "feature_names_fit": pipe.feature_names_fit_,
+    }
+
+    return X_reduced, pipe, meta
+
+def apply_pca_reducer(
+    X_new: pd.DataFrame,
+    fitted_pipe: Pipeline,
+    strict: bool = False,
+) -> pd.DataFrame:
+    if not hasattr(fitted_pipe, "feature_names_fit_"):
+        raise ValueError("fitted_pipe lacks 'feature_names_fit_'. Fit with fit_pca_feature_reducer first.")
+    feature_names = list(fitted_pipe.feature_names_fit_)
+    centers = fitted_pipe.center_series_
+
+    Xn = X_new.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+    extra = [c for c in Xn.columns if c not in feature_names]
+    missing = [c for c in feature_names if c not in Xn.columns]
+    if strict and (extra or missing):
+        raise ValueError(f"Column mismatch. Missing: {missing}, Extra: {extra}")
+
+    Xn = Xn.reindex(columns=feature_names)
+
+    Xn = Xn.fillna(centers)
+
+    Z = fitted_pipe.transform(Xn.values)
+    n_kept = fitted_pipe.named_steps["pca"].n_components_
+    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
+    return pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
 
 
 def make_df_fc_meanfill(s, X):
@@ -317,65 +691,20 @@ def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_thresho
         except:
             acf_seasonal = False
 
-    strength = calculate_seasonal_strength(y, m)
-
-    stl_strength_ok = strength is not None and strength >= strength_threshold
-
-    print('TEST SEAS', bool(acf_seasonal or stl_strength_ok), acf_seasonal, stl_strength_ok)
-
-    return bool(acf_seasonal or stl_strength_ok)
-
-def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
-    """
-    Calculate seasonal strength [0, 1] using STL decomposition.
-    STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
-    Returns None if m <= 1 or insufficient data.
-    """
+    # STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
+    stl_strength_ok = False
     try:
-        # STL needs at least two full seasons
-        if m<= 1 or len(y) < m * 2:
-            return None
-
         stl = STL(y, period=m, robust=True).fit()
         resid = pd.Series(stl.resid)
         seas_plus_resid = pd.Series(stl.seasonal) + resid
         var_resid = float(np.var(resid, ddof=1))
         var_total = float(np.var(seas_plus_resid, ddof=1))
-        if var_total < 1e-10:
-            return 1.0 # perfect seasonality (no residual variance)
-
-        strength = max(0.0, 1.0 - var_resid / var_total)
-        return strength
-    except Exception:
-        return None
-
-def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
-    """
-    Calculate trend strength [0, 1] using STL decomposition.
-    STL trend-strength heuristic per Hyndman: strength near 1 implies strong trend
-    Returns None if m <= 1 or insufficient data.
-    """
-    try:
-        if m<= 1 or len(y) < 2 * m:
-            return None
-
-        stl = STL(y, period=m, robust=True).fit()
-        resid = stl.resid
-        trend_plus_resid = stl.trend + resid
-
-        var_resid = float(np.var(resid))
-        var_total = float(np.var(trend_plus_resid))
-
-        if var_total < 1e-10:
-            return 1.0 # perfect trend (no residual variance)
-
-        strength = max(0.0, 1.0 - var_resid / var_total)
-        return float(strength)
+        if var_total > 0:
+            strength = max(0.0, 1.0 - var_resid / var_total)
+            stl_strength_ok = strength >= strength_threshold
     except Exception:
         # If STL fails, we rely solely on the ACF check
         stl_strength_ok = False
-
-    #print('TEST SEAS', bool(acf_seasonal or stl_strength_ok), acf_seasonal, stl_strength_ok)
 
     return bool(acf_seasonal or stl_strength_ok)
 
@@ -392,242 +721,6 @@ def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
     else:
         D = 0
     return d, D
-
-def extract_efficient_tsfresh_features(
-    wide_df: pd.DataFrame,
-    n_jobs: int = 0,
-    disable_fragile: bool = True,
-    extra_disable: Optional[Iterable[str]] = None,
-    clean_strategy: str = "ffill_bfill_median",
-    jitter_on_constant: bool = True,
-    jitter_epsilon: float = 1e-9,
-    jitter_seed: Optional[int] = 0,
-    feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
-) -> pd.DataFrame:
-    """
-    Extracts hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
-
-    Input:
-      wide_df: one time series per column, index is the time axis (numeric or datetime)
-
-    Output:
-      DataFrame with series labels in the index (original column names) and one feature per column.
-
-    Notes:
-      - No imputation to zeros; NaNs are preserved.
-      - After extraction, drop feature columns where the NaN fraction > feature_nan_cut.
-      - Optionally disables fragile calculators that often yield NaNs on short/flat signals.
-    """
-
-    if not isinstance(wide_df, pd.DataFrame):
-        raise TypeError("wide_df must be a pandas DataFrame with one time series per column.")
-
-    df = wide_df.copy()
-    df.columns = df.columns.map(str)
-
-    # Coerce to float, treat ±inf as missing
-    df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-    # Basic gap handling (no zero-fills)
-    if clean_strategy == "ffill_bfill_median":
-        df = df.ffill().bfill()
-        if df.isna().any().any():
-            med = df.median(numeric_only=True)
-            df = df.fillna(med)
-        # If a column is entirely NaN even after this, drop that series
-        df = df.loc[:, ~df.isna().all(axis=0)]
-    elif clean_strategy == "none":
-        pass
-    else:
-        raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
-
-    # Optional tiny jitter for perfectly constant series to stabilize entropy-like calculators
-    if jitter_on_constant and df.shape[1] > 0:
-        rng = np.random.default_rng(jitter_seed)
-        for c in df.columns:
-            col = df[c].to_numpy()
-            if np.nanstd(col) == 0.0:
-                df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
-
-    # If nothing left, return empty feature matrix
-    if df.shape[1] == 0 or df.shape[0] == 0:
-        return pd.DataFrame(index=pd.Index([], name="id"))
-
-    # Build long-format (id, time, value)
-    if not df.index.is_monotonic_increasing:
-        df = df.sort_index()
-    long_df = (
-        df.reset_index(drop=False)
-          .rename(columns={df.index.name if df.index.name else "index": "time"})
-          .melt(id_vars=["time"], var_name="id", value_name="value")
-          .sort_values(["id", "time"], kind="mergesort")
-    )
-
-    # Configure Efficient feature calculators and optionally drop fragile ones
-    fc_params = EfficientFCParameters()
-    fragile_calculators = {
-        # keep the most problematic ones disabled by default
-        "cwt_coefficients",
-        "spkt_welch_density",
-        "fft_aggregated",
-        "friedrich_coefficients",
-        "change_quantiles",
-        "c3",
-    }
-    if disable_fragile:
-        for key in fragile_calculators:
-            fc_params.pop(key, None)
-    if extra_disable:
-        for key in extra_disable:
-            fc_params.pop(str(key), None)
-
-    # Feature extraction (fully parallel if n_jobs=0)
-    X = extract_features(
-        long_df,
-        column_id="id",
-        column_sort="time",
-        column_value="value",
-        default_fc_parameters=fc_params,
-        disable_progressbar=True,
-        n_jobs=n_jobs,
-    )
-
-    # Preserve NaNs – do NOT impute.
-    # Drop feature columns whose NaN share exceeds the threshold.
-    if feature_nan_cut is not None:
-        na_frac = X.isna().mean(axis=0)
-        keep_mask = na_frac <= float(feature_nan_cut)
-        X = X.loc[:, keep_mask]
-
-    # Tidy index/order
-    X.index.name = None
-    X = X.sort_index(axis=0)
-    X = X.reindex(sorted(X.columns), axis=1)
-
-    try:
-        X = X.fillna(X.median(numeric_only=True))
-    except:
-        pass
-
-    return X
-
-
-def fit_pca_feature_reducer(
-    X: pd.DataFrame,
-    var_keep: float = 0.95,
-    max_components: int = 22,
-    scaler: Literal["robust", "standard"] = "robust",
-    random_state: Optional[int] = 0,
-    min_components: int = 3,
-) -> Tuple[pd.DataFrame, Pipeline, Dict[str, Any]]:
-    """
-    Fits a PCA-based reducer on a feature matrix (rows = series labels, columns = features)
-    and returns the reduced matrix, the fitted pipeline (scaler + PCA), and some metadata.
-    """
-    if not isinstance(X, pd.DataFrame):
-        raise TypeError("X must be a pandas DataFrame.")
-    if not (0.0 < var_keep <= 1.0):
-        raise ValueError("var_keep must be in (0, 1].")
-    if max_components < 1:
-        raise ValueError("max_components must be >= 1.")
-    if min_components < 1:
-        raise ValueError("min_components must be >= 1.")
-
-    # Ensure numeric dtype and handle infinities/NaNs conservatively
-    Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-    # Fill NaNs with scaler-specific center so that the learned center is consistent
-    center_fit = Xn.median(axis=0) if scaler == "robust" else Xn.mean(axis=0)
-    Xn = Xn.fillna(center_fit)
-    # NEW: drop columns that are still all-NaN after fill (e.g., all-NaN columns)
-    if Xn.shape[1] == 0:
-        raise ValueError("No features left after sanitation.")
-    all_nan_cols = Xn.columns[Xn.isna().all(axis=0)]
-    if len(all_nan_cols) > 0:
-        Xn = Xn.drop(columns=all_nan_cols)
-
-    # Choose scaler
-    if scaler == "robust":
-        scaler_step = RobustScaler()
-    elif scaler == "standard":
-        scaler_step = StandardScaler()
-    else:
-        raise ValueError("scaler must be 'robust' or 'standard'.")
-
-    # First pass: PCA by variance retention
-    pca = PCA(n_components=var_keep, svd_solver="full", random_state=random_state)
-    pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca)])
-    pipe.fit(Xn.values)
-
-    # Clamp number of components to [min_components, max_components] and <= rank
-    n_kept = int(pipe.named_steps["pca"].n_components_)
-    rank_cap = int(min(Xn.shape[0], Xn.shape[1]))  # PCA can't exceed data rank
-    n_target = n_kept
-    n_target = min(n_target, max_components, rank_cap)
-    n_target = max(n_target, min(min_components, rank_cap))
-    if n_target != n_kept:
-        pca_cap = PCA(n_components=n_target, svd_solver="full", random_state=random_state)
-        pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca_cap)])
-        pipe.fit(Xn.values)
-        n_kept = int(pipe.named_steps["pca"].n_components_)
-
-    # persist feature order and scaler center for reproducible transforms
-    pipe.feature_names_fit_ = list(Xn.columns)
-    scaler_fitted = pipe.named_steps["scaler"]
-    if hasattr(scaler_fitted, "mean_") and scaler_fitted.mean_ is not None:
-        pipe.center_series_ = pd.Series(scaler_fitted.mean_, index=pipe.feature_names_fit_)
-    elif hasattr(scaler_fitted, "center_") and scaler_fitted.center_ is not None:
-        pipe.center_series_ = pd.Series(scaler_fitted.center_, index=pipe.feature_names_fit_)
-    else:
-        pipe.center_series_ = pd.Series(0.0, index=pipe.feature_names_fit_)
-
-    # Transform to reduced space
-    Z = pipe.transform(Xn.values)
-    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
-    X_reduced = pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
-
-    # Collect metadata for inspection/reports
-    evr = pipe.named_steps["pca"].explained_variance_ratio_
-    evr_cum = np.cumsum(evr)
-    meta = {
-        "n_components": int(n_kept),
-        "explained_variance_ratio": pd.Series(evr, index=pc_cols),
-        "explained_variance_ratio_cum": pd.Series(evr_cum, index=pc_cols),
-        "scaler": scaler,
-        "var_keep_target": var_keep,
-        "max_components_cap": max_components,
-        "min_components": min_components,             # NEW
-        "random_state": random_state,
-        "feature_names_fit": pipe.feature_names_fit_,
-    }
-
-    return X_reduced, pipe, meta
-
-def apply_pca_reducer(
-    X_new: pd.DataFrame,
-    fitted_pipe: Pipeline,
-    strict: bool = False,
-) -> pd.DataFrame:
-    if not hasattr(fitted_pipe, "feature_names_fit_"):
-        raise ValueError("fitted_pipe lacks 'feature_names_fit_'. Fit with fit_pca_feature_reducer first.")
-    feature_names = list(fitted_pipe.feature_names_fit_)
-    centers = fitted_pipe.center_series_
-
-    Xn = X_new.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-    extra = [c for c in Xn.columns if c not in feature_names]
-    missing = [c for c in feature_names if c not in Xn.columns]
-    if strict and (extra or missing):
-        raise ValueError(f"Column mismatch. Missing: {missing}, Extra: {extra}")
-
-    Xn = Xn.reindex(columns=feature_names)
-
-    Xn = Xn.fillna(centers)
-
-    Z = fitted_pipe.transform(Xn.values)
-    n_kept = fitted_pipe.named_steps["pca"].n_components_
-    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
-    return pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
-
 
 def find_nearest_series_euclidean(
     X: pd.DataFrame,
