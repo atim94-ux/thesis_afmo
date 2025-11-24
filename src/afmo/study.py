@@ -146,7 +146,7 @@ def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_r
 
     return X_target
 
-def get_features_selected(df_split: pd.DataFrame, fc_horizon: int):
+def get_features_selected(df_split: pd.DataFrame, fc_horizon: int, freq: int):
     """
     Build feature matrix X using dict assembly to reduce pandas overhead.
     IMPORTANT: keep index labels exactly as df_split.columns (no str()).
@@ -154,7 +154,7 @@ def get_features_selected(df_split: pd.DataFrame, fc_horizon: int):
     df_train_part = df_split.iloc[:-fc_horizon]
     feat_rows = {}
     for ts_name, series in df_train_part.items():
-        feat_rows[ts_name] = get_feature_values(series)  # keep original label
+        feat_rows[ts_name] = get_feature_values(series, freq)  # keep original label
     X = pd.DataFrame.from_dict(feat_rows, orient="index")
     X = _sanitize_features_df(X)
     return X
@@ -1387,7 +1387,7 @@ def run_experiment_split(df: pd.DataFrame,
             X_target = build_features_target(df_split, X_raw, X_reduced, pca_pipe, meta, fc_horizon)
         else:
             X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]      ["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
-        X_sel = get_features_selected(df_split, fc_horizon)
+        X_sel = get_features_selected(df_split, fc_horizon, freq)
         out["splits"][split_name] = {
                 "df": df_split,
                 "fc": fc,
@@ -1554,7 +1554,7 @@ def run_experiment(df: pd.DataFrame,
                 X_target = build_features_target(df_split, X_raw, X_reduced, pca_pipe, meta, fc_horizon)
             else:
                 X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]      ["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
-            X_sel = get_features_selected(df_split, fc_horizon)
+            X_sel = get_features_selected(df_split, fc_horizon, freq)
         out["splits"][split_name] = {
                 "df": df_split,
                 "fc": fc,

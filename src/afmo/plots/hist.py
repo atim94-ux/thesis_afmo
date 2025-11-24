@@ -21,7 +21,7 @@ def _style_axes(ax, *, title: str, xlabel: str, ylabel: str, grid: bool = False)
 
 def _flatten_features(out: dict, split: str) -> pd.DataFrame:
     """Return long-form DataFrame with columns [ts, feature, value]."""
-    df = out["splits"][split]["features_sel"]
+    df = out["splits"][split]["X_sel"]
     df_long = df.copy()
     df_long = df_long.assign(ts=df_long.index)
     df_long = df_long.melt(id_vars="ts", var_name="feature", value_name="value")

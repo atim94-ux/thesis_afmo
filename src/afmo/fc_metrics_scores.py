@@ -22,7 +22,7 @@ def predictability(y_true, y_pred, y_past, y_low, y_high, **kwargs) -> dict:
     dict_predictability_metrics = {metric: np.nan for metric in list(FC_METRICS_PREDICTABILITY.keys())}
     for metric in list(dict_predictability_metrics.keys()):
         dict_predictability_metrics[metric] = get_fc_metric_effectiveness(metric, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high, **kwargs)
-    predictability = 1 - np.mean(list(dict_predictability_metrics.values()))
+    predictability = np.mean(list(dict_predictability_metrics.values()))
     dict_predictability_metrics = {"predictability": np.around(predictability, 4), **dict_predictability_metrics} 
     return dict_predictability_metrics
 predictability.greater_is_better = True

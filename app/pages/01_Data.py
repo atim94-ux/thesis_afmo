@@ -233,9 +233,11 @@ else:
     if selected_cols:
         rows_all = []
         with st.spinner("Computing tests…"):
+            freq = st.session_state.get("freq")
+            print('DEBUG ', freq)
             for col in selected_cols:
                 y = df[col]
-                results = get_feature_values(y)
+                results = get_feature_values(y, freq)
                 for metric, val in results.items():
                     disp = None if val is None else float(round(val, 4))
                     disp_str = "—" if disp is None else f"{disp:.4f}"

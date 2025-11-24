@@ -539,7 +539,7 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
         # transform to dict
         dict_features_y = {feature: X_target.loc[y.name][feature].squeeze() for feature in X_target.columns}
         # nearest series
-        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(np.ceil(len(Y_train.columns)*0.25)))
+        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=max(4, min(30, int(np.ceil(len(Y_train.columns) * 0.1)))))
         # fc results
         y_sets = []
         if fc_train is None:

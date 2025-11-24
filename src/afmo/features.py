@@ -22,6 +22,7 @@ import pandas as pd
 
 import warnings
 from statsmodels.tools.sm_exceptions import InterpolationWarning
+from statsmodels.tsa.seasonal import STL as SM_STL
 
 warnings.filterwarnings("ignore", category=InterpolationWarning,message=r".*The test statistic is outside of the range of p-values available in the*")
 
@@ -47,7 +48,7 @@ except Exception:
 # Import the central registry and expose a short alias `register`
 from .core.registry import FEATURES, register_feature as register
 
-def compute_features(y: pd.Series, features: Optional[list[str]] = None) -> Dict[str, Optional[float]]:
+def compute_features(y: pd.Series, freq, features: Optional[list[str]] = None) -> Dict[str, Optional[float]]:
     """Compute features for a single series and return a dict.
 
     Parameters
@@ -70,12 +71,12 @@ def compute_features(y: pd.Series, features: Optional[list[str]] = None) -> Dict
         if func is None:
             continue
         try:
-            out[name] = func(y)
+            out[name] = func(y, freq)
         except Exception:
             out[name] = None
     return out
 
-def get_feature_values(y: pd.Series) -> dict:
+def get_feature_values(y: pd.Series, freq) -> dict:
     """Compute **all registered time-series features** for a series.
 
     Returns a mapping ``{feature_name: value_or_None}``. The list of features
@@ -83,7 +84,7 @@ def get_feature_values(y: pd.Series) -> dict:
     so adding/removing features only requires edits in ``features.py``.
     """
     try:
-        return compute_features(y)
+        return compute_features(y, freq)
     except Exception:
         # Very defensive fallback: empty dict on failure
         return {}
@@ -127,7 +128,7 @@ def _adf_pvalue(y: pd.Series) -> float:
             return 1.0
     return 1.0
 @register
-def adf_pvalue(y: pd.Series) -> Optional[float]:
+def adf_pvalue(y: pd.Series, period) -> Optional[float]:
     """Augmented Dickey–Fuller unit-root test (returns p-value)."""
     try:
         return _adf_pvalue(y)
@@ -156,8 +157,8 @@ def _interpret_bds(value):
     except Exception:
         return "No result"
     return "I.I.D. (no dependence detected)" if v > 0.05 else "Non-IID structure detected"
-@register
-def bds_pvalue(y: pd.Series) -> Optional[float]:
+#@register
+def bds_pvalue(y: pd.Series, period) -> Optional[float]:
     """Brock–Dechert–Scheinkman (BDS) test for i.i.d. (returns p-value)."""
     try:
         return _bds_pvalue(y)
@@ -168,7 +169,7 @@ bds_pvalue.note = "H0: i.i.d. (no dependence/nonlinearity). Small p rejects H0."
 bds_pvalue.interpret = _interpret_bds
 
 @register
-def coefficient_of_variation(y: pd.Series) -> Optional[float]:
+def coefficient_of_variation(y: pd.Series, period) -> Optional[float]:
     """Scaled dispersion: standard deviation divided by absolute mean.
 
     Returns ``None`` if the series is empty or the mean is ~0.
@@ -232,7 +233,7 @@ def _interpret_hurst(value):
         return "Persistent (trending)"
 
 #@register
-def hurst_exponent(y: pd.Series) -> Optional[float]:
+def hurst_exponent(y: pd.Series, period) -> Optional[float]:
     """Long-range dependence / roughness estimate via log-log scaling."""
     try:
         return _hurst_exponent(y)
@@ -278,7 +279,7 @@ def _interpret_kpss(value):
     return "Stationarity rejected" if v < 0.05 else "Cannot reject stationarity"
 
 @register
-def kpss_pvalue(y: pd.Series) -> Optional[float]:
+def kpss_pvalue(y: pd.Series, period) -> Optional[float]:
     """KPSS test for (trend-)stationarity (returns p-value)."""
     try:
         return _kpss_pvalue(y)
@@ -330,7 +331,7 @@ def _interpret_kurtosis(value):
     else:
         return "Very heavy-tailed (outliers dominate)"
 @register
-def kurtosis(y: pd.Series) -> Optional[float]:
+def kurtosis(y: pd.Series, period) -> Optional[float]:
     """Long-range dependence / roughness estimate via log-log scaling."""
     try:
         return _kurtosis(y)
@@ -361,8 +362,8 @@ def _interpret_ljung_box(value):
         return "No result"
     return "No autocorrelation detected" if v > 0.05 else "Autocorrelation present"
 
-@register
-def ljung_box_pvalue(y: pd.Series) -> Optional[float]:
+#@register
+def ljung_box_pvalue(y: pd.Series, period) -> Optional[float]:
     """Portmanteau test for autocorrelation (returns p-value)."""
     try:
         return _ljung_box_pvalue(y)
@@ -394,7 +395,7 @@ def _interpret_ratio_zeros(value):
     return f"{v*100}% of zeros in time series"
 
 @register
-def ratio_zeros(y: pd.Series) -> Optional[float]:
+def ratio_zeros(y: pd.Series, period) -> Optional[float]:
     try:
         return _ratio_zeros(y)
     except Exception:
@@ -430,7 +431,7 @@ def _runs_ratio_sign_changes(y: pd.Series) -> Optional[float]:
     changes = np.sum(signs[1:] != signs[:-1])
     return float(changes / (n - 1))
 #@register
-def runs_ratio_sign_changes(y: pd.Series) -> Optional[float]:
+def runs_ratio_sign_changes(y: pd.Series, period) -> Optional[float]:
     """Share of sign flips in first-differences; lower means smoother/persistent."""
     try:
         return _runs_ratio_sign_changes(y)
@@ -439,6 +440,191 @@ def runs_ratio_sign_changes(y: pd.Series) -> Optional[float]:
 runs_ratio_sign_changes.name = "Runs sign-change ratio"
 runs_ratio_sign_changes.note = "Share of sign flips in the signal (0≈none, 1≈every step)."
 runs_ratio_sign_changes.interpret = _interpret_runs_ratio
+
+
+def infer_m_from_freq(freq, y_index=None, default=0):
+    """Map pandas freq alias ."""
+    if freq is None and y_index is not None:
+        try:
+            freq = pd.infer_freq(y_index)
+        except Exception:
+            freq = None
+
+    if not freq:
+        return default
+
+    f = str(freq).upper()
+    # common aliases
+    if f in {"A", "AS", "Y", "YS"}:   return 1
+    if f in {"Q", "QS"}:              return 4
+    if f in {"M", "MS"}:              return 12
+    if f.startswith("W"):             return 52           # "W", "W-MON", ...
+    if f in {"D"}:                    return 7            # weekly
+    if f in {"B"}:                    return 5            # weekday
+    if f in {"H"}:                    return 24           # dayly
+    if f in {"T", "MIN"}:             return 60           # hourly
+    if f in {"S"}:                    return 60           # minute
+    return default
+
+
+def _component_strength(component: pd.Series, remainder: pd.Series) -> Optional[float]:
+    """
+    Generic Hyndman-style strength measure based on a component and the remainder.
+    Strength = max(0, 1 - Var(R) / Var(C + R)), clipped to [0, 1].
+    """
+    if len(component) != len(remainder) or len(component) < 3:
+        return 0
+
+    comp = pd.Series(component)
+    rem = pd.Series(remainder)
+
+    combined = comp + rem
+    combined_var = float(combined.var(ddof=1))
+    rem_var = float(rem.var(ddof=1))
+
+    if not np.isfinite(combined_var) or not np.isfinite(rem_var):
+        return 0
+
+    if combined_var <= 0:
+        # No variability in component plus remainder means no strength
+        return 0.0
+
+    strength = 1.0 - rem_var / combined_var
+
+    if not np.isfinite(strength):
+        return 0
+
+    if strength < 0.0:
+        strength = 0.0
+    if strength > 1.0:
+        strength = 1.0
+
+    return float(strength)
+
+
+def _interpret_seasonal_strength(value):
+    if value is None:
+        return "No result (insufficient data or decomposition failed)"
+    try:
+        v = float(value)
+    except Exception:
+        return "No result"
+
+    if v < 0.3:
+        return "Weak or no seasonality"
+    if v < 0.7:
+        return "Moderate seasonality"
+    return "Strong seasonality"
+
+
+def _interpret_trend_strength(value):
+    if value is None:
+        return "No result (insufficient data or decomposition failed)"
+    try:
+        v = float(value)
+    except Exception:
+        return "No result"
+
+    if v < 0.3:
+        return "Weak or no trend"
+    if v < 0.7:
+        return "Moderate trend"
+    return "Strong trend"
+
+
+def _seasonal_strength_value(y: pd.Series, period) -> float:
+    """
+    Hyndman seasonal strength based on STL decomposition.
+    Uses strength = max(0, 1 - Var(R) / Var(S + R)).
+    """
+    s = _as_clean_series(y)
+
+    if len(s) < 5:
+        raise ValueError("Series too short for STL-based seasonal strength")
+
+    if SM_STL is None:
+        raise ValueError("statsmodels STL is not available")
+
+    if not isinstance(period, int):
+        p = infer_m_from_freq(period)
+    else:
+        p = period
+    if p is None or p < 2:
+        raise ValueError("No suitable seasonal period could be inferred")
+
+    if len(s) < 2 * p:
+        raise ValueError("Series too short relative to seasonal period")
+
+    try:
+        res = SM_STL(s, period=p, robust=True).fit()
+    except Exception as exc:
+        raise ValueError("STL decomposition failed") from exc
+
+    value = _component_strength(res.seasonal, res.resid)
+    if value is None:
+        raise ValueError("Could not compute seasonal strength")
+
+    return float(value)
+
+
+def _trend_strength_value(y: pd.Series, period) -> float:
+    """
+    Hyndman trend strength based on STL decomposition.
+    Uses strength = max(0, 1 - Var(R) / Var(T + R)).
+    """
+    s = _as_clean_series(y)
+
+    if len(s) < 5:
+        raise ValueError("Series too short for STL-based trend strength")
+
+    if SM_STL is None:
+        raise ValueError("statsmodels STL is not available")
+
+    if not isinstance(period, int):
+        p = infer_m_from_freq(period)
+    else:
+        p = period
+    if p is None or p < 2:
+        raise ValueError("No suitable seasonal period could be inferred")
+
+    if len(s) < 2 * p:
+        raise ValueError("Series too short relative to seasonal period")
+
+    try:
+        res = SM_STL(s, period=p, robust=True).fit()
+    except Exception as exc:
+        raise ValueError("STL decomposition failed") from exc
+
+    value = _component_strength(res.trend, res.resid)
+    if value is None:
+        raise ValueError("Could not compute trend strength")
+
+    return float(value)
+
+
+@register
+def seasonal_strength(y: pd.Series, period) -> Optional[float]:
+    """Hyndman seasonal strength in [0, 1] based on STL decomposition."""
+    try:
+        return _seasonal_strength_value(y, period=period)
+    except Exception:
+        return 0
+seasonal_strength.name = "Seasonal sth."
+seasonal_strength.note = "Hyndman seasonal strength in [0, 1] based on STL decomposition."
+seasonal_strength.interpret = _interpret_seasonal_strength
+
+
+@register
+def trend_strength(y: pd.Series, period) -> Optional[float]:
+    """Hyndman trend strength in [0, 1] based on STL decomposition."""
+    try:
+        return _trend_strength_value(y, period=period)
+    except Exception:
+        return 0
+trend_strength.name = "Trend sth."
+trend_strength.note = "Hyndman trend strength in [0, 1] based on STL decomposition."
+trend_strength.interpret = _interpret_trend_strength
+
 
 def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Optional[float]:
     """
@@ -528,7 +714,7 @@ def _interpret_wpe(value):
         return "High complexity/random-like"
 
 @register
-def weighted_permutation_entropy(y: pd.Series) -> Optional[float]:
+def weighted_permutation_entropy(y: pd.Series, period) -> Optional[float]:
     """Complexity of the series based on ordinal patterns (weighted variant)."""
     try:
         return _weighted_permutation_entropy(y)
