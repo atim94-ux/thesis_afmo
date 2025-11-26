@@ -214,7 +214,7 @@ def run_evaluation_section():
         if st.button("Perform BestMethod", key="btn_best", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
-                y = data[series_name].iloc[:-int(h)]
+                y = data[series_name]#.iloc[:-int(h)]
                 dict_res, _ = get_pred_value(
                     name='best_method',
                     Y=data,

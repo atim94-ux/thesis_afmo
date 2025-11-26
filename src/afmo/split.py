@@ -3,20 +3,80 @@ import pandas as pd
 
 import pandas as pd
 
+def cut_last_non_na(
+    df: pd.DataFrame,
+    cut_len: int,
+    inplace: bool = False,
+) -> pd.DataFrame:
+    """
+    Set the last `cut_len` non-NaN values in each column of `df` to NaN.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame.
+    cut_len : int
+        Number of last non-NaN values per column to set to NaN.
+    inplace : bool, optional
+        If True, modify `df` in place and also return it.
+        If False (default), work on a copy and return the modified copy.
+
+    Returns
+    -------
+    pd.DataFrame
+        DataFrame with the last `cut_len` non-NaN values per column set to NaN.
+    """
+    if cut_len <= 0:
+        return df if inplace else df.copy()
+
+    if not inplace:
+        df = df.copy()
+
+    for col in df.columns:
+        non_na_idx = df.index[df[col].notna()]
+        if len(non_na_idx) == 0:
+            continue
+
+        tail_idx = non_na_idx[-cut_len:]
+        df.loc[tail_idx, col] = pd.NA
+
+    return df
+
+
 def split_windows(
     df: pd.DataFrame,
     n: int,
     fc_horizon: int,
     pct: float = 0.80,
     sep: str = "_",
+    trim_edge_nans: bool = True,
 ) -> pd.DataFrame:
+    """
+    Split a time series DataFrame into n overlapping windows.
+
+    If trim_edge_nans=True, leading and trailing rows where *all* columns are NaN
+    are removed before windowing. This makes it safe to call the function again
+    on a DataFrame that already contains edge-NaNs from previous processing.
+    """
 
     if n <= 0:
         raise ValueError("`n` must be >= 1.")
     if fc_horizon < 0:
         raise ValueError("`fc_horizon` must be >= 0.")
 
-    T = int(len(df))
+    df_work = df
+
+    if trim_edge_nans:
+        mask = df_work.notna().any(axis=1)
+        if not mask.any():
+            return pd.DataFrame()
+
+        first_idx = mask.idxmax()
+        last_idx = mask[::-1].idxmax()
+
+        df_work = df_work.loc[first_idx:last_idx]
+
+    T = int(len(df_work))
     if T == 0:
         return pd.DataFrame()
 
@@ -34,7 +94,7 @@ def split_windows(
     for i in range(n_eff):
         start = i
         end = start + L
-        win = df.iloc[start:end].reset_index(drop=True).copy()
+        win = df_work.iloc[start:end].copy()
 
         win = win.ffill().bfill()
         win = win.loc[:, ~win.isna().all(axis=0)]
@@ -46,6 +106,51 @@ def split_windows(
         return pd.DataFrame()
 
     return pd.concat(blocks, axis=1)
+
+
+# def split_windows(
+#     df: pd.DataFrame,
+#     n: int,
+#     fc_horizon: int,
+#     pct: float = 0.80,
+#     sep: str = "_",
+# ) -> pd.DataFrame:
+
+#     if n <= 0:
+#         raise ValueError("`n` must be >= 1.")
+#     if fc_horizon < 0:
+#         raise ValueError("`fc_horizon` must be >= 0.")
+
+#     T = int(len(df))
+#     if T == 0:
+#         return pd.DataFrame()
+
+#     H = int(fc_horizon)
+#     if T <= H:
+#         return pd.DataFrame()
+
+#     L_target = H + int(round(pct * T))
+#     L = max(H + 1, min(T, L_target))
+
+#     max_n = max(1, T - L + 1)
+#     n_eff = min(int(n), max_n)
+
+#     blocks = []
+#     for i in range(n_eff):
+#         start = i
+#         end = start + L
+#         win = df.iloc[start:end].copy() # .reset_index(drop=True)
+
+#         win = win.ffill().bfill()
+#         win = win.loc[:, ~win.isna().all(axis=0)]
+
+#         win = win.add_suffix(f"{sep}{i+1}")
+#         blocks.append(win)
+
+#     if not blocks:
+#         return pd.DataFrame()
+
+#     return pd.concat(blocks, axis=1)
 
 
 # def split_df_train_val_test(
@@ -182,7 +287,7 @@ def split_df_train_val_test(
 
     def make_window(end_idx: int, length: int) -> pd.DataFrame:
         start_idx = end_idx - length
-        win = df.iloc[start_idx:end_idx].reset_index(drop=True).copy()
+        win = df.iloc[start_idx:end_idx].copy() # .reset_index(drop=True)
         # forward/backward fill to avoid NaNs if there are any
         return win.ffill().bfill()
 

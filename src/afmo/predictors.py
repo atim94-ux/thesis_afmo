@@ -18,7 +18,7 @@ from .core.registry import FEATURES
 from afmo.features import get_feature_values
 from afmo.fc_metrics_scores import get_metric_value
 from afmo.fc_models import get_fc_result, get_fc_results
-from afmo.split import split_windows
+from afmo.split import split_windows, cut_last_non_na
 from afmo.helpers import find_nearest_series_euclidean
 
 import os
@@ -31,7 +31,7 @@ def compute_pred(name, y, **kwargs):
     # except KeyError:
     #     raise TypeError("func() missing required keyword argument: 'Y'")
     try:
-        a, b = func(Y_to_pred=y.to_frame(), **kwargs)
+        a, b = func(Y_to_pred=y.dropna().to_frame(), **kwargs)
         if not b:
             return a[y.name], {}
         else:
@@ -205,7 +205,7 @@ def insample(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_ho
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -349,7 +349,7 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, {}
 backtest_k.name = "Backtest"
@@ -438,7 +438,7 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -523,11 +523,11 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
 
     # get Y_train
     if Y_train is None:
-        Y_train = split_windows(Y.iloc[:-fc_horizon].copy(), n, fc_horizon)
+        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
         
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(Y_train.iloc[:-fc_horizon])
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     if X_target is None:
         from .helpers import prep_x
         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
@@ -589,11 +589,11 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, dict_info
-sim_cv.name = "SimCV"
+sim_cv.name = "Nearest Neighbour"
 
 from typing import List, Tuple
 from sklearn.metrics import davies_bouldin_score, silhouette_score
@@ -773,11 +773,11 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
 
     # get Y_train
     if Y_train is None:
-        Y_train = split_windows(Y.iloc[:-fc_horizon].copy(), n, fc_horizon)
+        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
         
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(Y_train.iloc[:-fc_horizon])
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     # clustering
     from tslearn.clustering import TimeSeriesKMeans
     from sklearn.metrics.pairwise import euclidean_distances
@@ -897,7 +897,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     # create df_cluster_target
@@ -908,7 +908,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
     dict_info["df_cluster_target"] = df_cluster_target
 
     return out, dict_info
-cl_kmeans_cv.name = "ClKMeansCV"
+cl_kmeans_cv.name = "KMeans"
 
 @register
 def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
@@ -987,10 +987,10 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
         model_params = (model_params or {}).get("__user__", model_params or {})
 
     if Y_train is None:
-        Y_train = split_windows(Y.iloc[:-fc_horizon].copy(), n, fc_horizon)
+        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
     if X_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(Y_train.iloc[:-fc_horizon])
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     # clustering
     from sklearn.cluster import AgglomerativeClustering
     from sklearn.metrics.pairwise import euclidean_distances
@@ -1095,7 +1095,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1106,7 +1106,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
     dict_info["df_cluster_target"] = df_cluster_target
 
     return out, dict_info
-cl_hier_cv.name = "ClHierCV"
+cl_hier_cv.name = "Agglomerative"
 
 @register
 def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
@@ -1185,10 +1185,10 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
         model_params = (model_params or {}).get("__user__", model_params or {})
 
     if Y_train is None:
-        Y_train = split_windows(Y.iloc[:-fc_horizon].copy(), n, fc_horizon)
+        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
     if X_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(Y_train.iloc[:-fc_horizon])
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     from sklearn.metrics.pairwise import euclidean_distances
     X_nonan = X_train.dropna(axis=1, how="all").dropna(axis=0, how="any").copy()#[y_nonan.columns].copy()
     # DBSCAN on X only (X_nonan is already in [0,1])
@@ -1388,7 +1388,7 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1399,19 +1399,19 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
     dict_info["df_cluster_target"] = df_cluster_target
 
     return out, dict_info
-cl_density_cv.name = "ClDensityCV"
+cl_density_cv.name = "Density"
 
 @register
 def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
     """Determine Best Method based on features of the whole data set."""
-    Y_train = split_windows(Y.iloc[:-fc_horizon].copy(), n, fc_horizon)
+    Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
     from .helpers import prep_X
-    X_raw_train, X_reduced_train, pca_pipe_train, X_train = prep_X(Y_train.iloc[:-fc_horizon])
+    X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     #dict_features_y = get_feature_values(y)
     from .helpers import prep_x
     def get_pred_y(y):
         dict_res = {}
-        x = prep_x(y.to_frame(), X_raw_train, X_reduced_train, pca_pipe_train)
+        x = prep_x(y.to_frame(), pca_pipe_train, meta)
         # transform to dict
         dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
         # nearest series
@@ -1582,7 +1582,7 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
             return a
         except Exception:
             return {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}

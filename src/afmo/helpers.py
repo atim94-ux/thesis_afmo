@@ -2,8 +2,6 @@ import numpy as np
 import pandas as pd
 import re
 
-from statsmodels.tsa.stattools import adfuller, kpss, acf
-
 from typing import Iterable, Optional, Tuple, Literal, Dict, Any
 
 from tsfresh import extract_features
@@ -13,163 +11,8 @@ from tsfresh.utilities.dataframe_functions import impute
 from sklearn.preprocessing import RobustScaler, StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
-
 from statsmodels.tsa.seasonal import STL
-from statsmodels.tsa.stattools import acf
-
-# def prep_X(df):
-#     from .helpers import fit_pca_feature_reducer, minmax_01_pandas, prep_X
-#     # get feature matrix X
-#     X_raw = extract_efficient_tsfresh_features(df)
-#     # z standardize X
-#     X_z = zscore_pandas(X_raw)
-#     # perform PCA on X
-#     X_reduced, pca_pipe, meta = fit_pca_feature_reducer(X_z)
-#     # normalise X between 0 and 1
-#     X = minmax_01_pandas(X_reduced)
-#     return X_raw, X_reduced, pca_pipe, X
-
-# def prep_x(df, X_raw, X_reduced, pca_pipe):
-#     # get feature matrix x
-#     x_raw = extract_efficient_tsfresh_features(df)
-#     # z normalise
-#     x_z = scale_Y_like_X_zscore(X_raw, x_raw)
-#     # apply pca
-#     x_reduced = apply_pca_reducer(x_z, pca_pipe)
-#     # normalise between 0 and 1
-#     x = scale_Y_like_X_minmax(X_reduced, x_reduced)
-#     return x
-
-# def zscore_pandas(X: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-#     """
-#     Z-standardize each feature column to mean=0 and std=1 using population std (ddof=0 by default).
-#     Constant columns get mapped to 0.0 to avoid division by zero.
-#     """
-#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     mu = Xn.mean(axis=0)
-#     sigma = Xn.std(axis=0, ddof=ddof)
-
-#     # Prevent division by zero for constant features
-#     sigma_safe = sigma.replace(0.0, 1.0)
-
-#     Z = (Xn - mu) / sigma_safe
-
-#     return Z
-
-
-# def scale_Y_like_X_zscore(X_ref: pd.DataFrame, Y: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-#     """
-#     Z-standardize Y using per-feature mean/std computed from X_ref (reference dataset).
-#     Assumes Y's columns are a subset (or equal) of X_ref's columns.
-#     This keeps Y comparable to X in the same standardized space.
-
-#     Notes:
-#       - If a feature is constant in X_ref (std=0), the scaled Y values for that feature are set to 0.0.
-#       - Aligns strictly by column names; raises if Y has unknown columns.
-#     """
-#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-#         raise TypeError("X_ref and Y must be pandas DataFrames.")
-    
-#     if len(Y.columns) > len(X_ref.columns):
-#         Y = Y[X_ref.columns].copy()
-
-#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     missing = [c for c in Yn.columns if c not in Xn.columns]
-#     if missing:
-#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
-
-#     cols = list(Yn.columns)
-#     mu = Xn[cols].mean(axis=0)
-#     sigma = Xn[cols].std(axis=0, ddof=ddof)
-
-#     sigma_safe = sigma.replace(0.0, 1.0)
-
-#     Yz = (Yn[cols] - mu) / sigma_safe
-#     # Constant-in-X features → exactly 0.0 after scaling
-#     const_cols = sigma.index[sigma == 0.0]
-#     if len(const_cols) > 0:
-#         Yz[const_cols] = 0.0
-
-#     return Yz
-
-# def minmax_01_pandas(X: pd.DataFrame) -> pd.DataFrame:
-#     """
-#     Scales each feature column to [0, 1] using min-max normalization.
-#     Constant columns map to 0.0 to avoid division by zero.
-#     """
-#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     col_min = Xn.min(axis=0)
-#     col_max = Xn.max(axis=0)
-#     denom = (col_max - col_min).replace(0, 1.0)  # prevent division by zero
-#     X01 = (Xn - col_min) / denom
-#     # Optional safety clip in case of numeric quirks
-#     X01 = X01.clip(lower=0.0, upper=1.0)
-#     return X01
-
-# def scale_Y_like_X_minmax(
-#     X_ref: pd.DataFrame,
-#     Y: pd.DataFrame,
-#     clip: bool = True,
-# ) -> pd.DataFrame:
-#     """
-#     Scales Y to [0, 1] using per-feature min/max computed from X_ref.
-#     Assumes Y's columns are a subset of X_ref's columns.
-
-#     Steps:
-#       - numeric coercion and inf→NaN handling
-#       - compute min/max on X_ref for Y's columns
-#       - apply (Y - min_X) / (max_X - min_X)
-#       - constant features in X_ref map to 0.0 in Y_scaled
-#       - optional clipping to [0, 1]
-#     """
-
-#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-#         raise TypeError("X_ref and Y must be pandas DataFrames.")
-
-#     # Basic sanitation
-#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # Ensure Y columns exist in X
-#     missing = [c for c in Yn.columns if c not in Xn.columns]
-#     if missing:
-#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
-
-#     # Warn if X_ref looks already scaled; we need unscaled reference statistics
-#     if (Xn.min().min() >= 0.0) and (Xn.max().max() <= 1.0):
-#         raise ValueError("X_ref scheint bereits min-max skaliert zu sein. "
-#                          "Bitte die unskalierte X-Referenz übergeben oder die beim X-Scaling verwendeten min/max bereitstellen.")
-
-#     # Compute per-feature min and max on X_ref restricted to Y's columns
-#     cols = list(Yn.columns)
-#     col_min = Xn[cols].min(axis=0)
-#     col_max = Xn[cols].max(axis=0)
-#     denom = col_max - col_min
-
-#     # Avoid division by zero for constant features in X_ref
-#     zero_mask = denom == 0.0
-#     denom_safe = denom.copy()
-#     denom_safe[zero_mask] = 1.0
-
-#     Y_scaled = (Yn[cols] - col_min) / denom_safe
-
-#     # Constant features: everything becomes 0.0
-#     if zero_mask.any():
-#         Y_scaled.loc[:, zero_mask.index[zero_mask]] = 0.0
-
-#     # Replace residual NaNs (from missing Y values) with 0.0 to keep matrix dense
-#     Y_scaled = Y_scaled.fillna(0.0)
-
-#     if clip:
-#         Y_scaled = Y_scaled.clip(lower=0.0, upper=1.0)
-
-#     # Preserve Y's original column order and index
-#     return Y_scaled
-
-import pandas as pd
-import numpy as np
+from statsmodels.tsa.stattools import adfuller, kpss, acf
 
 def prep_X(df):
     """
@@ -255,57 +98,6 @@ def prep_x(df, pca_model, meta):
 
     return x_scaled
 
-
-# def prep_x(df, pca_pipe, meta):
-#     """
-#     Apply the same feature → z-score → PCA → min-max chain to new data.
-#     Uses the PCA model stored in meta if pca_pipe is not a real model.
-#     Does NOT clip to [0,1] to avoid flattening values outside the training range.
-#     """
-#     # extract features
-#     x_raw = extract_efficient_tsfresh_features(df)
-#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # align to training feature set
-#     train_cols = meta["feature_columns"]
-#     x_raw_aligned = x_raw.reindex(columns=train_cols)
-
-#     # z-score with training stats
-#     z_mu = meta["z_mu"]
-#     z_sigma = meta["z_sigma"]
-#     x_z = (x_raw_aligned - z_mu) / z_sigma
-#     x_z = x_z.fillna(0.0)
-
-#     # get a real PCA model
-#     #    if the passed-in pca_pipe is actually a DataFrame, fall back to meta["pca_model"]
-#     pca_model = meta.get("pca_model", None)
-
-#     if hasattr(pca_pipe, "transform") and not isinstance(pca_pipe, pd.DataFrame):
-#         model_to_use = pca_pipe
-#     elif pca_model is not None and hasattr(pca_model, "transform"):
-#         model_to_use = pca_model
-#     else:
-#         raise TypeError("No valid PCA model found. Expected a sklearn-like object with .transform().")
-
-#     # apply PCA
-#     x_reduced_arr = model_to_use.transform(x_z)
-
-#     x_reduced = pd.DataFrame(
-#         x_reduced_arr,
-#         index=x_z.index,
-#         columns=meta["pca_columns"],
-#     )
-
-#     # scale with training PCA min/max, but do not clip
-#     pca_min = meta["pca_min"]
-#     pca_max = meta["pca_max"]
-#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
-
-#     x_01 = (x_reduced - pca_min) / pca_denom
-#     x_01 = x_01.fillna(0.0)
-
-#     return x_01 # x_reduced, 
-
 def extract_efficient_tsfresh_features(
     wide_df: pd.DataFrame,
     n_jobs: int = 0,
@@ -354,7 +146,7 @@ def extract_efficient_tsfresh_features(
     else:
         raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
 
-    # Optional tiny jitter for perfectly constant series to stabilize entropy-like calculators
+    # tiny jitter for perfectly constant series to stabilize entropy-like calculators
     if jitter_on_constant and df.shape[1] > 0:
         rng = np.random.default_rng(jitter_seed)
         for c in df.columns:

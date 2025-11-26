@@ -234,7 +234,6 @@ else:
         rows_all = []
         with st.spinner("Computing tests…"):
             freq = st.session_state.get("freq")
-            print('DEBUG ', freq)
             for col in selected_cols:
                 y = df[col]
                 results = get_feature_values(y, freq)

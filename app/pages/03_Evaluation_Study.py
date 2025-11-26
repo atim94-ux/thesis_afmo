@@ -144,7 +144,7 @@ def _page():
     if st.button("Perform evaluation study", key="btn_study", disabled=disabled_btn):
         # set splitting True to calculate only parts of study.
         splitting = False
-        model_name = "AUTOARIMA" # "AUTOARIMA" #, "LightGBM"
+        model_name = "LightGBM" # "AUTOARIMA" #, "LightGBM"
         seasonal = True
         m = freq_to_periods_per_year(st.session_state["freq"])
         if splitting:

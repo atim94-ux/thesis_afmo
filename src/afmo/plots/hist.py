@@ -126,6 +126,10 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
     """
     figs: Dict[str, Dict[str, Any]] = {}
 
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+
     for split in splits:
         figs[split] = {}
 
@@ -177,13 +181,15 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
         try:
             df_bm = _flatten_best_method(out, split)
-            all_preds = _all_predictors_available(out, split)
+            #all_preds = _all_predictors_available(out, split)
+            all_preds = predictors
 
             # start with zeros for all predictors, then fill actual counts
             base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
             if not df_bm.empty:
                 vc = df_bm["best_method"].value_counts()
                 base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                base_counts = base_counts.reindex(all_preds)
 
             fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
             xs = np.arange(len(base_counts))
@@ -207,13 +213,14 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
         try:
             df_bm = _flatten_predicted_best_method(out, split)
-            all_preds = _all_predictors_available(out, split)
-            
+            #all_preds = _all_predictors_available(out, split)
+            all_preds = predictors
             # zeros for all predictors, then fill actual predicted counts
             base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
             if df_bm is not None and not df_bm.empty:
                 vc = df_bm["best_method_pred"].value_counts()
                 base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                base_counts = base_counts.reindex(all_preds)
 
             fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
             xs = np.arange(len(base_counts))
@@ -332,18 +339,23 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
         except KeyError:
             pass
 
+        from afmo.core.registry import PREDICTORS
+        predictors = list(PREDICTORS.keys())
+        predictors.remove('best_method')
+
         try:
             rr = out["splits"][split]["rank_deviation"]["per_ts"]["real_ranks"]
             meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
             P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
 
             # Collect predictors seen across series
-            predictors = set()
-            for _ts, ranks in (rr or {}).items():
-                if isinstance(ranks, dict):
-                    predictors |= set(ranks.keys())
+            # predictors = set()
+            # for _ts, ranks in (rr or {}).items():
+            #     if isinstance(ranks, dict):
+            #         predictors |= set(ranks.keys())
+            
 
-            predictors = sorted(predictors, key=str)
+            #predictors = sorted(predictors, key=str)
             ys_by_pred = {p: [] for p in predictors}
             for _ts, ranks in rr.items():
                 if not isinstance(ranks, dict):
@@ -396,12 +408,12 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
 
             # Collect predictors seen across series
-            predictors = set()
-            for _ts, ranks in (rr or {}).items():
-                if isinstance(ranks, dict):
-                    predictors |= set(ranks.keys())
+            # predictors = set()
+            # for _ts, ranks in (rr or {}).items():
+            #     if isinstance(ranks, dict):
+            #         predictors |= set(ranks.keys())
 
-            predictors = sorted(predictors, key=str)
+            #predictors = sorted(predictors, key=str)
             ys_by_pred = {p: [] for p in predictors}
             for _ts, ranks in rr.items():
                 if not isinstance(ranks, dict):
