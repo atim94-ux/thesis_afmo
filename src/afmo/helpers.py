@@ -14,14 +14,60 @@ from sklearn.pipeline import Pipeline
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import adfuller, kpss, acf
 
+def fill_beginner_zeros(df, columns=None):
+    """
+    Replace leading zeros in each column with NaN.
+    
+    A "leading zero" is defined as a zero that appears before the first
+    non-zero value in that column. Zeros after the first non-zero value
+    are left unchanged.
+    
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame.
+    columns : list or Index, optional
+        Columns to process. If None, all numeric columns are used.
+        
+    Returns
+    -------
+    pd.DataFrame
+        A copy of the DataFrame with leading zeros replaced by NaN
+        in the specified columns.
+    """
+    
+    # If no columns are specified, use all numeric columns
+    if columns is None:
+        columns = df.select_dtypes(include="number").columns
+    
+    # Work on a copy to avoid modifying the original DataFrame in-place
+    result = df.copy()
+    
+    # True where the value is exactly zero
+    is_zero = result[columns].eq(0)
+    
+    # True from the first occurrence of a non-zero value onwards
+    # cumsum() counts how many non-zero values have appeared so far
+    non_zero_seen = result[columns].ne(0).cumsum() > 0
+    
+    # Leading zeros: value is zero AND no non-zero value has been seen yet
+    leading_zeros = is_zero & ~non_zero_seen
+    
+    # Replace leading zeros with NaN
+    result[columns] = result[columns].mask(leading_zeros)
+    
+    return result
+
 def prep_X(df):
     """
     Extract features, z-score, fit PCA, store all stats for later.
     """
     from .helpers import fit_pca_feature_reducer
 
+    # if time series begin with zeros, set these zeros to nan
+    df_adapted = fill_beginner_zeros(df)
     # extract features
-    X_raw = extract_efficient_tsfresh_features(df)
+    X_raw = extract_efficient_tsfresh_features(df_adapted)
     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
     # z-score stats from training
@@ -54,7 +100,9 @@ def prep_X(df):
     return X_raw, X_reduced, pca_model, X_01, meta
 
 def prep_x(df, pca_model, meta):
-    x_raw = extract_efficient_tsfresh_features(df)
+    # if time series begin with zeros, set these zeros to nan
+    df_adapted = fill_beginner_zeros(df)
+    x_raw = extract_efficient_tsfresh_features(df_adapted)
     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
     train_cols = meta["feature_columns"]
@@ -103,25 +151,41 @@ def extract_efficient_tsfresh_features(
     n_jobs: int = 0,
     disable_fragile: bool = True,
     extra_disable: Optional[Iterable[str]] = None,
-    clean_strategy: str = "ffill_bfill_median",
+    clean_strategy: str = "none", # "ffill_bfill_median",
     jitter_on_constant: bool = True,
     jitter_epsilon: float = 1e-9,
     jitter_seed: Optional[int] = 0,
     feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
 ) -> pd.DataFrame:
     """
-    Extracts hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
+    Extract hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
 
-    Input:
-      wide_df: one time series per column, index is the time axis (numeric or datetime)
+    Input
+    -----
+    wide_df : pd.DataFrame
+        One time series per column, index is the time axis (numeric or datetime).
 
-    Output:
-      DataFrame with series labels in the index (original column names) and one feature per column.
+    Output
+    ------
+    pd.DataFrame
+        Feature matrix with series labels in the index (original column names)
+        and one feature per column.
 
-    Notes:
-      - No imputation to zeros; NaNs are preserved.
-      - After extraction, drop feature columns where the NaN fraction > feature_nan_cut.
-      - Optionally disables fragile calculators that often yield NaNs on short/flat signals.
+    Notes
+    -----
+    - No imputation to zeros; missing values are handled according to `clean_strategy`.
+    - clean_strategy="ffill_bfill_median":
+        * forward-fill, then back-fill, then remaining NaNs -> column median.
+        * Columns that are entirely NaN after that are dropped.
+    - clean_strategy="none":
+        * Keep NaNs in the wide DataFrame.
+        * Drop columns that are entirely NaN.
+        * After reshaping to long format, rows with NaN in `value` are dropped.
+          → This effectively cuts out NaN samples (e.g. leading NaNs produced by
+            `fill_beginner_zeros`) from the feature calculation.
+    - After feature extraction, feature columns with NaN fraction > feature_nan_cut
+      are dropped. Remaining NaNs are (best-effort) imputed by column median.
+    - Some fragile calculators can be disabled to avoid excessive NaNs.
     """
 
     if not isinstance(wide_df, pd.DataFrame):
@@ -133,24 +197,31 @@ def extract_efficient_tsfresh_features(
     # Coerce to float, treat ±inf as missing
     df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    # Basic gap handling (no zero-fills)
+    # Basic gap handling
     if clean_strategy == "ffill_bfill_median":
+        # Forward-fill, then back-fill
         df = df.ffill().bfill()
+        # If anything is still NaN, fill with column median
         if df.isna().any().any():
             med = df.median(numeric_only=True)
             df = df.fillna(med)
         # If a column is entirely NaN even after this, drop that series
         df = df.loc[:, ~df.isna().all(axis=0)]
+
     elif clean_strategy == "none":
-        pass
+        # Keep NaNs so that we can explicitly drop NaN samples later in long format,
+        # but drop columns that are entirely NaN (no information at all).
+        df = df.loc[:, ~df.isna().all(axis=0)]
+
     else:
         raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
 
-    # tiny jitter for perfectly constant series to stabilize entropy-like calculators
+    # Tiny jitter for perfectly constant series to stabilize entropy-like calculators
     if jitter_on_constant and df.shape[1] > 0:
         rng = np.random.default_rng(jitter_seed)
         for c in df.columns:
             col = df[c].to_numpy()
+            # nanstd ignores NaNs; jitter only if the non-NaN part is perfectly constant
             if np.nanstd(col) == 0.0:
                 df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
 
@@ -161,12 +232,22 @@ def extract_efficient_tsfresh_features(
     # Build long-format (id, time, value)
     if not df.index.is_monotonic_increasing:
         df = df.sort_index()
+
     long_df = (
         df.reset_index(drop=False)
           .rename(columns={df.index.name if df.index.name else "index": "time"})
           .melt(id_vars=["time"], var_name="id", value_name="value")
           .sort_values(["id", "time"], kind="mergesort")
     )
+
+    # When clean_strategy == "none", explicitly drop samples with NaN values.
+    # This is where leading NaNs (from fill_beginner_zeros) are effectively cut out.
+    if clean_strategy == "none":
+        long_df = long_df.dropna(subset=["value"])
+
+    # If everything got dropped, return empty feature matrix
+    if long_df.empty:
+        return pd.DataFrame(index=pd.Index([], name="id"))
 
     # Configure Efficient feature calculators and optionally drop fragile ones
     fc_params = EfficientFCParameters()
@@ -197,7 +278,6 @@ def extract_efficient_tsfresh_features(
         n_jobs=n_jobs,
     )
 
-    # Preserve NaNs – do NOT impute.
     # Drop feature columns whose NaN share exceeds the threshold.
     if feature_nan_cut is not None:
         na_frac = X.isna().mean(axis=0)
@@ -209,13 +289,14 @@ def extract_efficient_tsfresh_features(
     X = X.sort_index(axis=0)
     X = X.reindex(sorted(X.columns), axis=1)
 
+    # Best-effort median imputation for remaining NaNs in features
     try:
         X = X.fillna(X.median(numeric_only=True))
-    except: 
+    except Exception:
+        # If this fails for some reason, just return X with NaNs
         pass
 
     return X
-
 
 def fit_pca_feature_reducer(
     X: pd.DataFrame,

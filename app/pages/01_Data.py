@@ -155,7 +155,7 @@ with left:
 
     else:
         st.caption("Choose a file to load (CSV, XLSX, XLS). First column must be dates; others numeric.")
-    # Test Mode disabled here: no train/test split applied.
+        
 with right:
     df_full = st.session_state.data
     df_use = get_current_dataframe()

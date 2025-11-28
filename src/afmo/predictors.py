@@ -1306,16 +1306,6 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
         # feature matrices without nans
         y_nonan = pd.Series(dict_features_y, name="y").to_frame().T.dropna(axis=1, how="all").copy()
 
-        # # drop-ins for missing features in y
-        # missing_cols = X_nonan.columns.difference(y_nonan.columns)
-        # for col in missing_cols:
-        #     y_nonan[col] = X_nonan[col].mean()
-        # y_nonan = y_nonan[X_nonan.columns]
-
-        # for count, ts in enumerate(list(df_cluster_train.index)):
-        #     if df_cluster_train.at[ts, "label"] == -1:
-        #         df_cluster_train.at[ts, "label"] = -(count+1)
-
         # Assign y to the best matching cluster via nearest neighbor in X space
         y_vec = y_nonan.reindex(columns=X_nonan.columns).to_numpy(dtype=float)   # shape (1, d)
         dist = euclidean_distances(X_arr, y_vec)                                  # shape (n, 1)
@@ -1326,15 +1316,7 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
         list_cluster_ts = df_cluster_train.index[df_cluster_train["label"].eq(labels_val)].tolist()
         nearest_ts = pd.Series(0.0, index=list_cluster_ts, name=y.name)
         nearest_ts = nearest_ts.drop(y.name, errors="ignore")
-
-        # if too few ts in cluster, size down by simCV approach
-        if False: #len(list_cluster_ts) < 2:
-            nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=k)
-            nearest_ts.name = y.name
-            if list_cluster_ts[0] not in nearest_ts:
-                nearest_ts.loc[list_cluster_ts[0]] = 0
-        else:
-            nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
+        nearest_ts = pd.Series(index=list_cluster_ts, data=np.zeros(len(list_cluster_ts)), name=y.name)
 
         # fc results
         y_sets = []

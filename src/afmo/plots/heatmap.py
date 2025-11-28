@@ -55,6 +55,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
     fc_metric_pred = list(FC_METRICS_PREDICTABILITY.keys())
     fc_metric_eff = list(FC_METRICS_EFFECTIVENESS)
     fc_metrics = [fc_scores[0]] + fc_metric_pred + [fc_scores[1]] + fc_metric_eff
+    fc_method = out['config']['model_name']
 
     # Soft caps for heatmap raster size to avoid OOM during PNG render
     MAX_ROWS, MAX_COLS = 400, 300
@@ -159,7 +160,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — fc_eval vs. features — {split} (ρ)"
+        title = f"{label}: Forecast accuracy vs. features ({fc_method})"
         fig = _mk_fig_slim(M, feats, fc_metrics, title, xlabel="FC metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -194,7 +195,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = res.get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label} — pred_vs_features — {predictor} — {fc} (ρ)"
+                title = f"{label}: Forecast accuracy vs. features: {predictor} — {fc} ({fc_method})"
                 fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -219,7 +220,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — pred_vs_fc — {predictor} (ρ)"
+            title = f"{label}: Prediction vs. forecast accuracy — {predictor} ({fc_method})"
             fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -263,7 +264,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = (res_map.get(fc) or {}).get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label} — predictor_vs_features — {pm} - {fc} (ρ̄ )"
+                title = f"{label}: Estimator vs. features — {pm} - {fc} ({fc_method})"
                 fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -297,7 +298,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — predictor_vs_fc_eval — {pm} (ρ)"
+            title = f"{label}: Estimator vs. forecast accuracy — {pm} ({fc_method})"
             fig = _mk_fig_slim(M, fc_metrics, predictors, title, xlabel="Predictor", ylabel="FC metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -328,7 +329,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — pred_vs_features (agg FC) — {predictor} (ρ)"
+            title = f"{label}: Estimation accuracy vs. features — {predictor} ({fc_method})"
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -365,7 +366,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — features_vs_pred_eval (agg Predictors) — {fc} (ρ)"
+            title = f"{label}: Features vs estimation accuracy — {fc} ({fc_method})"
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -398,7 +399,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — features_vs_pred_eval (agg FC+Predictors) — {split} (ρ)"
+        title = f"{label}: Features vs. estimation accuracy ({fc_method})"
         fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -424,7 +425,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — pred_eval_vs_fc_eval (agg Predictors) — {split} (ρ)"
+        title = f"{label}: estimation accuracy vs. forecast accuracy ({fc_method})"
         fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -470,7 +471,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
 
-            title = f"{label} — predictor_vs_features (agg FC) — {pm} (ρ)"
+            title = f"{label}: Estimator vs. features — {pm} ({fc_method})"
             fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -616,9 +617,12 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
                 continue
             ax.plot([i - 0.22, i + 0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
 
-        ax.set_title(f"{pm}")
+        ax.set_title(f"{pm} ({dict_res['config']['model_name']})")
         ax.set_xlabel("Predictor")
         ax.set_ylabel("Value")
+        for label in ax.get_xticklabels():
+            label.set_rotation(45)
+            label.set_ha("right")
         ax.grid(False)
         try:
             import seaborn as sns  # type: ignore
@@ -711,9 +715,12 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
                 if not (y == y):  # NaN
                     continue
                 ax.plot([i-0.22, i+0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
-            ax.set_title(f"{pm} × {fc}")
+            ax.set_title(f"{pm} × {fc} ({dict_res['config']['model_name']})")
             ax.set_xlabel("Predictor")
             ax.set_ylabel("Value")
+            for label in ax.get_xticklabels():
+                label.set_rotation(45)
+                label.set_ha("right")
             ax.grid(False)
             try:
                 import seaborn as sns  # type: ignore
@@ -907,7 +914,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 ax.yaxis.set_major_locator(mticker.AutoLocator())
                 ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
 
-            ax.set_title(f"{fc}")
+            ax.set_title(f"{fc} ({out['config']['model_name']})")
             ax.set_xlabel("Predictor")
             ax.set_ylabel("Predicted score")
 

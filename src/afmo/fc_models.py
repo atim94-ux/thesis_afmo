@@ -267,8 +267,6 @@ def SARIMA(y: pd.Series,
     if seasonal_order[-1] <= 1:
         return ARIMA(y, steps, order, enforce_stationarity)
     
-    import numpy as np
-    import pandas as pd
     from statsmodels.tsa.statespace.sarimax import SARIMAX as sm_SARIMAX
     model = sm_SARIMAX(
         y,
@@ -460,16 +458,6 @@ def LightGBM(Y: pd.DataFrame,
     steps = int(steps)
 
     X_all = prep_X(Y)[3]
-    # if isinstance(prep_out, (list, tuple)):
-    #     # old: (X_raw, X_reduced, pca_pipe, X_scaled)
-    #     # new: (X_raw, X_reduced, pca_pipe, X_scaled, meta)
-    #     if len(prep_out) < 4:
-    #         raise ValueError("prep_X(Y) must return at least 4 values.")
-    #     X_all = prep_out[0]
-    # else:
-    #     # very defensive: if someone returns just the feature DF
-    #     X_all = prep_out
-    # # -------------------------------------------------------------------------------
 
     if not isinstance(X_all, pd.DataFrame):
         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")

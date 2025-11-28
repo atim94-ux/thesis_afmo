@@ -1,5 +1,5 @@
 
-"""Subpage: Evaluation section (reconstructed clean version)."""
+"""Subpage: Evaluation section."""
 
 def run_evaluation_section():
     import streamlit as st

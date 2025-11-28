@@ -2,17 +2,6 @@
 
 This module implements a plugin system: new features can be added
 by defining a function and decorating it with :func:`@register`.
-
-The *feature registry* (``FEATURES``) lives in :mod:`afmo.core.registry`.
-
-Example
--------
->>> import pandas as pd
->>> from afmo.features import compute_features
->>> s = pd.Series([1.0, 2.0, 3.0])
->>> out = compute_features(s)
->>> isinstance(out, dict)
-True
 """
 
 from __future__ import annotations
