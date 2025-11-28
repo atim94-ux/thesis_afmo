@@ -7,23 +7,6 @@ import importlib
 
 plot_mod = importlib.import_module("afmo.plot")
 
-def get_registry_order(registry_title):
-    from afmo.core import registry as R
-    # registries = (
-    #     "FEATURES",
-    #     "FC_MODELS",
-    #     "PREDICTORS",
-    #     "FC_METRICS_PREDICTABILITY",
-    #     "FC_METRICS_EFFECTIVENESS",
-    #     "FC_METRICS_SCORES",
-    #     "PREDICTOR_METRICS",
-    # )
-    d = getattr(R, registry_title, None)
-    order = []
-    for key, obj in d.items():
-        order.append(getattr(obj, "name", None) or str(key))
-    return order
-
 def _collect_registry_name_map() -> dict[str, str]:
     """Build {token -> pretty_name} from all registries exposing objects with .name."""
     try:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 from typing import Iterable, Tuple, Any, Dict
 from .base import PlotArtifact, Split
-from .utils import get_registry_order
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -21,7 +20,7 @@ def _style_axes(ax, *, title: str, xlabel: str, ylabel: str, grid: bool = False)
 
 def _flatten_features(out: dict, split: str) -> pd.DataFrame:
     """Return long-form DataFrame with columns [ts, feature, value]."""
-    df = out["splits"][split]["features_sel"]
+    df = out["splits"][split]["X_sel"]
     df_long = df.copy()
     df_long = df_long.assign(ts=df_long.index)
     df_long = df_long.melt(id_vars="ts", var_name="feature", value_name="value")
@@ -126,6 +125,10 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
     """
     figs: Dict[str, Dict[str, Any]] = {}
 
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+
     for split in splits:
         figs[split] = {}
 
@@ -143,7 +146,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     ax.hist(vals, bins=40, alpha=0.9)
                     _style_axes(
                         ax,
-                        title=f"Feature histogram — {split} — feature: {feature}",
+                        title=f"Feature histogram: {feature}",
                         xlabel=str(feature),
                         ylabel="count",
                     )
@@ -166,7 +169,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     ax.hist(vals, bins=40, alpha=0.9)
                     _style_axes(
                         ax,
-                        title=f"fc_eval histogram — {split} — metric: {metric}",
+                        title=f"Forecast accuracy histogram: {metric} ({out['config']['model_name']})",
                         xlabel=str(metric),
                         ylabel="count",
                     )
@@ -177,13 +180,15 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
         try:
             df_bm = _flatten_best_method(out, split)
-            all_preds = _all_predictors_available(out, split)
+            #all_preds = _all_predictors_available(out, split)
+            all_preds = predictors
 
             # start with zeros for all predictors, then fill actual counts
             base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
             if not df_bm.empty:
                 vc = df_bm["best_method"].value_counts()
                 base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                base_counts = base_counts.reindex(all_preds)
 
             fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
             xs = np.arange(len(base_counts))
@@ -194,7 +199,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 ax.text(x, y, str(int(y)), ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
             _style_axes(
                 ax,
-                title=f"best_method frequency — {split} (real)",
+                title=f"Best estimator histogram (actual)  ({out['config']['model_name']})",
                 xlabel="predictor",
                 ylabel="count",
             )
@@ -207,13 +212,14 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
         try:
             df_bm = _flatten_predicted_best_method(out, split)
-            all_preds = _all_predictors_available(out, split)
-            
+            #all_preds = _all_predictors_available(out, split)
+            all_preds = predictors
             # zeros for all predictors, then fill actual predicted counts
             base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
             if df_bm is not None and not df_bm.empty:
                 vc = df_bm["best_method_pred"].value_counts()
                 base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                base_counts = base_counts.reindex(all_preds)
 
             fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
             xs = np.arange(len(base_counts))
@@ -224,7 +230,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 ax.text(x, y, str(int(y)), ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
             _style_axes(
                 ax,
-                title=f"predicted best_method frequency — {split}",
+                title=f"Best estimator histogram (predicted) ({out['config']['model_name']})",
                 xlabel="predictor (predicted best)",
                 ylabel="count",
             )
@@ -234,6 +240,224 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             figs[split]["best_method"]["distribution_pred"] = fig
         except KeyError:
             pass
+
+        # try:
+        #     rd = out["splits"][split]["rank_deviation"]
+        #     hist = rd.get("hist_int", {})
+        #     if isinstance(hist, dict) and len(hist) > 0:
+        #         # ensure integer-sorted bins
+        #         rows = []
+        #         for k, v in hist.items():
+        #             try:
+        #                 ki = int(k)
+        #                 vi = int(v)
+        #             except Exception:
+        #                 continue
+        #             rows.append((ki, vi))
+        #         if rows:
+        #             rows.sort(key=lambda t: t[0])
+        #             devs = [t[0] for t in rows]
+        #             counts = [t[1] for t in rows]
+
+        #             fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
+        #             xs = np.arange(len(devs))
+        #             ax.bar(xs, counts)
+        #             ax.set_xticks(xs, [str(d) for d in devs], rotation=0, ha="center")
+        #             for x, y in zip(xs, counts):
+        #                 ax.text(x, y, str(int(y)), ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
+        #             _style_axes(
+        #                 ax,
+        #                 title=f"Rank deviation (predicted − actual) ({out['config']['model_name']})",
+        #                 xlabel="rank deviation",
+        #                 ylabel="count",
+        #             )
+        #             fig.tight_layout()
+        #             figs.setdefault(split, {})
+        #             figs[split].setdefault("rank_deviation", {})
+        #             figs[split]["best_method"]["rank_deviation"] = fig
+        # except KeyError:
+        #     pass
+
+        # try:
+        #     rd = out["splits"][split]["rank_deviation"]
+        #     dev_map = ((rd or {}).get("per_ts") or {}).get("deviations", {})
+        #     meta = (rd or {}).get("meta", {})
+        #     bin_min = int(meta.get("bin_min", -10))
+        #     bin_max = int(meta.get("bin_max", 10))
+
+        #     # collect predictors present across all series
+        #     predictors = set()
+        #     for _ts, inner in (dev_map or {}).items():
+        #         if isinstance(inner, dict):
+        #             predictors |= set(inner.keys())
+
+        #     #figs.setdefault(split, {})
+        #     figs[split].setdefault("best_method_eval", {})
+        #     figs[split]["best_method_eval"].setdefault("rank_deviation_all", {})
+
+        #     bins_sorted = list(range(bin_min, bin_max + 1))
+
+        #     for predictor in sorted(predictors, key=str):
+        #         # build integer-binned counts for this predictor
+        #         counts = {k: 0 for k in bins_sorted}
+        #         for _ts, inner in dev_map.items():
+        #             if not isinstance(inner, dict):
+        #                 continue
+        #             v = inner.get(predictor, None)
+        #             if v is None:
+        #                 continue
+        #             try:
+        #                 dev_int = int(np.rint(float(v)))
+        #             except Exception:
+        #                 continue
+        #             # clamp to bin range just in case
+        #             dev_int = max(bin_min, min(bin_max, dev_int))
+        #             counts[dev_int] = counts.get(dev_int, 0) + 1
+
+        #         ys = [int(counts.get(k, 0)) for k in bins_sorted]
+        #         if sum(ys) == 0:
+        #             # nothing to plot for this predictor
+        #             continue
+
+        #         fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
+        #         xs = np.arange(len(bins_sorted))
+        #         ax.bar(xs, ys)
+        #         ax.set_xticks(xs, [str(k) for k in bins_sorted], rotation=0, ha="center")
+        #         for x, y in zip(xs, ys):
+        #             if y > 0:
+        #                 ax.text(x, y, str(int(y)), ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
+
+        #         _style_axes(
+        #             ax,
+        #             title=f"Rank deviation (predicted − actual) for {predictor} ({out['config']['model_name']})",
+        #             xlabel="rank deviation",
+        #             ylabel="count",
+        #         )
+        #         fig.tight_layout()
+        #         figs[split]["best_method_eval"]["rank_deviation_all"][predictor] = fig
+        # except KeyError:
+        #     pass
+
+        # from afmo.core.registry import PREDICTORS
+        # predictors = list(PREDICTORS.keys())
+        # predictors.remove('best_method')
+
+        # try:
+        #     rr = out["splits"][split]["rank_deviation"]["per_ts"]["real_ranks"]
+        #     meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
+        #     P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+
+        #     # Collect predictors seen across series
+        #     # predictors = set()
+        #     # for _ts, ranks in (rr or {}).items():
+        #     #     if isinstance(ranks, dict):
+        #     #         predictors |= set(ranks.keys())
+            
+
+        #     #predictors = sorted(predictors, key=str)
+        #     ys_by_pred = {p: [] for p in predictors}
+        #     for _ts, ranks in rr.items():
+        #         if not isinstance(ranks, dict):
+        #             continue
+        #         for p in predictors:
+        #             v = ranks.get(p, None)
+        #             if v is None:
+        #                 continue
+        #             try:
+        #                 vf = float(v)
+        #                 if np.isfinite(vf):
+        #                     ys_by_pred[p].append(vf)
+        #             except Exception:
+        #                 continue
+
+        #     data = [ys_by_pred[p] for p in predictors]
+
+        #     fig, ax = plt.subplots(figsize=(8, 5), facecolor="white")
+        #     positions = np.arange(1, len(predictors) + 1)
+        #     vp = ax.violinplot(
+        #         data,
+        #         positions=positions,
+        #         showmeans=False,
+        #         showmedians=True,
+        #         showextrema=False,
+        #     )
+
+        #     # x-axis with predictor labels
+        #     ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
+
+        #     # y-limits to rank range if P known
+        #     if P and P > 0:
+        #         ax.set_ylim(0.5, P + 0.5)
+
+        #     _style_axes(
+        #         ax,
+        #         title=f"Ranks violinplot (actual) ({out['config']['model_name']})",
+        #         xlabel="predictor",
+        #         ylabel="real rank (1 = best)",
+        #     )
+        #     fig.tight_layout()
+
+        #     figs[split]["best_method"]["violin_actual"] = fig
+        # except KeyError:
+        #     pass
+
+        # try:
+        #     rr = out["splits"][split]["rank_deviation"]["per_ts"]["pred_ranks"]
+        #     meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
+        #     P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+
+        #     # Collect predictors seen across series
+        #     # predictors = set()
+        #     # for _ts, ranks in (rr or {}).items():
+        #     #     if isinstance(ranks, dict):
+        #     #         predictors |= set(ranks.keys())
+
+        #     #predictors = sorted(predictors, key=str)
+        #     ys_by_pred = {p: [] for p in predictors}
+        #     for _ts, ranks in rr.items():
+        #         if not isinstance(ranks, dict):
+        #             continue
+        #         for p in predictors:
+        #             v = ranks.get(p, None)
+        #             if v is None:
+        #                 continue
+        #             try:
+        #                 vf = float(v)
+        #                 if np.isfinite(vf):
+        #                     ys_by_pred[p].append(vf)
+        #             except Exception:
+        #                 continue
+
+        #     data = [ys_by_pred[p] for p in predictors]
+
+        #     fig, ax = plt.subplots(figsize=(8, 5), facecolor="white")
+        #     positions = np.arange(1, len(predictors) + 1)
+        #     vp = ax.violinplot(
+        #         data,
+        #         positions=positions,
+        #         showmeans=False,
+        #         showmedians=True,
+        #         showextrema=False,
+        #     )
+
+        #     # x-axis with predictor labels
+        #     ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
+
+        #     # y-limits to rank range if P known
+        #     if P and P > 0:
+        #         ax.set_ylim(0.5, P + 0.5)
+
+        #     _style_axes(
+        #         ax,
+        #         title=f"Ranks violinplot (predicted) ({out['config']['model_name']})",
+        #         xlabel="predictor",
+        #         ylabel="predicted rank (1 = best)",
+        #     )
+        #     fig.tight_layout()
+
+        #     figs[split]["best_method"]["violin_predicted"] = fig
+        # except KeyError:
+        #     pass
 
         try:
             rd = out["splits"][split]["rank_deviation"]
@@ -249,6 +473,10 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                         continue
                     rows.append((ki, vi))
                 if rows:
+                    # limit rank deviation range based on number of predictors
+                    max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
+                    rows = [(k, v) for (k, v) in rows if -max_dev <= k <= max_dev]
+
                     rows.sort(key=lambda t: t[0])
                     devs = [t[0] for t in rows]
                     counts = [t[1] for t in rows]
@@ -261,7 +489,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                         ax.text(x, y, str(int(y)), ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
                     _style_axes(
                         ax,
-                        title=f"rank deviation (pred − real) — {split}",
+                        title=f"Rank deviation (predicted − actual) ({out['config']['model_name']})",
                         xlabel="rank deviation",
                         ylabel="count",
                     )
@@ -284,6 +512,12 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             for _ts, inner in (dev_map or {}).items():
                 if isinstance(inner, dict):
                     predictors |= set(inner.keys())
+
+            # limit bin range based on number of predictors
+            if predictors:
+                max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
+                bin_min = max(bin_min, -max_dev)
+                bin_max = min(bin_max, max_dev)
 
             #figs.setdefault(split, {})
             figs[split].setdefault("best_method_eval", {})
@@ -323,7 +557,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
                 _style_axes(
                     ax,
-                    title=f"rank deviation (pred − real) — {split} — {predictor}",
+                    title=f"Rank deviation (predicted − actual) for {predictor} ({out['config']['model_name']})",
                     xlabel="rank deviation",
                     ylabel="count",
                 )
@@ -332,18 +566,15 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
         except KeyError:
             pass
 
+        from afmo.core.registry import PREDICTORS
+        predictors = list(PREDICTORS.keys())
+        predictors.remove('best_method')
+
         try:
             rr = out["splits"][split]["rank_deviation"]["per_ts"]["real_ranks"]
             meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
             P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
 
-            # Collect predictors seen across series
-            predictors = set()
-            for _ts, ranks in (rr or {}).items():
-                if isinstance(ranks, dict):
-                    predictors |= set(ranks.keys())
-
-            predictors = sorted(predictors, key=str)
             ys_by_pred = {p: [] for p in predictors}
             for _ts, ranks in rr.items():
                 if not isinstance(ranks, dict):
@@ -380,7 +611,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
             _style_axes(
                 ax,
-                title=f"real ranks per predictor — {split}",
+                title=f"Ranks violinplot (actual) ({out['config']['model_name']})",
                 xlabel="predictor",
                 ylabel="real rank (1 = best)",
             )
@@ -395,13 +626,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
             P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
 
-            # Collect predictors seen across series
-            predictors = set()
-            for _ts, ranks in (rr or {}).items():
-                if isinstance(ranks, dict):
-                    predictors |= set(ranks.keys())
-
-            predictors = sorted(predictors, key=str)
             ys_by_pred = {p: [] for p in predictors}
             for _ts, ranks in rr.items():
                 if not isinstance(ranks, dict):
@@ -438,7 +662,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
             _style_axes(
                 ax,
-                title=f"predicted ranks per predictor — {split}",
+                title=f"Ranks violinplot (predicted) ({out['config']['model_name']})",
                 xlabel="predictor",
                 ylabel="predicted rank (1 = best)",
             )
@@ -447,7 +671,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             figs[split]["best_method"]["violin_predicted"] = fig
         except KeyError:
             pass
-
+        
     return figs
 
 def _yield_from_nested(nested: dict, split: str, group: str, kind: str) -> Iterable[PlotArtifact]:
