@@ -1,6 +1,4 @@
-"""Forecast & Accuracy page (wrapper) — delegates to subpages.
-This keeps the UI identical while the code lives in pages/_subpages/.
-"""
+"""Forecast & Accuracy page (wrapper) — delegates to subpages."""
 import _bootstrap  # ensure app/ and src/ are on sys.path
 import streamlit as st
 

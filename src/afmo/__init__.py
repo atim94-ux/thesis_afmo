@@ -1,6 +1,6 @@
 """Utilities for AFMo (src/afmo/__init__.py)."""
 # AFMO public API
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # IO & session round‑trip
 from .io import (

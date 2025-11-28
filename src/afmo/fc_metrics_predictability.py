@@ -49,7 +49,7 @@ smape.greater_is_better = False
 smape.name = 'sMAPE'
 
 @register
-def rpe(y_true: pd.Series,
+def rpa(y_true: pd.Series,
         y_pred: pd.Series,
         y_past: pd.Series,
         *,
@@ -121,12 +121,12 @@ def rpe(y_true: pd.Series,
         print('ZZZ rpe is None ', scale, eps, len(err), len(y_true), len(y_pred), len(yt), len(yp), common_idx, yt.isna().any(), yp.isna().any(), past.isna().any()) # , yt, yp, past
         rpe = 1.0
 
-    return np.around(rpe, 4)
-rpe.greater_is_better = False
-rpe.name = 'RPE'
+    return 1 - np.around(rpe, 4)
+rpa.greater_is_better = True
+rpa.name = 'RPA'
 
 @register
-def rqe(y_true: pd.Series,
+def rqa(y_true: pd.Series,
         y_pred: pd.Series,
         y_past: pd.Series,
         *,
@@ -194,12 +194,12 @@ def rqe(y_true: pd.Series,
         print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
         return 1.0
 
-    return float(np.around(rqe_val, 4))
-rqe.greater_is_better = False
-rqe.name = 'RQE'
+    return 1 - float(np.around(rqe_val, 4))
+rqa.greater_is_better = True
+rqa.name = 'RQA'
 
 @register
-def mie(y_true, y_low, y_high, **kwargs) -> Optional[float]:
+def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     """
     Mean Interval Error (MIE): average fraction of targets that fall outside [y_low, y_high].
     If empirical coverage is 75%, this returns 0.25.
@@ -232,9 +232,9 @@ def mie(y_true, y_low, y_high, **kwargs) -> Optional[float]:
         print('ZZZ mie is None ', yt.index, yl.index, yh.index, mie, y_true.sum(), y_low.sum(), y_high.sum(), outside, df, yt, yl, yh)
         return 1.0
 
-    return float(mie)
-mie.greater_is_better = False
-mie.name = 'MIE'
+    return 1 - float(mie)
+mia.greater_is_better = True
+mia.name = 'MIA'
 
 def mae(y_true, y_pred, **kwargs):
     """Mean Absolute Error (NaN/inf safe)."""

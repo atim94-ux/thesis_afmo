@@ -2,8 +2,6 @@ import numpy as np
 import pandas as pd
 import re
 
-from statsmodels.tsa.stattools import adfuller, kpss, acf
-
 from typing import Iterable, Optional, Tuple, Literal, Dict, Any
 
 from tsfresh import extract_features
@@ -13,163 +11,52 @@ from tsfresh.utilities.dataframe_functions import impute
 from sklearn.preprocessing import RobustScaler, StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
-
 from statsmodels.tsa.seasonal import STL
-from statsmodels.tsa.stattools import acf
+from statsmodels.tsa.stattools import adfuller, kpss, acf
 
-# def prep_X(df):
-#     from .helpers import fit_pca_feature_reducer, minmax_01_pandas, prep_X
-#     # get feature matrix X
-#     X_raw = extract_efficient_tsfresh_features(df)
-#     # z standardize X
-#     X_z = zscore_pandas(X_raw)
-#     # perform PCA on X
-#     X_reduced, pca_pipe, meta = fit_pca_feature_reducer(X_z)
-#     # normalise X between 0 and 1
-#     X = minmax_01_pandas(X_reduced)
-#     return X_raw, X_reduced, pca_pipe, X
-
-# def prep_x(df, X_raw, X_reduced, pca_pipe):
-#     # get feature matrix x
-#     x_raw = extract_efficient_tsfresh_features(df)
-#     # z normalise
-#     x_z = scale_Y_like_X_zscore(X_raw, x_raw)
-#     # apply pca
-#     x_reduced = apply_pca_reducer(x_z, pca_pipe)
-#     # normalise between 0 and 1
-#     x = scale_Y_like_X_minmax(X_reduced, x_reduced)
-#     return x
-
-# def zscore_pandas(X: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-#     """
-#     Z-standardize each feature column to mean=0 and std=1 using population std (ddof=0 by default).
-#     Constant columns get mapped to 0.0 to avoid division by zero.
-#     """
-#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     mu = Xn.mean(axis=0)
-#     sigma = Xn.std(axis=0, ddof=ddof)
-
-#     # Prevent division by zero for constant features
-#     sigma_safe = sigma.replace(0.0, 1.0)
-
-#     Z = (Xn - mu) / sigma_safe
-
-#     return Z
-
-
-# def scale_Y_like_X_zscore(X_ref: pd.DataFrame, Y: pd.DataFrame, ddof: int = 0) -> pd.DataFrame:
-#     """
-#     Z-standardize Y using per-feature mean/std computed from X_ref (reference dataset).
-#     Assumes Y's columns are a subset (or equal) of X_ref's columns.
-#     This keeps Y comparable to X in the same standardized space.
-
-#     Notes:
-#       - If a feature is constant in X_ref (std=0), the scaled Y values for that feature are set to 0.0.
-#       - Aligns strictly by column names; raises if Y has unknown columns.
-#     """
-#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-#         raise TypeError("X_ref and Y must be pandas DataFrames.")
+def fill_beginner_zeros(df, columns=None):
+    """
+    Replace leading zeros in each column with NaN.
     
-#     if len(Y.columns) > len(X_ref.columns):
-#         Y = Y[X_ref.columns].copy()
-
-#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     missing = [c for c in Yn.columns if c not in Xn.columns]
-#     if missing:
-#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
-
-#     cols = list(Yn.columns)
-#     mu = Xn[cols].mean(axis=0)
-#     sigma = Xn[cols].std(axis=0, ddof=ddof)
-
-#     sigma_safe = sigma.replace(0.0, 1.0)
-
-#     Yz = (Yn[cols] - mu) / sigma_safe
-#     # Constant-in-X features → exactly 0.0 after scaling
-#     const_cols = sigma.index[sigma == 0.0]
-#     if len(const_cols) > 0:
-#         Yz[const_cols] = 0.0
-
-#     return Yz
-
-# def minmax_01_pandas(X: pd.DataFrame) -> pd.DataFrame:
-#     """
-#     Scales each feature column to [0, 1] using min-max normalization.
-#     Constant columns map to 0.0 to avoid division by zero.
-#     """
-#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     col_min = Xn.min(axis=0)
-#     col_max = Xn.max(axis=0)
-#     denom = (col_max - col_min).replace(0, 1.0)  # prevent division by zero
-#     X01 = (Xn - col_min) / denom
-#     # Optional safety clip in case of numeric quirks
-#     X01 = X01.clip(lower=0.0, upper=1.0)
-#     return X01
-
-# def scale_Y_like_X_minmax(
-#     X_ref: pd.DataFrame,
-#     Y: pd.DataFrame,
-#     clip: bool = True,
-# ) -> pd.DataFrame:
-#     """
-#     Scales Y to [0, 1] using per-feature min/max computed from X_ref.
-#     Assumes Y's columns are a subset of X_ref's columns.
-
-#     Steps:
-#       - numeric coercion and inf→NaN handling
-#       - compute min/max on X_ref for Y's columns
-#       - apply (Y - min_X) / (max_X - min_X)
-#       - constant features in X_ref map to 0.0 in Y_scaled
-#       - optional clipping to [0, 1]
-#     """
-
-#     if not isinstance(X_ref, pd.DataFrame) or not isinstance(Y, pd.DataFrame):
-#         raise TypeError("X_ref and Y must be pandas DataFrames.")
-
-#     # Basic sanitation
-#     Xn = X_ref.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     Yn = Y.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # Ensure Y columns exist in X
-#     missing = [c for c in Yn.columns if c not in Xn.columns]
-#     if missing:
-#         raise ValueError(f"Columns in Y not found in X_ref: {missing}")
-
-#     # Warn if X_ref looks already scaled; we need unscaled reference statistics
-#     if (Xn.min().min() >= 0.0) and (Xn.max().max() <= 1.0):
-#         raise ValueError("X_ref scheint bereits min-max skaliert zu sein. "
-#                          "Bitte die unskalierte X-Referenz übergeben oder die beim X-Scaling verwendeten min/max bereitstellen.")
-
-#     # Compute per-feature min and max on X_ref restricted to Y's columns
-#     cols = list(Yn.columns)
-#     col_min = Xn[cols].min(axis=0)
-#     col_max = Xn[cols].max(axis=0)
-#     denom = col_max - col_min
-
-#     # Avoid division by zero for constant features in X_ref
-#     zero_mask = denom == 0.0
-#     denom_safe = denom.copy()
-#     denom_safe[zero_mask] = 1.0
-
-#     Y_scaled = (Yn[cols] - col_min) / denom_safe
-
-#     # Constant features: everything becomes 0.0
-#     if zero_mask.any():
-#         Y_scaled.loc[:, zero_mask.index[zero_mask]] = 0.0
-
-#     # Replace residual NaNs (from missing Y values) with 0.0 to keep matrix dense
-#     Y_scaled = Y_scaled.fillna(0.0)
-
-#     if clip:
-#         Y_scaled = Y_scaled.clip(lower=0.0, upper=1.0)
-
-#     # Preserve Y's original column order and index
-#     return Y_scaled
-
-import pandas as pd
-import numpy as np
+    A "leading zero" is defined as a zero that appears before the first
+    non-zero value in that column. Zeros after the first non-zero value
+    are left unchanged.
+    
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame.
+    columns : list or Index, optional
+        Columns to process. If None, all numeric columns are used.
+        
+    Returns
+    -------
+    pd.DataFrame
+        A copy of the DataFrame with leading zeros replaced by NaN
+        in the specified columns.
+    """
+    
+    # If no columns are specified, use all numeric columns
+    if columns is None:
+        columns = df.select_dtypes(include="number").columns
+    
+    # Work on a copy to avoid modifying the original DataFrame in-place
+    result = df.copy()
+    
+    # True where the value is exactly zero
+    is_zero = result[columns].eq(0)
+    
+    # True from the first occurrence of a non-zero value onwards
+    # cumsum() counts how many non-zero values have appeared so far
+    non_zero_seen = result[columns].ne(0).cumsum() > 0
+    
+    # Leading zeros: value is zero AND no non-zero value has been seen yet
+    leading_zeros = is_zero & ~non_zero_seen
+    
+    # Replace leading zeros with NaN
+    result[columns] = result[columns].mask(leading_zeros)
+    
+    return result
 
 def prep_X(df):
     """
@@ -177,8 +64,10 @@ def prep_X(df):
     """
     from .helpers import fit_pca_feature_reducer
 
+    # if time series begin with zeros, set these zeros to nan
+    df_adapted = fill_beginner_zeros(df)
     # extract features
-    X_raw = extract_efficient_tsfresh_features(df)
+    X_raw = extract_efficient_tsfresh_features(df_adapted)
     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
     # z-score stats from training
@@ -211,7 +100,9 @@ def prep_X(df):
     return X_raw, X_reduced, pca_model, X_01, meta
 
 def prep_x(df, pca_model, meta):
-    x_raw = extract_efficient_tsfresh_features(df)
+    # if time series begin with zeros, set these zeros to nan
+    df_adapted = fill_beginner_zeros(df)
+    x_raw = extract_efficient_tsfresh_features(df_adapted)
     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
     train_cols = meta["feature_columns"]
@@ -255,81 +146,46 @@ def prep_x(df, pca_model, meta):
 
     return x_scaled
 
-
-# def prep_x(df, pca_pipe, meta):
-#     """
-#     Apply the same feature → z-score → PCA → min-max chain to new data.
-#     Uses the PCA model stored in meta if pca_pipe is not a real model.
-#     Does NOT clip to [0,1] to avoid flattening values outside the training range.
-#     """
-#     # extract features
-#     x_raw = extract_efficient_tsfresh_features(df)
-#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # align to training feature set
-#     train_cols = meta["feature_columns"]
-#     x_raw_aligned = x_raw.reindex(columns=train_cols)
-
-#     # z-score with training stats
-#     z_mu = meta["z_mu"]
-#     z_sigma = meta["z_sigma"]
-#     x_z = (x_raw_aligned - z_mu) / z_sigma
-#     x_z = x_z.fillna(0.0)
-
-#     # get a real PCA model
-#     #    if the passed-in pca_pipe is actually a DataFrame, fall back to meta["pca_model"]
-#     pca_model = meta.get("pca_model", None)
-
-#     if hasattr(pca_pipe, "transform") and not isinstance(pca_pipe, pd.DataFrame):
-#         model_to_use = pca_pipe
-#     elif pca_model is not None and hasattr(pca_model, "transform"):
-#         model_to_use = pca_model
-#     else:
-#         raise TypeError("No valid PCA model found. Expected a sklearn-like object with .transform().")
-
-#     # apply PCA
-#     x_reduced_arr = model_to_use.transform(x_z)
-
-#     x_reduced = pd.DataFrame(
-#         x_reduced_arr,
-#         index=x_z.index,
-#         columns=meta["pca_columns"],
-#     )
-
-#     # scale with training PCA min/max, but do not clip
-#     pca_min = meta["pca_min"]
-#     pca_max = meta["pca_max"]
-#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
-
-#     x_01 = (x_reduced - pca_min) / pca_denom
-#     x_01 = x_01.fillna(0.0)
-
-#     return x_01 # x_reduced, 
-
 def extract_efficient_tsfresh_features(
     wide_df: pd.DataFrame,
     n_jobs: int = 0,
     disable_fragile: bool = True,
     extra_disable: Optional[Iterable[str]] = None,
-    clean_strategy: str = "ffill_bfill_median",
+    clean_strategy: str = "none", # "ffill_bfill_median",
     jitter_on_constant: bool = True,
     jitter_epsilon: float = 1e-9,
     jitter_seed: Optional[int] = 0,
     feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
 ) -> pd.DataFrame:
     """
-    Extracts hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
+    Extract hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
 
-    Input:
-      wide_df: one time series per column, index is the time axis (numeric or datetime)
+    Input
+    -----
+    wide_df : pd.DataFrame
+        One time series per column, index is the time axis (numeric or datetime).
 
-    Output:
-      DataFrame with series labels in the index (original column names) and one feature per column.
+    Output
+    ------
+    pd.DataFrame
+        Feature matrix with series labels in the index (original column names)
+        and one feature per column.
 
-    Notes:
-      - No imputation to zeros; NaNs are preserved.
-      - After extraction, drop feature columns where the NaN fraction > feature_nan_cut.
-      - Optionally disables fragile calculators that often yield NaNs on short/flat signals.
+    Notes
+    -----
+    - No imputation to zeros; missing values are handled according to `clean_strategy`.
+    - clean_strategy="ffill_bfill_median":
+        * forward-fill, then back-fill, then remaining NaNs -> column median.
+        * Columns that are entirely NaN after that are dropped.
+    - clean_strategy="none":
+        * Keep NaNs in the wide DataFrame.
+        * Drop columns that are entirely NaN.
+        * After reshaping to long format, rows with NaN in `value` are dropped.
+          → This effectively cuts out NaN samples (e.g. leading NaNs produced by
+            `fill_beginner_zeros`) from the feature calculation.
+    - After feature extraction, feature columns with NaN fraction > feature_nan_cut
+      are dropped. Remaining NaNs are (best-effort) imputed by column median.
+    - Some fragile calculators can be disabled to avoid excessive NaNs.
     """
 
     if not isinstance(wide_df, pd.DataFrame):
@@ -341,24 +197,31 @@ def extract_efficient_tsfresh_features(
     # Coerce to float, treat ±inf as missing
     df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    # Basic gap handling (no zero-fills)
+    # Basic gap handling
     if clean_strategy == "ffill_bfill_median":
+        # Forward-fill, then back-fill
         df = df.ffill().bfill()
+        # If anything is still NaN, fill with column median
         if df.isna().any().any():
             med = df.median(numeric_only=True)
             df = df.fillna(med)
         # If a column is entirely NaN even after this, drop that series
         df = df.loc[:, ~df.isna().all(axis=0)]
+
     elif clean_strategy == "none":
-        pass
+        # Keep NaNs so that we can explicitly drop NaN samples later in long format,
+        # but drop columns that are entirely NaN (no information at all).
+        df = df.loc[:, ~df.isna().all(axis=0)]
+
     else:
         raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
 
-    # Optional tiny jitter for perfectly constant series to stabilize entropy-like calculators
+    # Tiny jitter for perfectly constant series to stabilize entropy-like calculators
     if jitter_on_constant and df.shape[1] > 0:
         rng = np.random.default_rng(jitter_seed)
         for c in df.columns:
             col = df[c].to_numpy()
+            # nanstd ignores NaNs; jitter only if the non-NaN part is perfectly constant
             if np.nanstd(col) == 0.0:
                 df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
 
@@ -369,12 +232,22 @@ def extract_efficient_tsfresh_features(
     # Build long-format (id, time, value)
     if not df.index.is_monotonic_increasing:
         df = df.sort_index()
+
     long_df = (
         df.reset_index(drop=False)
           .rename(columns={df.index.name if df.index.name else "index": "time"})
           .melt(id_vars=["time"], var_name="id", value_name="value")
           .sort_values(["id", "time"], kind="mergesort")
     )
+
+    # When clean_strategy == "none", explicitly drop samples with NaN values.
+    # This is where leading NaNs (from fill_beginner_zeros) are effectively cut out.
+    if clean_strategy == "none":
+        long_df = long_df.dropna(subset=["value"])
+
+    # If everything got dropped, return empty feature matrix
+    if long_df.empty:
+        return pd.DataFrame(index=pd.Index([], name="id"))
 
     # Configure Efficient feature calculators and optionally drop fragile ones
     fc_params = EfficientFCParameters()
@@ -405,7 +278,6 @@ def extract_efficient_tsfresh_features(
         n_jobs=n_jobs,
     )
 
-    # Preserve NaNs – do NOT impute.
     # Drop feature columns whose NaN share exceeds the threshold.
     if feature_nan_cut is not None:
         na_frac = X.isna().mean(axis=0)
@@ -417,13 +289,14 @@ def extract_efficient_tsfresh_features(
     X = X.sort_index(axis=0)
     X = X.reindex(sorted(X.columns), axis=1)
 
+    # Best-effort median imputation for remaining NaNs in features
     try:
         X = X.fillna(X.median(numeric_only=True))
-    except: 
+    except Exception:
+        # If this fails for some reason, just return X with NaNs
         pass
 
     return X
-
 
 def fit_pca_feature_reducer(
     X: pd.DataFrame,

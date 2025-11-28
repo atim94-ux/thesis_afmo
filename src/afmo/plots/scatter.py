@@ -1,7 +1,6 @@
 from __future__ import annotations
 from typing import Iterable, Tuple, Any, Dict
 from .base import PlotArtifact, Split
-from .utils import get_registry_order
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -65,10 +64,8 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     All colors are RGBA.
     Axes are fixed to [0, 1] on x, y, z.
     """
-    import matplotlib.pyplot as plt
     import matplotlib.colors as mcolors
     from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
-    import numpy as np
 
     arts: list[PlotArtifact] = []
 
@@ -322,8 +319,6 @@ def lineplot_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     For each octant, the time series whose feature vector is closest to the octant center is plotted.
     Additionally, the selected feature values from X_sel (rounded) are shown inside the plot.
     """
-    import matplotlib.pyplot as plt
-    import numpy as np
 
     arts: list[PlotArtifact] = []
 

@@ -3,20 +3,80 @@ import pandas as pd
 
 import pandas as pd
 
+def cut_last_non_na(
+    df: pd.DataFrame,
+    cut_len: int,
+    inplace: bool = False,
+) -> pd.DataFrame:
+    """
+    Set the last `cut_len` non-NaN values in each column of `df` to NaN.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame.
+    cut_len : int
+        Number of last non-NaN values per column to set to NaN.
+    inplace : bool, optional
+        If True, modify `df` in place and also return it.
+        If False (default), work on a copy and return the modified copy.
+
+    Returns
+    -------
+    pd.DataFrame
+        DataFrame with the last `cut_len` non-NaN values per column set to NaN.
+    """
+    if cut_len <= 0:
+        return df if inplace else df.copy()
+
+    if not inplace:
+        df = df.copy()
+
+    for col in df.columns:
+        non_na_idx = df.index[df[col].notna()]
+        if len(non_na_idx) == 0:
+            continue
+
+        tail_idx = non_na_idx[-cut_len:]
+        df.loc[tail_idx, col] = pd.NA
+
+    return df
+
+
 def split_windows(
     df: pd.DataFrame,
     n: int,
     fc_horizon: int,
     pct: float = 0.80,
     sep: str = "_",
+    trim_edge_nans: bool = True,
 ) -> pd.DataFrame:
+    """
+    Split a time series DataFrame into n overlapping windows.
+
+    If trim_edge_nans=True, leading and trailing rows where *all* columns are NaN
+    are removed before windowing. This makes it safe to call the function again
+    on a DataFrame that already contains edge-NaNs from previous processing.
+    """
 
     if n <= 0:
         raise ValueError("`n` must be >= 1.")
     if fc_horizon < 0:
         raise ValueError("`fc_horizon` must be >= 0.")
 
-    T = int(len(df))
+    df_work = df
+
+    if trim_edge_nans:
+        mask = df_work.notna().any(axis=1)
+        if not mask.any():
+            return pd.DataFrame()
+
+        first_idx = mask.idxmax()
+        last_idx = mask[::-1].idxmax()
+
+        df_work = df_work.loc[first_idx:last_idx]
+
+    T = int(len(df_work))
     if T == 0:
         return pd.DataFrame()
 
@@ -34,7 +94,7 @@ def split_windows(
     for i in range(n_eff):
         start = i
         end = start + L
-        win = df.iloc[start:end].reset_index(drop=True).copy()
+        win = df_work.iloc[start:end].copy()
 
         win = win.ffill().bfill()
         win = win.loc[:, ~win.isna().all(axis=0)]
@@ -46,65 +106,6 @@ def split_windows(
         return pd.DataFrame()
 
     return pd.concat(blocks, axis=1)
-
-
-# def split_df_train_val_test(
-#     df: pd.DataFrame,
-#     n: int = 5,
-#     fc_horizon: int = 12,
-#     step_unit: int = 52,   # 'freq'
-#     base_blocks: int = 4,  # initial ts_length = base_blocks * step_unit
-# ):
-#     """
-#     Build rolling train/val/test matrices with n windows each.
-#     All three outputs have exactly ts_length rows and no NaNs.
-
-#     Rules:
-#       - ts_length starts at base_blocks * step_unit and is reduced by step_unit
-#         until T - ts_length >= n * 3 (space for test/val/train roll starts).
-#       - Roll distance n_roll_steps = floor((T - ts_length) / (3*n)); at least 1.
-#       - Each window is the last ts_length rows of a truncated prefix; indices are reset.
-#     """
-#     T = int(len(df))
-#     if T == 0:
-#         raise ValueError("Empty dataframe.")
-
-#     ts_length = base_blocks * step_unit
-#     while (T - ts_length) < n * 3 and ts_length - step_unit > 0:
-#         ts_length -= step_unit
-#     if ts_length <= 0 or ts_length > T:
-#         raise ValueError("Time series too short for requested configuration.")
-
-#     n_roll_steps = int(np.floor((T - ts_length) / (3 * n)))
-#     n_roll_steps = max(1, n_roll_steps)  # ensure progress
-
-#     def last_window(df_sub, L):
-#         """Return exactly L rows from the end, index reset, NaNs filled."""
-#         win = df_sub.iloc[-L:].reset_index(drop=True).copy()
-#         return win.ffill().bfill()
-
-#     df_train, df_val, df_test = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-
-#     for i in range(n):
-#         cut_test = T - (n_roll_steps * i)
-#         cut_val  = T - (n_roll_steps * i + n_roll_steps * n)
-#         cut_tr   = T - (n_roll_steps * i + n_roll_steps * n * 2)
-
-#         if cut_test >= ts_length:
-#             df_test  = pd.concat([df_test,  last_window(df.iloc[:cut_test], ts_length)], axis=1, ignore_index=True)
-#         if cut_val  >= ts_length:
-#             df_val   = pd.concat([df_val,   last_window(df.iloc[:cut_val],  ts_length)], axis=1, ignore_index=True)
-#         if cut_tr   >= ts_length:
-#             df_train = pd.concat([df_train, last_window(df.iloc[:cut_tr],   ts_length)], axis=1, ignore_index=True)
-
-#     # Ensure all three have consistent row counts and contain no NaNs
-#     assert len(df_train) == len(df_val) == len(df_test) == ts_length, "Row lengths mismatch."
-#     assert not df_train.isna().any().any() and not df_val.isna().any().any() and not df_test.isna().any().any(), "NaNs present."
-
-#     for dfx in (df_train, df_val, df_test):
-#         dfx.columns = [f"ts{i+1}" for i in range(dfx.shape[1])]
-
-#     return df_train, df_val, df_test
 
 def split_df_train_val_test(
     df: pd.DataFrame,
@@ -182,7 +183,7 @@ def split_df_train_val_test(
 
     def make_window(end_idx: int, length: int) -> pd.DataFrame:
         start_idx = end_idx - length
-        win = df.iloc[start_idx:end_idx].reset_index(drop=True).copy()
+        win = df.iloc[start_idx:end_idx].copy() # .reset_index(drop=True)
         # forward/backward fill to avoid NaNs if there are any
         return win.ffill().bfill()
 
