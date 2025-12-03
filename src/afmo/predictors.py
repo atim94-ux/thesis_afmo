@@ -8,6 +8,9 @@ them via the central :data:`EVALUATORS` registry using :func:`register_evaluator
 
 from __future__ import annotations
 from typing import Optional
+from functools import lru_cache
+import pickle
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
@@ -23,6 +26,38 @@ from afmo.helpers import find_nearest_series_euclidean
 
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
+
+
+# ============================================================
+# MODEL CACHING (Optimization #5: LRU Cache for loaded models)
+# ============================================================
+
+@lru_cache(maxsize=8)
+def _load_meta_model_cached(path: str) -> dict:
+    """
+    Load meta-model from disk with LRU caching.
+    
+    This prevents repeated disk I/O when the same model is used
+    multiple times in a session.
+    
+    Parameters
+    ----------
+    path : str
+        Path to the pickled meta-model file.
+        
+    Returns
+    -------
+    dict
+        The loaded model bundle.
+    """
+    with open(Path(path), "rb") as f:
+        return pickle.load(f)
+
+
+def clear_meta_model_cache():
+    """Clear the meta-model cache (useful for testing or memory management)."""
+    _load_meta_model_cached.cache_clear()
+
 
 def compute_pred(name, y, **kwargs):
     func = PREDICTORS.get(name)
@@ -1819,9 +1854,9 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     if not final_model_path:
         return {col: {} for col in Y_to_pred.columns}, {"error": "No meta-model path was provided and auto-training not possible (no dataset available)."}
 
+    # OPTIMIZED: Use LRU-cached model loading to avoid repeated disk I/O
     try:
-        with open(Path(final_model_path), "rb") as f:
-            models = pickle.load(f)
+        models = _load_meta_model_cached(str(final_model_path))
     except FileNotFoundError:
         return {col: {} for col in Y_to_pred.columns}, {"error": f"Meta-model file not found at: {final_model_path}"}
     except Exception as e:
@@ -1835,177 +1870,197 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     meta_feature_names = get_feature_names_by_group('meta_learning')
     all_metrics = list(FC_METRICS_PREDICTABILITY.keys()) + list(FC_METRICS_EFFECTIVENESS.keys())
     names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
+    predictability_metrics = list(FC_METRICS_PREDICTABILITY.keys())
+    effectiveness_metrics = list(FC_METRICS_EFFECTIVENESS.keys())
     
     meta = models.get("__meta__", {})
     feature_names = meta.get("feature_names", [])
     scaler = meta.get("scaler", None)
+    feature_stats = meta.get('feature_stats', {})
+    residual_quantiles = meta.get("residual_quantiles", {})
     
     info = {"model_path": str(final_model_path)}
     
-    def _predict_for_series(y):
-        """Generate predictions for a single series."""
-        dict_res = {}
-        
-        # Featurize the target series using meta-learning features
+    # ============================================================
+    # OPTIMIZED: BATCH FEATURE COMPUTATION
+    # Compute all features for all series in parallel first
+    # ============================================================
+    
+    def _compute_features_for_series(y):
+        """Compute features for a single series."""
         try:
             freq = pd.infer_freq(y.index)
         except:
             freq = None
-        feats = compute_features(y, freq=freq, features=meta_feature_names)
-
-        # Add horizon and series length as features (same as during training)
+        feats = compute_features(y.dropna(), freq=freq, features=meta_feature_names)
         feats['horizon'] = float(fc_horizon)
-        feats['series_length'] = float(len(y))
-
-        feature_df = pd.DataFrame([feats])
-
-        # Align columns and handle missing features
-        for col in feature_names:
-            if col not in feature_df.columns:
-                feature_df[col] = np.nan
-        feature_df = feature_df[feature_names].astype(float) if feature_names else feature_df.astype(float)
-        feature_df = feature_df.fillna(feature_df.mean(numeric_only=True))
-
-        if scaler is not None:
-            try:
-                feature_df = pd.DataFrame(scaler.transform(feature_df), columns=feature_names)
-            except Exception as e:
-                print(f"Warning: Failed to scale features: {e}")
-
-        # OOD (Out-of-Distribution) detection using feature statistics
-        feature_stats = meta.get('feature_stats', {})
-        ood_features = []
-        if feature_stats:
-            for feat_name, feat_val in feats.items():
+        feats['series_length'] = float(len(y.dropna()))
+        return feats
+    
+    # Compute features in parallel for all series
+    series_list = [(y_name, Y_to_pred[y_name]) for y_name in Y_to_pred.columns]
+    all_feats_list = Parallel(n_jobs=-1, prefer="threads")(
+        delayed(_compute_features_for_series)(y) for _, y in series_list
+    )
+    
+    # Build batch feature DataFrame (all series at once)
+    all_feats_df = pd.DataFrame(all_feats_list, index=Y_to_pred.columns)
+    
+    # Align columns and handle missing features
+    for col in feature_names:
+        if col not in all_feats_df.columns:
+            all_feats_df[col] = np.nan
+    
+    if feature_names:
+        all_feats_df = all_feats_df[feature_names].astype(float)
+    else:
+        all_feats_df = all_feats_df.astype(float)
+    
+    # Fill NaNs with column means
+    col_means = all_feats_df.mean(numeric_only=True)
+    all_feats_df = all_feats_df.fillna(col_means)
+    
+    # Store unscaled features for OOD detection
+    unscaled_feats_df = all_feats_df.copy()
+    
+    # Scale features if scaler exists
+    if scaler is not None:
+        try:
+            all_feats_df = pd.DataFrame(
+                scaler.transform(all_feats_df), 
+                index=all_feats_df.index,
+                columns=feature_names
+            )
+        except Exception as e:
+            print(f"Warning: Failed to scale features: {e}")
+    
+    # ============================================================
+    # OPTIMIZED: BATCH OOD DETECTION
+    # ============================================================
+    
+    ood_results = {}
+    if feature_stats:
+        for series_name in all_feats_df.index:
+            ood_features = []
+            for feat_name in unscaled_feats_df.columns:
                 if feat_name in feature_stats:
+                    feat_val = unscaled_feats_df.loc[series_name, feat_name]
                     stats = feature_stats[feat_name]
                     q01 = stats.get('q01', float('-inf'))
                     q99 = stats.get('q99', float('inf'))
                     if feat_val < q01 or feat_val > q99:
                         ood_features.append(feat_name)
+            ood_results[series_name] = ood_features
+    
+    # ============================================================
+    # OPTIMIZED: VECTORIZED BATCH PREDICTIONS
+    # Predict all series at once for each metric
+    # ============================================================
+    
+    # Store all predictions: {metric_name: DataFrame with columns [mean, lower, upper], index=series}
+    batch_predictions = {}
+    
+    for metric_name in all_metrics:
+        pipeline_mean = models.get(metric_name)
+        if pipeline_mean is None:
+            continue
         
-        # Add OOD warning to results if features are outside training distribution
-        if ood_features:
-            dict_res['__ood_warning__'] = True
-            dict_res['__ood_features__'] = ood_features
-
-        # Predict each individual metric with intervals
-        individual_predictions = {}
-
-        for metric_name in all_metrics:
-            # Get mean prediction
-            pipeline_mean = models.get(metric_name)
-            if pipeline_mean is None:
-                continue
-
+        try:
+            # VECTORIZED: Predict all series at once
+            mean_preds = pipeline_mean.predict(all_feats_df)
+        except Exception as e:
+            print(f"Warning: Failed to predict {metric_name}: {e}")
+            continue
+        
+        # Try quantile predictions (also vectorized)
+        pipeline_q05 = models.get(f"{metric_name}__q05")
+        pipeline_q95 = models.get(f"{metric_name}__q95")
+        
+        if pipeline_q05 is not None and pipeline_q95 is not None:
             try:
-                mean_pred = float(pipeline_mean.predict(feature_df)[0])
-            except Exception as e:
-                print(f"Warning: Failed to predict {metric_name}: {e}")
-                continue
-
-            # Try to get quantile predictions for intervals
-            pipeline_q05 = models.get(f"{metric_name}__q05")
-            pipeline_q95 = models.get(f"{metric_name}__q95")
-
-            if pipeline_q05 is not None and pipeline_q95 is not None:
-                try:
-                    lower_pred = float(pipeline_q05.predict(feature_df)[0])
-                    upper_pred = float(pipeline_q95.predict(feature_df)[0])
-                except:
-                    lower_pred = mean_pred * 0.8
-                    upper_pred = mean_pred * 1.2
+                lower_preds = pipeline_q05.predict(all_feats_df)
+                upper_preds = pipeline_q95.predict(all_feats_df)
+            except:
+                lower_preds = mean_preds * 0.8
+                upper_preds = mean_preds * 1.2
+        else:
+            # Fallback: use residual quantiles
+            if metric_name in residual_quantiles:
+                q05, q95 = residual_quantiles[metric_name]
+                lower_preds = mean_preds + q05
+                upper_preds = mean_preds + q95
             else:
-                # Fallback: use residual quantiles from training
-                residual_quantiles = meta.get("residual_quantiles", {})
-                if metric_name in residual_quantiles:
-                    q05, q95 = residual_quantiles[metric_name]
-                    lower_pred = mean_pred + q05
-                    upper_pred = mean_pred + q95
-                else:
-                    lower_pred = mean_pred * 0.8
-                    upper_pred = mean_pred * 1.2
-
-            # Ensure value ranges for metrics with bounded_01 tag
-            metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
-            if metric_func and getattr(metric_func, 'bounded_01', False):
-                mean_pred = np.clip(mean_pred, 0, 1)
-                lower_pred = np.clip(lower_pred, 0, 1)
-                upper_pred = np.clip(upper_pred, 0, 1)
-
-            dfm = pd.DataFrame([[mean_pred, lower_pred, upper_pred]], columns=["mean", "lower", "upper"])
-            individual_predictions[metric_name] = np.around(dfm, 4)
-
-        # Compute aggregate scores (predictability and effectiveness) from individual predictions
-        # Use dynamically loaded metrics from registry (not hardcoded lists)
-        predictability_metrics = list(FC_METRICS_PREDICTABILITY.keys())
-        effectiveness_metrics = list(FC_METRICS_EFFECTIVENESS.keys())
+                lower_preds = mean_preds * 0.8
+                upper_preds = mean_preds * 1.2
         
+        # Clip bounded metrics (vectorized)
+        metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
+        if metric_func and getattr(metric_func, 'bounded_01', False):
+            mean_preds = np.clip(mean_preds, 0, 1)
+            lower_preds = np.clip(lower_preds, 0, 1)
+            upper_preds = np.clip(upper_preds, 0, 1)
+        
+        batch_predictions[metric_name] = pd.DataFrame({
+            'mean': mean_preds,
+            'lower': lower_preds,
+            'upper': upper_preds
+        }, index=all_feats_df.index)
+    
+    # ============================================================
+    # BUILD RESULTS PER SERIES
+    # ============================================================
+    
+    out = {}
+    for series_name in Y_to_pred.columns:
+        dict_res = {}
+        
+        # Add OOD warning if applicable
+        if series_name in ood_results and ood_results[series_name]:
+            dict_res['__ood_warning__'] = True
+            dict_res['__ood_features__'] = ood_results[series_name]
+        
+        individual_predictions = {}
+        
+        # Extract predictions for this series
+        for metric_name, pred_df in batch_predictions.items():
+            if series_name in pred_df.index:
+                row = pred_df.loc[series_name]
+                dfm = pd.DataFrame([[row['mean'], row['lower'], row['upper']]], 
+                                   columns=["mean", "lower", "upper"])
+                individual_predictions[metric_name] = np.around(dfm, 4)
+        
+        # Compute aggregate scores
         for score_name in names_fc_metric_scores:
             if score_name == "predictability":
-                # Predictability = mean of individual predictability metrics
-                # (consistent with fc_metrics_scores.py aggregation)
-                values = []
-                for metric in predictability_metrics:
-                    if metric in individual_predictions:
-                        values.append(float(individual_predictions[metric].iloc[0]['mean']))
-
+                values = [float(individual_predictions[m].iloc[0]['mean']) 
+                          for m in predictability_metrics if m in individual_predictions]
                 if values:
-                    # Use mean (NOT 1 - mean) to match fc_metrics_scores.py
-                    predictability_score = np.mean(values)
-                    predictability_lower = max(0.0, predictability_score * 0.8)
-                    predictability_upper = min(1.0, predictability_score * 1.2)
-
-                    df_predictability = pd.DataFrame(
-                        [[predictability_score, predictability_lower, predictability_upper]],
+                    score = np.mean(values)
+                    df_score = pd.DataFrame(
+                        [[score, max(0.0, score * 0.8), min(1.0, score * 1.2)]],
                         columns=["mean", "lower", "upper"]
                     )
-                    dict_res["predictability"] = np.around(df_predictability, 4)
-
-                    # Also include individual predictability metrics
-                    for metric in predictability_metrics:
-                        if metric in individual_predictions:
-                            dict_res[metric] = individual_predictions[metric]
-
+                    dict_res["predictability"] = np.around(df_score, 4)
+                    for m in predictability_metrics:
+                        if m in individual_predictions:
+                            dict_res[m] = individual_predictions[m]
+            
             elif score_name == "effectiveness":
-                # Effectiveness = mean of individual effectiveness metrics
-                values = []
-                for metric in effectiveness_metrics:
-                    if metric in individual_predictions:
-                        values.append(float(individual_predictions[metric].iloc[0]['mean']))
-
+                values = [float(individual_predictions[m].iloc[0]['mean']) 
+                          for m in effectiveness_metrics if m in individual_predictions]
                 if values:
-                    effectiveness_score = np.mean(values)
-                    effectiveness_lower = max(0.0, effectiveness_score * 0.8)
-                    effectiveness_upper = min(1.0, effectiveness_score * 1.2)
-
-                    df_effectiveness = pd.DataFrame(
-                        [[effectiveness_score, effectiveness_lower, effectiveness_upper]],
+                    score = np.mean(values)
+                    df_score = pd.DataFrame(
+                        [[score, max(0.0, score * 0.8), min(1.0, score * 1.2)]],
                         columns=["mean", "lower", "upper"]
                     )
-                    dict_res["effectiveness"] = np.around(df_effectiveness, 4)
-
-                    # Also include individual effectiveness metrics
-                    for metric in effectiveness_metrics:
-                        if metric in individual_predictions:
-                            dict_res[metric] = individual_predictions[metric]
-
-        return dict_res
-
-    def _safe_call(y):
-        try:
-            out = _predict_for_series(y.dropna())
-            if out is None:
-                return {}
-            return out
-        except Exception as e:
-            print(f"Warning: Failed to predict for series {y.name}: {e}")
-            return {}
+                    dict_res["effectiveness"] = np.around(df_score, 4)
+                    for m in effectiveness_metrics:
+                        if m in individual_predictions:
+                            dict_res[m] = individual_predictions[m]
+        
+        out[series_name] = dict_res
     
-    # Process all series in parallel
-    # Use threading backend to avoid LightGBM pickling issues across processes
-    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(y) for y_name, y in Y_to_pred.items())
-    out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, info
 
 

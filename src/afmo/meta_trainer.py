@@ -14,30 +14,107 @@ from sklearn.impute import SimpleImputer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.ensemble import GradientBoostingRegressor
 
-from afmo import get_feature_names_by_group, compute_features
+from afmo import get_feature_names_by_group, get_feature_names_by_tag, compute_features
 
 # Suppress known warnings from dependencies
 warnings.filterwarnings('ignore', category=UserWarning, module='tsfresh')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.decomposition._pca')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.utils.extmath')
+# Suppress statsmodels frequency inference warnings (harmless, but spammy)
+warnings.filterwarnings('ignore', message='.*No frequency information was provided.*', module='statsmodels')
+warnings.filterwarnings('ignore', category=UserWarning, module='statsmodels.tsa')
 
 
-def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names, target_model_family="LightGBM"):
+def _process_series_all_windows(col, y, n_windows, horizon, min_train_length, meta_feature_names, target_model_family="LightGBM", model_params=None):
     """
-    Process a single window for a single series (for parallel execution).
-    Returns (features_dict, metrics_dict, series_id) or None on failure.
+    Process ALL windows for a single series with HYBRID feature computation.
+    Returns list of (features_dict, metrics_dict, series_id) tuples.
+    
+    Performance optimization (hybrid approach):
+    - Static features (full_series_mean, full_series_std, series_length) computed ONCE
+    - Window-dependent features (trend, acf, entropy, etc.) computed PER WINDOW
+    - This ensures scientific correctness while still saving computation
     
     Parameters
     ----------
     target_model_family : str
         The forecast model to use for generating ground-truth metrics.
-        Must be a registered model in FC_MODELS (e.g., "LightGBM", "AUTOARIMA", "ETS").
     """
+    import time
+    
     # Suppress warnings in parallel workers
     import warnings
     warnings.filterwarnings('ignore', category=UserWarning, module='tsfresh')
     warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+    # Suppress statsmodels frequency inference warnings (harmless, but spammy)
+    warnings.filterwarnings('ignore', message='.*No frequency information was provided.*')
+    warnings.filterwarnings('ignore', category=UserWarning, module='statsmodels')
     
+    results = []
+    
+    # Skip if series is too short
+    if len(y) < horizon * 3:
+        return results
+    
+    max_windows = min(n_windows, len(y) - min_train_length - horizon)
+    if max_windows <= 0:
+        return results
+    
+    # Infer frequency once per series
+    try:
+        freq = pd.infer_freq(y.index)
+    except:
+        freq = None
+    
+    # HYBRID OPTIMIZATION:
+    # 1. Get static feature names (computed once on full series)
+    static_feature_names = get_feature_names_by_tag('meta_learning', static=True)
+    # 2. Get window-dependent feature names (computed per window)
+    dynamic_feature_names = get_feature_names_by_tag('meta_learning', static=False)
+    
+    # Compute static features ONCE for the full series
+    t0 = time.time()
+    static_features = compute_features(y, freq=freq, features=static_feature_names)
+    static_time = time.time() - t0
+    
+    # Process each window with window-specific features
+    window_times = []
+    for window_idx in range(max_windows):
+        t_win = time.time()
+        result = _process_single_window(
+            col, y, window_idx, max_windows, horizon, min_train_length,
+            static_features, dynamic_feature_names, freq, target_model_family, model_params
+        )
+        window_times.append(time.time() - t_win)
+        if result is not None:
+            results.append(result)
+    
+    # Log summary for this series (visible in verbose mode)
+    total_time = static_time + sum(window_times)
+    avg_window = sum(window_times) / len(window_times) if window_times else 0
+    print(f"  [Series '{col}'] {len(results)}/{max_windows} windows OK | "
+          f"static: {static_time:.1f}s, avg window: {avg_window:.1f}s, total: {total_time:.1f}s")
+    
+    return results
+
+
+def _process_single_window(col, y, window_idx, max_windows, horizon, min_train_length, static_features, dynamic_feature_names, freq, target_model_family, model_params=None):
+    """
+    Process a single window with HYBRID feature computation.
+    
+    Parameters
+    ----------
+    static_features : dict
+        Pre-computed static features from the full series.
+    dynamic_feature_names : list
+        List of window-dependent feature names to compute per window.
+    freq : str
+        Inferred frequency of the series.
+    model_params : dict, optional
+        Model-specific parameters (e.g., order, seasonal_order for SARIMA).
+    
+    Returns (features_dict, metrics_dict, series_id) or None on failure.
+    """
     # Create training window: use different starting points
     start_idx = window_idx
     end_idx = len(y) - horizon - (max_windows - window_idx - 1)
@@ -51,17 +128,16 @@ def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_l
     if len(y_train_window) < min_train_length or len(y_test_window) < horizon:
         return None
 
-    # Generate features for the training window
-    # Infer frequency for feature computation
-    try:
-        freq = pd.infer_freq(y_train_window.index)
-    except:
-        freq = None
-    features = compute_features(y_train_window, freq=freq, features=meta_feature_names)
-
-    # Add horizon and window info as additional features
+    # HYBRID APPROACH:
+    # 1. Start with pre-computed static features
+    features = static_features.copy()
+    
+    # 2. Compute window-dependent features on the training window
+    dynamic_features = compute_features(y_train_window, freq=freq, features=dynamic_feature_names)
+    features.update(dynamic_features)
+    
+    # 3. Add window-specific metadata
     features['horizon'] = float(horizon)
-    features['series_length'] = float(len(y_train_window))
     features['window_start'] = float(start_idx)
     features['window_length'] = float(len(y_train_window))
 
@@ -70,8 +146,9 @@ def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_l
         # Use the specified target model for forecasting (not hardcoded LightGBM)
         from afmo.fc_models import get_fc_results
 
-        # Get forecast using the dynamically specified model
-        forecast_result = get_fc_results(Y=y_train_window.to_frame(), name=target_model_family, steps=horizon)
+        # Get forecast using the dynamically specified model with model_params
+        fc_kwargs = model_params or {}
+        forecast_result = get_fc_results(Y=y_train_window.to_frame(), name=target_model_family, steps=horizon, **fc_kwargs)
 
         # Extract the forecast for this specific series
         series_name = y_train_window.name if hasattr(y_train_window, 'name') else col
@@ -161,20 +238,23 @@ def train_and_save_meta_model(
         n_windows: int = 3,
         n_jobs: int = -1,
         progress_callback: Optional[Callable] = None,
-        model_path: Optional[str] = None
+        model_path: Optional[str] = None,
+        model_params: Optional[dict] = None
 ) -> dict:
     """
     Train and save a meta-model for forecasting.
 
     Parameters:
     - data: The input data for training the meta-model.
-    - target_model_family: The family of the target model.
+    - target_model_family: The family of the target model (e.g., "LightGBM", "ARIMA", "SARIMA", "ETS").
     - target_output_name: The name of the target output.
     - horizon: Forecast horizon for the meta-model.
     - ground_truth_mode: "fast" for sim_cv, "accurate" for rolling_cv.
     - n_windows: Number of windows for target generation per series.
     - n_jobs: Number of parallel jobs (-1 = all cores).
     - progress_callback: Optional callback function to report progress.
+    - model_path: Optional path to save the model.
+    - model_params: Model-specific parameters (e.g., {"order": (1,1,1), "seasonal_order": (1,1,1,12)} for SARIMA).
 
     Returns:
     - A dictionary containing the results of the training process.
@@ -185,68 +265,92 @@ def train_and_save_meta_model(
 
     print(f"Generating training data for {num_columns} series with horizon {horizon} (using {n_jobs} jobs)...")
 
-    # Step 1.1: Prepare tasks
+    # Step 1.1: Prepare series-level tasks (OPTIMIZED: series-wise instead of window-wise)
     if progress_callback:
-        progress_callback(0, 100, "Step 1/3: Preparing tasks...")
+        progress_callback(0, 100, "Step 1/3: Preparing series tasks...")
     
-    tasks = []
+    series_tasks = []
     for i, col in enumerate(data.columns):
         y = data[col].dropna()
         if y.empty or len(y) < horizon * 3:
             continue
-
-        max_windows = min(n_windows, len(y) - min_train_length - horizon)
-        for window_idx in range(max_windows):
-            # Include target_model_family for dynamic model loading
-            tasks.append((col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names, target_model_family))
+        
+        # One task per series (processes all windows internally)
+        # Include model_params for SARIMA/ETS which need explicit parameters
+        series_tasks.append((col, y, n_windows, horizon, min_train_length, meta_feature_names, target_model_family, model_params))
         
         # Update progress during task preparation
         if progress_callback and num_columns > 0:
             progress = min(5, int((i + 1) / num_columns * 5))
-            progress_callback(progress, 100, f"Step 1/3: Preparing tasks ({i+1}/{num_columns} series)...")
+            progress_callback(progress, 100, f"Step 1/3: Preparing series ({i+1}/{num_columns})...")
 
-    if not tasks:
+    if not series_tasks:
         return {"error": "No valid training data generated"}
 
-    # Step 1.2: Execute in parallel with progress tracking
+    # Step 1.2: Execute in parallel with progress tracking (SERIES-WISE PARALLELIZATION)
     if progress_callback:
-        progress_callback(5, 100, f"Step 1/3: Processing {len(tasks)} windows (this may take a while)...")
+        progress_callback(5, 100, f"Step 1/3: Processing {len(series_tasks)} series (this may take a while)...")
     
-    print(f"Processing {len(tasks)} windows across {num_columns} series...")
+    # Get feature counts for logging
+    from afmo import get_feature_names_by_tag
+    static_feats = get_feature_names_by_tag('meta_learning', static=True)
+    dynamic_feats = get_feature_names_by_tag('meta_learning', static=False)
+    
+    print(f"\n{'='*60}")
+    print(f"META-MODEL TRAINING: {len(series_tasks)} series, up to {n_windows} windows each")
+    print(f"  Target model: {target_model_family}")
+    print(f"  Model params: {model_params}" if model_params else "  Model params: (defaults)")
+    print(f"  Horizon: {horizon}")
+    print(f"  Features: {len(static_feats)} static + {len(dynamic_feats)} dynamic = {len(static_feats)+len(dynamic_feats)} total")
+    print(f"  Static features (computed 1x/series): {static_feats}")
+    print(f"  Dynamic features (computed per window): {dynamic_feats[:5]}..." if len(dynamic_feats) > 5 else f"  Dynamic features: {dynamic_feats}")
+    print(f"{'='*60}\n")
+    
     import time
     start_time = time.time()
     
-    # Use joblib's verbose mode for console progress (shows progress every batch)
-    # verbose=10 shows progress every 10 tasks, which is good for visibility
-    batch_size = max(1, len(tasks) // 20)  # Show progress roughly every 5%
-    verbose_level = 10 if len(tasks) > 10 else 1
+    print(f"Starting parallel processing with {n_jobs} jobs...")
+    print(f"  (Each series will log its progress below)\n")
     
-    # Execute in parallel with verbose progress output
-    # Use threading backend to avoid LightGBM/sklearn pickling issues across processes
-    results = Parallel(n_jobs=n_jobs, verbose=verbose_level, batch_size=batch_size, prefer="threads")(
-        delayed(_process_series_window)(*task) for task in tasks
+    # Use joblib's verbose mode for console progress
+    verbose_level = 10 if len(series_tasks) > 5 else 1
+    
+    # OPTIMIZED: Parallelize on series level (not window level)
+    # This reduces overhead and allows pre-computed features per series
+    # Use threading backend to avoid LightGBM/sklearn pickling issues
+    series_results = Parallel(n_jobs=n_jobs, verbose=verbose_level, prefer="threads")(
+        delayed(_process_series_all_windows)(*task) for task in series_tasks
     )
     
     elapsed_total = time.time() - start_time
-    print(f"  Completed {len(tasks)} windows in {int(elapsed_total)}s")
+    print(f"\n{'='*60}")
+    print(f"PARALLEL PROCESSING COMPLETE")
+    print(f"  Processed {len(series_tasks)} series in {elapsed_total:.1f}s ({elapsed_total/len(series_tasks):.1f}s per series)")
+    print(f"{'='*60}\n")
     
     # Update progress after parallel execution completes
     if progress_callback:
-        progress_callback(85, 100, f"Step 1/3: Processed {len(tasks)} windows...")
+        progress_callback(85, 100, f"Step 1/3: Processed {len(series_tasks)} series...")
 
-    # Step 1.3: Collect results
+    # Step 1.3: Collect results (flatten series results)
     if progress_callback:
         progress_callback(85, 100, "Step 1/3: Collecting results...")
     
     all_features_list = []
     all_metrics_list = []
     all_series_ids = []  # Track series IDs for GroupKFold
-    for result in results:
-        if result is not None:
-            features, metrics, series_id = result
-            all_features_list.append(features)
-            all_metrics_list.append(metrics)
-            all_series_ids.append(series_id)
+    
+    total_windows = 0
+    for series_result_list in series_results:
+        for result in series_result_list:
+            if result is not None:
+                features, metrics, series_id = result
+                all_features_list.append(features)
+                all_metrics_list.append(metrics)
+                all_series_ids.append(series_id)
+                total_windows += 1
+    
+    print(f"  Generated {total_windows} training samples from {len(series_tasks)} series")
     
     if progress_callback:
         progress_callback(90, 100, f"Step 1/3: Generated {len(all_features_list)} training samples")
@@ -290,9 +394,10 @@ def train_and_save_meta_model(
             'feature_names': valid_features,  # Store only valid features
             'dropped_features': dropped_features,  # Track what was dropped
             'trained_on_model': target_model_family,
+            'model_params': model_params,  # Model-specific params (e.g., order for SARIMA)
             'horizon': horizon,
             'dataset_fingerprint': dataset_fingerprint,
-            'bundle_version': '1.1',  # Updated version for new features
+            'bundle_version': '1.2',  # Updated version for model_params support
             'feature_scaler': StandardScaler().fit(X_meta),
             'feature_stats': feature_stats,  # For OOD detection
             'series_ids': list(set(series_ids)),  # Unique series used in training

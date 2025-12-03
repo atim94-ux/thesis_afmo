@@ -338,6 +338,7 @@ def run_evaluation_section():
                         status_text.text("🚀 Starting meta-model training...")
 
                         # Train the meta-model using entire dataset
+                        # Pass model_params from session (e.g., order/seasonal_order for SARIMA)
                         results = train_and_save_meta_model(
                             data=data,
                             target_model_family=model_name_map.get(model, "ARIMA"),
@@ -346,7 +347,8 @@ def run_evaluation_section():
                             ground_truth_mode="fast",
                             n_windows=3,
                             n_jobs=-1,  # Use all CPU cores
-                            progress_callback=update_progress
+                            progress_callback=update_progress,
+                            model_params=model_params_map.get(model, {})
                         )
 
                         # Store training results
