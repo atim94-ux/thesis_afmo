@@ -35,7 +35,12 @@ def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_l
         return None
 
     # Generate features for the training window
-    features = compute_features(y_train_window, features=meta_feature_names)
+    # Infer frequency for feature computation
+    try:
+        freq = pd.infer_freq(y_train_window.index)
+    except:
+        freq = None
+    features = compute_features(y_train_window, freq=freq, features=meta_feature_names)
 
     # Add horizon and window info as additional features
     features['horizon'] = float(horizon)
@@ -235,8 +240,8 @@ def train_and_save_meta_model(
 
         print(f"Metric {metric_name}: {len(y_filtered)} valid samples")
 
-        if len(y_filtered) < 10:
-            print(f"Warning: Skipping {metric_name} - insufficient samples ({len(y_filtered)} < 10)")
+        if len(y_filtered) < 5:
+            print(f"Warning: Skipping {metric_name} - insufficient samples ({len(y_filtered)} < 5)")
             continue
 
         X_train, X_test, y_train, y_test = train_test_split(

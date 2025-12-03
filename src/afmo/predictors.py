@@ -1497,26 +1497,26 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
         # nearest series
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(min(np.ceil(len(Y.columns)*0.1), 10)))
         print(f"[AUTO] Found {len(nearest_ts)} nearest series for comparison")
-    # fc results
-    y_sets = []
-    print(f"[AUTO] Generating forecasts for nearest series...")
-    for i, ts in enumerate(list(nearest_ts.index)):
+        # fc results
+        y_sets = []
+        print(f"[AUTO] Generating forecasts for nearest series...")
+        for i, ts in enumerate(list(nearest_ts.index)):
             s = Y_train[ts]
-        # Train on the window's history and validate on the last H points
-        y_train = s.iloc[:-fc_horizon]
-        y_true  = s.iloc[-fc_horizon:]
-        if len(y_train) == 0 or len(y_true) != fc_horizon:
-            continue
-        df_fc = get_fc_result(
-            name=model_name, y=y_train, steps=fc_horizon, **model_params
-        )["forecast"]
-        y_pred = df_fc["mean"].dropna()
-        y_low = df_fc["lower"].dropna()
-        y_high = df_fc["upper"].dropna()
-        if len(y_pred) == fc_horizon:
-            y_sets.append((y_true, y_pred, y_train, y_low, y_high))
-        print(f"[AUTO] Forecast {i+1}/{len(nearest_ts)}: {ts}")
-    print(f"[AUTO] Generated {len(y_sets)} valid forecast sets")
+            # Train on the window's history and validate on the last H points
+            y_train = s.iloc[:-fc_horizon]
+            y_true  = s.iloc[-fc_horizon:]
+            if len(y_train) == 0 or len(y_true) != fc_horizon:
+                continue
+            df_fc = get_fc_result(
+                name=model_name, y=y_train, steps=fc_horizon, **model_params
+            )["forecast"]
+            y_pred = df_fc["mean"].dropna()
+            y_low = df_fc["lower"].dropna()
+            y_high = df_fc["upper"].dropna()
+            if len(y_pred) == fc_horizon:
+                y_sets.append((y_true, y_pred, y_train, y_low, y_high))
+            print(f"[AUTO] Forecast {i+1}/{len(nearest_ts)}: {ts}")
+        print(f"[AUTO] Generated {len(y_sets)} valid forecast sets")
 
         # Evaluate metrics using the cached forecasts
         names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_F_SCORES.items()]
@@ -1538,27 +1538,27 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
         # Build predictions per evaluator × ts
         evaluator_names = [getattr(f, "name", k) for k, f in PREDICTORS.items()]
         # Exclude "BestMethod" specifically to avoid circular dependency
-    evaluator_names_filtered = [name for name in evaluator_names if name != "BestMethod"]
-    dict_preds = {e: {} for e in evaluator_names_filtered}
+        evaluator_names_filtered = [name for name in evaluator_names if name != "BestMethod"]
+        dict_preds = {e: {} for e in evaluator_names_filtered}
         ts_list = list(nearest_ts.index)
 
         print(f"[AUTO] Evaluating {len(evaluator_names_filtered)} predictors on {len(ts_list)} series...")
-    # get evaluations from each evaluator for splitted df
-    for count, e in enumerate(evaluator_names_filtered):
-        print(f"[AUTO] Evaluating predictor {count+1}/{len(evaluator_names_filtered)}: {e}")
-        for i, ts in enumerate(ts_list):
-            # Find the original function name for get_pred_value
-            original_name = next((k for k, f in PREDICTORS.items() if getattr(f, "name", k) == e), None)
-            if original_name is None:
-                continue
+        # get evaluations from each evaluator for splitted df
+        for count, e in enumerate(evaluator_names_filtered):
+            print(f"[AUTO] Evaluating predictor {count+1}/{len(evaluator_names_filtered)}: {e}")
+            for i, ts in enumerate(ts_list):
+                # Find the original function name for get_pred_value
+                original_name = next((k for k, f in PREDICTORS.items() if getattr(f, "name", k) == e), None)
+                if original_name is None:
+                    continue
                 dict_preds[e][ts], _ = get_pred_value(
                     name=original_name,
                     df=Y_train.iloc[:-fc_horizon],
                     y=Y_train[ts].iloc[:-fc_horizon],
-                model_name=model_name,
-                model_params=model_params,
-                fc_horizon=int(fc_horizon),
-            )
+                    model_name=model_name,
+                    model_params=model_params,
+                    fc_horizon=int(fc_horizon),
+                )
             if (i + 1) % 5 == 0 or i + 1 == len(ts_list):
                 print(f"[AUTO]   Series {i+1}/{len(ts_list)}: {ts}")
 
@@ -1658,20 +1658,20 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
         }).sort_values("combined_rank")
 
         print(f"[AUTO] Ranking results:")
-    for idx, row in ranking_df.iterrows():
-        print(f"[AUTO]   {idx}: mean_error={row['mean_error']:.4f}, interval_miss={row['interval_miss_rate']:.4f}, combined_rank={row['combined_rank']:.2f}")
-    print(f"[AUTO] Selected best predictor: {best_evaluator}")
+        for idx, row in ranking_df.iterrows():
+            print(f"[AUTO]   {idx}: mean_error={row['mean_error']:.4f}, interval_miss={row['interval_miss_rate']:.4f}, combined_rank={row['combined_rank']:.2f}")
+        print(f"[AUTO] Selected best predictor: {best_evaluator}")
 
-    print(f"[AUTO] Running final evaluation with best predictor...")
-    dict_res_best, _ = get_pred_value(
+        print(f"[AUTO] Running final evaluation with best predictor...")
+        dict_res_best, _ = get_pred_value(
             name=next((f.__name__ for f in PREDICTORS.values()
                   if getattr(f, "name", None) == best_evaluator), None),
             df=Y,
-                y=y,
-                model_name=model_name,
-                model_params=model_params,
-                fc_horizon=int(fc_horizon),
-            )
+            y=y,
+            model_name=model_name,
+            model_params=model_params,
+            fc_horizon=int(fc_horizon),
+        )
         return dict_res_best
 
     def _safe_call(func, y):
@@ -1765,7 +1765,13 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
     # 3. Featurize the target series using meta-learning features
     from afmo import get_feature_names_by_group, compute_features
     meta_feature_names = get_feature_names_by_group('meta_learning')
-    feats = compute_features(y, features=meta_feature_names)
+    
+    # Infer frequency for feature computation
+    try:
+        freq = pd.infer_freq(y.index)
+    except:
+        freq = None
+    feats = compute_features(y, freq=freq, features=meta_feature_names)
 
     # Add horizon and series length as features (same as during training)
     feats['horizon'] = float(fc_horizon)
@@ -1805,6 +1811,7 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
     individual_predictions = {}
 
     for metric_name in all_metrics:
+        print(f"Processing metric {metric_name}, pipeline_mean: {models.get(metric_name)}")
         # Get mean prediction
         pipeline_mean = models.get(metric_name)
         if pipeline_mean is None:
@@ -1833,7 +1840,7 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
                 upper_pred = mean_pred * 1.2
 
         # Ensure value ranges for specific metrics
-        if metric_name in ['rpe', 'rqe', 'mie', 'bds', 'ljb', 'runs']:
+        if metric_name in ['rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']:
             mean_pred = np.clip(mean_pred, 0, 1)
             lower_pred = np.clip(lower_pred, 0, 1)
             upper_pred = np.clip(upper_pred, 0, 1)
@@ -1849,7 +1856,7 @@ def meta_learning_regressor(y: pd.Series, model_path: Optional[str] = None, mode
     for score_name in names_fc_metric_scores:
         if score_name == "predictability":
             # Predictability = 1 - mean(rpe, rqe, mie)
-            predictability_metrics = ['rpe', 'rqe', 'mie']
+            predictability_metrics = ['rpa', 'rqa', 'mia']
             values = []
             for metric in predictability_metrics:
                 if metric in individual_predictions:
