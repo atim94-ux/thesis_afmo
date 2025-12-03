@@ -105,6 +105,37 @@ def get_feature_names_by_group(group: str) -> list[str]:
     return names
 
 
+def get_feature_names_by_tag(group: str, static: bool = None) -> list[str]:
+    """
+    Get feature names filtered by group and optionally by static tag.
+    
+    Features can be tagged with `.static = True` to indicate they are
+    invariant across different windows of a series (e.g., full_series_mean).
+    Window-dependent features (trend_strength, acf_lag1, etc.) should NOT
+    have this tag or have `.static = False`.
+    
+    Args:
+        group: The name of the group to filter by (e.g., 'meta_learning').
+        static: If True, return only static features. If False, return only
+                window-dependent features. If None, return all features in group.
+    
+    Returns:
+        A list of feature names matching the criteria.
+    """
+    group_features = get_feature_names_by_group(group)
+    if static is None:
+        return group_features
+    
+    filtered = []
+    for name in group_features:
+        func = FEATURES.get(name)
+        if func is not None:
+            is_static = getattr(func, 'static', False)
+            if is_static == static:
+                filtered.append(name)
+    return filtered
+
+
 # --------------------------------------------------------------------------------------
 # Built-in example feature (kept for documentation and tests)
 # --------------------------------------------------------------------------------------
@@ -852,10 +883,47 @@ def series_length(y: pd.Series, *args, **kwargs) -> Optional[float]:
 series_length.name = "Series Length"
 series_length.note = "Number of observations in the series."
 series_length.group = 'meta_learning'
+series_length.static = True  # Invariant across windows (computed on full series)
 series_length.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("Very short" if v < 50 else "Short" if v < 100 else "Medium" if v < 200 else "Long")
 )
+
+
+# Full Series Mean (Static Feature)
+@register
+def full_series_mean(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Mean of the full series (static, computed once per series)."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) == 0:
+            return None
+        return float(s.mean())
+    except Exception:
+        return None
+
+full_series_mean.name = "Full Series Mean"
+full_series_mean.note = "Mean value of the entire series (static feature)."
+full_series_mean.group = 'meta_learning'
+full_series_mean.static = True
+
+
+# Full Series Std (Static Feature)
+@register
+def full_series_std(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Standard deviation of the full series (static, computed once per series)."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 2:
+            return None
+        return float(s.std())
+    except Exception:
+        return None
+
+full_series_std.name = "Full Series Std"
+full_series_std.note = "Standard deviation of the entire series (static feature)."
+full_series_std.group = 'meta_learning'
+full_series_std.static = True
 
 # Skewness (Very Low Complexity)
 @register
