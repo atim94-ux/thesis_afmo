@@ -95,7 +95,7 @@ def compute_preds(name, **kwargs):
         return {}, {}
 
     try:
-        res = Parallel(n_jobs=-1)(delayed(_safe_call)(col) for col in Y.columns)
+        res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(col) for col in Y.columns)
     except Exception:
         # Fallback
         res = [_safe_call(col) for col in Y.columns]
@@ -240,7 +240,8 @@ def insample(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_ho
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    # Use threading backend to avoid LightGBM/fork crash on macOS
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -384,7 +385,8 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    # Use threading backend to avoid LightGBM/fork crash on macOS
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, {}
 backtest_k.name = "Backtest"
@@ -473,7 +475,7 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -623,7 +625,7 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, dict_info
@@ -1030,7 +1032,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     # create df_cluster_target
@@ -1228,7 +1230,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1503,7 +1505,7 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1746,7 +1748,7 @@ def best_method(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc
             return a
         except Exception:
             return {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     print(f"[AUTO] Best method evaluation completed for {len(Y_to_pred.columns)} series")
@@ -2011,13 +2013,15 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     # ============================================================
     
     out = {}
+    # Store OOD info in the info dict (not in results, which breaks table rendering)
+    info['ood_warnings'] = {}
+    
     for series_name in Y_to_pred.columns:
         dict_res = {}
         
-        # Add OOD warning if applicable
+        # Store OOD warning in info dict (not in results - breaks UI table rendering)
         if series_name in ood_results and ood_results[series_name]:
-            dict_res['__ood_warning__'] = True
-            dict_res['__ood_features__'] = ood_results[series_name]
+            info['ood_warnings'][series_name] = ood_results[series_name]
         
         individual_predictions = {}
         

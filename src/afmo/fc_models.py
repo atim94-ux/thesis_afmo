@@ -183,7 +183,7 @@ def AUTOARIMA(y: pd.Series,
                 return dict_res
 
     except Exception as e:
-        print('AUTOARIMA exception')
+        print(f'AUTOARIMA exception for series {y.name}: {type(e).__name__}: {e}')
         key = f"AUTOARIMA|{str(steps)}|{y.name}"
         dict_res = {"model_key": key, "forecast": make_df_fc_meanfill(y, steps), "model": None}
         return dict_res

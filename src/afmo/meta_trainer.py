@@ -20,6 +20,7 @@ from afmo import get_feature_names_by_group, get_feature_names_by_tag, compute_f
 warnings.filterwarnings('ignore', category=UserWarning, module='tsfresh')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.decomposition._pca')
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.utils.extmath')
+warnings.filterwarnings('ignore', message='.*invalid value encountered.*', module='sklearn')
 # Suppress statsmodels frequency inference warnings (harmless, but spammy)
 warnings.filterwarnings('ignore', message='.*No frequency information was provided.*', module='statsmodels')
 warnings.filterwarnings('ignore', category=UserWarning, module='statsmodels.tsa')
