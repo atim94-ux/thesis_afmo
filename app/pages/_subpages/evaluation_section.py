@@ -1,5 +1,7 @@
 
 """Subpage: Evaluation section (reconstructed clean version)."""
+import os
+
 
 def run_evaluation_section():
     import streamlit as st
@@ -216,10 +218,121 @@ def run_evaluation_section():
         train_new_mode_string = "Train new"
         ml_mode = st.radio("Mode", [train_new_mode_string, pre_trained_mode_string], horizontal=True, key="ml_mode")
 
-        if ml_mode != pre_trained_mode_string:
-            st.info("Training a new meta-learning model is not yet implemented.")
+        if ml_mode == pre_trained_mode_string:
+            if "meta_model_file" not in st.session_state:
+                uploaded_file = st.file_uploader(
+                    "Upload Meta-Learning model file",
+                    type=["pkl", "joblib"],
+                    key="meta_model_file_uploader"
+                )
+                if uploaded_file is not None:
+                    st.session_state["meta_model_file"] = uploaded_file
+            if "meta_model_file" in st.session_state:
+                st.success("Meta-Learning model file uploaded.")
+                if st.button("Load Meta-Learning Model", key="btn_load_meta_model", disabled=False):
+                    for model in sel_models:
+                        h, series_name = _parse_model_key(model)
+                        y = data[series_name]
+                        dict_res, _ = get_pred_value(
+                            name='meta_learning_regressor',
+                            df=data,
+                            y=y,
+                            model_name=model_name_map.get(model, ""),
+                            model_params=model_params_map.get(model, {}),
+                            fc_horizon=int(h),
+                            meta_model_file=st.session_state["meta_model_file"]
+                        )
+                        st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"MetaLearning": dict_res})
+                _render_eval_results(sel_models, "MetaLearning")
         else:
-            st.info("Loading a pretrained meta-learning model is not yet implemented.")
+            st.subheader("Train a New Meta-Learning Model")
+            st.info(
+                "This process will train a new meta-model using the entire dataset. "
+                "The trained model can then be used to generate evaluation metrics for all target series."
+            )
+
+            # Check if we have a trained model
+            meta_model_trained = st.session_state.get("meta_model_trained", False)
+            meta_training_results = st.session_state.get("meta_training_results", {})
+            model_path = meta_training_results.get('model_path')
+
+            if not meta_model_trained:
+                # Show train button
+                if st.button("Train Meta-Model", key="btn_train_meta", disabled=False):
+                    from afmo.meta_trainer import train_and_save_meta_model
+                    
+                    # Create progress UI elements
+                    progress_bar = st.progress(0)
+                    status_text = st.empty()
+                    
+                    # Use the first model as reference for model family
+                    if sel_models:
+                        model = sel_models[0]
+                        h, series_name = _parse_model_key(model)
+                        
+                        # Progress callback for UI updates
+                        def update_progress(current, total, message):
+                            progress = current / total if total > 0 else 0
+                            progress_bar.progress(progress)
+                            status_text.text(f"⏳ {message} ({int(progress*100)}%)")
+                        
+                        status_text.text("🚀 Starting meta-model training...")
+
+                        # Train the meta-model using entire dataset
+                        results = train_and_save_meta_model(
+                            data=data,
+                            target_model_family=model_name_map.get(model, "ARIMA"),
+                            target_output_name=f"meta_model_{model}",
+                            horizon=int(h),
+                            ground_truth_mode="fast",
+                            n_windows=3,
+                            n_jobs=-1,  # Use all CPU cores
+                            progress_callback=update_progress
+                        )
+
+                        # Store training results
+                        st.session_state["meta_training_results"] = results
+                        st.session_state["meta_model_trained"] = True
+                        st.session_state["meta_model_path"] = results.get('model_path')
+
+                        # Automatically generate predictions for all target series
+                        model_path = results.get('model_path')
+                        if model_path and os.path.exists(model_path):
+                            for model in sel_models:
+                                h, series_name = _parse_model_key(model)
+                                y = data[series_name]
+
+                                # Create model params with meta-model path
+                                meta_params = model_params_map.get(model, {})
+                                if "__meta__" not in meta_params:
+                                    meta_params["__meta__"] = {}
+                                meta_params["__meta__"]["meta_model_path"] = model_path
+
+                                dict_res, _ = get_pred_value(
+                                    name='meta_learning_regressor',
+                                    df=data,
+                                    y=y,
+                                    model_name=model_name_map.get(model, ""),
+                                    model_params=meta_params,
+                                    fc_horizon=int(h)
+                                )
+                                st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"MetaLearning": dict_res})
+
+                        st.rerun()  # Refresh to show download button and results
+            else:
+                # Show download button for trained model
+                if model_path and os.path.exists(model_path):
+                    with open(model_path, "rb") as f:
+                        st.download_button(
+                            label="Download Trained Meta-Model",
+                            data=f,
+                            file_name=os.path.basename(model_path),
+                            mime="application/octet-stream",
+                            key="download_meta_model"
+                        )
+
+            # Show evaluation results if available
+            _render_eval_results(sel_models, "MetaLearning")
 
     # AUTO (BestMethod)
     if active_tab == "AUTO":
