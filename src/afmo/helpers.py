@@ -6,6 +6,10 @@ import re
 
 from typing import Iterable, Optional, Tuple, Literal, Dict, Any
 
+# Suppress tsfresh pkg_resources deprecation warning
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning, message='.*pkg_resources is deprecated.*')
+
 from tsfresh import extract_features
 from tsfresh.feature_extraction import EfficientFCParameters
 from tsfresh.utilities.dataframe_functions import impute

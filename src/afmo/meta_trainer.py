@@ -1,6 +1,7 @@
 import os
 import pickle
 import hashlib
+import warnings
 from typing import Callable, Optional, Any
 from joblib import Parallel, delayed
 
@@ -15,12 +16,22 @@ from sklearn.ensemble import GradientBoostingRegressor
 
 from afmo import get_feature_names_by_group, compute_features
 
+# Suppress known warnings from dependencies
+warnings.filterwarnings('ignore', category=UserWarning, module='tsfresh')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.decomposition._pca')
+warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.utils.extmath')
+
 
 def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names):
     """
     Process a single window for a single series (for parallel execution).
     Returns (features_dict, metrics_dict) or None on failure.
     """
+    # Suppress warnings in parallel workers
+    import warnings
+    warnings.filterwarnings('ignore', category=UserWarning, module='tsfresh')
+    warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn')
+    
     # Create training window: use different starting points
     start_idx = window_idx
     end_idx = len(y) - horizon - (max_windows - window_idx - 1)
@@ -161,16 +172,16 @@ def train_and_save_meta_model(
     Returns:
     - A dictionary containing the results of the training process.
     """
-    if progress_callback:
-        progress_callback(0, 1, "Step 1/3: Generating training data (parallel)...")
-
     num_columns = len(data.columns)
     meta_feature_names = get_feature_names_by_group('meta_learning')
     min_train_length = horizon * 2
 
     print(f"Generating training data for {num_columns} series with horizon {horizon} (using {n_jobs} jobs)...")
 
-    # Prepare tasks: (col, y, window_idx, max_windows, horizon, min_train_length, features)
+    # Step 1.1: Prepare tasks
+    if progress_callback:
+        progress_callback(0, 100, "Step 1/3: Preparing tasks...")
+    
     tasks = []
     for i, col in enumerate(data.columns):
         y = data[col].dropna()
@@ -180,18 +191,44 @@ def train_and_save_meta_model(
         max_windows = min(n_windows, len(y) - min_train_length - horizon)
         for window_idx in range(max_windows):
             tasks.append((col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names))
+        
+        # Update progress during task preparation
+        if progress_callback and num_columns > 0:
+            progress = min(5, int((i + 1) / num_columns * 5))
+            progress_callback(progress, 100, f"Step 1/3: Preparing tasks ({i+1}/{num_columns} series)...")
 
     if not tasks:
         return {"error": "No valid training data generated"}
 
-    # Execute in parallel with progress tracking
-    print(f"Processing {len(tasks)} windows across {num_columns} series...")
+    # Step 1.2: Execute in parallel with progress tracking
+    if progress_callback:
+        progress_callback(5, 100, f"Step 1/3: Processing {len(tasks)} windows (this may take a while)...")
     
-    results = Parallel(n_jobs=n_jobs, verbose=10)(
+    print(f"Processing {len(tasks)} windows across {num_columns} series...")
+    import time
+    start_time = time.time()
+    
+    # Use joblib's verbose mode for console progress (shows progress every batch)
+    # verbose=10 shows progress every 10 tasks, which is good for visibility
+    batch_size = max(1, len(tasks) // 20)  # Show progress roughly every 5%
+    verbose_level = 10 if len(tasks) > 10 else 1
+    
+    # Execute in parallel with verbose progress output
+    results = Parallel(n_jobs=n_jobs, verbose=verbose_level, batch_size=batch_size)(
         delayed(_process_series_window)(*task) for task in tasks
     )
+    
+    elapsed_total = time.time() - start_time
+    print(f"  Completed {len(tasks)} windows in {int(elapsed_total)}s")
+    
+    # Update progress after parallel execution completes
+    if progress_callback:
+        progress_callback(85, 100, f"Step 1/3: Processed {len(tasks)} windows...")
 
-    # Filter out None results and split into features/metrics
+    # Step 1.3: Collect results
+    if progress_callback:
+        progress_callback(85, 100, "Step 1/3: Collecting results...")
+    
     all_features_list = []
     all_metrics_list = []
     for result in results:
@@ -199,6 +236,9 @@ def train_and_save_meta_model(
             features, metrics = result
             all_features_list.append(features)
             all_metrics_list.append(metrics)
+    
+    if progress_callback:
+        progress_callback(90, 100, f"Step 1/3: Generated {len(all_features_list)} training samples")
 
     if not all_features_list or not all_metrics_list:
         return {"error": "No valid training data generated"}
@@ -207,14 +247,24 @@ def train_and_save_meta_model(
     y_meta = pd.DataFrame(all_metrics_list)
 
     if progress_callback:
-        progress_callback(1, 1, "Step 2/3: Training regression models...")
+        progress_callback(90, 100, "Step 2/3: Training regression models...")
+
+    # Filter out features that are all NaN (these can't be imputed and cause warnings)
+    # Keep track of which features were dropped
+    valid_features = X_meta.columns[X_meta.notna().any(axis=0)].tolist()
+    dropped_features = [col for col in X_meta.columns if col not in valid_features]
+    
+    if dropped_features:
+        print(f"Note: Dropping {len(dropped_features)} features with no valid values: {dropped_features[:5]}{'...' if len(dropped_features) > 5 else ''}")
+        X_meta = X_meta[valid_features]
 
     # Create dataset fingerprint for caching
     dataset_fingerprint = hashlib.md5(pd.util.hash_pandas_object(data).values).hexdigest()[:16]
 
     trained_models_bundle: dict[str, Any] = {
         '__meta__': {
-            'feature_names': X_meta.columns.tolist(),
+            'feature_names': valid_features,  # Store only valid features
+            'dropped_features': dropped_features,  # Track what was dropped
             'trained_on_model': target_model_family,
             'horizon': horizon,
             'dataset_fingerprint': dataset_fingerprint,
@@ -232,13 +282,19 @@ def train_and_save_meta_model(
     print(f"Available metrics: {list(y_meta.columns)}")
     print(f"Number of training samples: {len(X_meta)}")
 
-    for metric_name in y_meta.columns:
+    total_metrics = len(y_meta.columns)
+    for metric_idx, metric_name in enumerate(y_meta.columns):
         current_y = y_meta[metric_name]
         valid_indices = current_y.dropna().index
         y_filtered = current_y.loc[valid_indices]
         X_filtered = X_meta.loc[valid_indices]
 
         print(f"Metric {metric_name}: {len(y_filtered)} valid samples")
+        
+        # Update progress during metric training
+        if progress_callback and total_metrics > 0:
+            progress_pct = 90 + int((metric_idx + 1) / total_metrics * 8)
+            progress_callback(progress_pct, 100, f"Step 2/3: Training {metric_name} ({metric_idx+1}/{total_metrics})...")
 
         if len(y_filtered) < 5:
             print(f"Warning: Skipping {metric_name} - insufficient samples ({len(y_filtered)} < 5)")
@@ -248,7 +304,14 @@ def train_and_save_meta_model(
             X_filtered, y_filtered, test_size=0.2, random_state=42
         )
 
+        # Further filter: remove any columns that are still all NaN in training set
+        # (shouldn't happen after initial filter, but be defensive)
+        train_valid_cols = X_train.columns[X_train.notna().any(axis=0)].tolist()
+        X_train = X_train[train_valid_cols]
+        X_test = X_test[train_valid_cols]
+
         # Train mean regressor (no scaler for RF)
+        # Warnings about features with no observed values are suppressed at module level
         pipeline_mean = Pipeline(steps=[
             ('imputer', SimpleImputer(strategy='mean')),
             ('regressor', RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1))
@@ -297,7 +360,7 @@ def train_and_save_meta_model(
         trained_models_bundle['__meta__']['residual_quantiles'] = residual_quantiles
 
     if progress_callback:
-        progress_callback(1, 1, "Step 3/3: Saving model...")
+        progress_callback(98, 100, "Step 3/3: Saving model...")
 
     # Use provided model_path or create a temporary one
     if model_path is None:
@@ -312,6 +375,9 @@ def train_and_save_meta_model(
         pickle.dump(trained_models_bundle, f)
 
     print(f"Model saved to: {model_path}")
+    
+    if progress_callback:
+        progress_callback(100, 100, "✅ Training completed!")
 
     results['model_path'] = model_path
     results['horizon'] = horizon

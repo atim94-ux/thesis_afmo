@@ -127,5 +127,104 @@ class TestMetaModelLoading:
             assert isinstance(meta['feature_names'], list)
 
 
+class TestMetaLearningRegressor:
+    """Tests for meta_learning_regressor predictor function."""
+    
+    def test_meta_learning_regressor_returns_nonempty_results(self, sample_data):
+        """Test that meta_learning_regressor returns non-empty results with predictability metrics."""
+        from afmo.meta_trainer import train_and_save_meta_model
+        from afmo.predictors import meta_learning_regressor
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = os.path.join(tmp_dir, "test_model.pkl")
+            
+            # First train the model
+            train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path
+            )
+            
+            # Now use the model for predictions
+            # Select one series to predict
+            Y_to_pred = sample_data[["ts1"]]
+            
+            # Call meta_learning_regressor with same signature as other predictors
+            model_params = {"__meta__": {"meta_model_path": model_path}}
+            out, info = meta_learning_regressor(
+                Y_to_pred=Y_to_pred,
+                model_name="ARIMA",  # Not used but required by interface
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            # Verify output structure matches other predictors
+            assert isinstance(out, dict), "Output should be a dictionary"
+            assert "ts1" in out, "Output should contain results for 'ts1'"
+            
+            # Most importantly: verify the results are NOT EMPTY
+            ts1_results = out["ts1"]
+            assert isinstance(ts1_results, dict), "Series results should be a dictionary"
+            assert len(ts1_results) > 0, "Results should NOT be empty - must contain metrics"
+            
+            # Check for expected predictability/effectiveness metrics
+            expected_metrics = ['predictability', 'effectiveness', 'rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']
+            found_metrics = [m for m in expected_metrics if m in ts1_results]
+            assert len(found_metrics) > 0, f"Should have at least some metrics. Got keys: {list(ts1_results.keys())}"
+            
+            # Check that each metric has the expected DataFrame structure with mean/lower/upper
+            for metric_name in found_metrics:
+                metric_df = ts1_results[metric_name]
+                assert isinstance(metric_df, (pd.DataFrame, np.ndarray)), f"Metric {metric_name} should be DataFrame"
+                if isinstance(metric_df, pd.DataFrame):
+                    assert "mean" in metric_df.columns, f"Metric {metric_name} should have 'mean' column"
+                    assert "lower" in metric_df.columns, f"Metric {metric_name} should have 'lower' column"
+                    assert "upper" in metric_df.columns, f"Metric {metric_name} should have 'upper' column"
+    
+    def test_meta_learning_regressor_via_get_pred_value(self, sample_data):
+        """Test that meta_learning_regressor works via get_pred_value interface."""
+        from afmo.meta_trainer import train_and_save_meta_model
+        from afmo.predictors import get_pred_value
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = os.path.join(tmp_dir, "test_model.pkl")
+            
+            # Train the model
+            train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path
+            )
+            
+            # Test via get_pred_value (how evaluation_section.py uses it)
+            y = sample_data["ts1"]
+            model_params = {"__meta__": {"meta_model_path": model_path}}
+            
+            dict_res, info = get_pred_value(
+                name='meta_learning_regressor',
+                y=y,
+                model_name="ARIMA",
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            # Should NOT be empty
+            assert isinstance(dict_res, dict), "Result should be a dictionary"
+            assert len(dict_res) > 0, "Results should NOT be empty - this is the bug we're fixing!"
+            
+            # Should have predictability metrics (rpa, rqa, mia) or aggregate scores
+            possible_metrics = ['predictability', 'effectiveness', 'rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']
+            found = [m for m in possible_metrics if m in dict_res]
+            assert len(found) > 0, f"Should have metrics. Got: {list(dict_res.keys())}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

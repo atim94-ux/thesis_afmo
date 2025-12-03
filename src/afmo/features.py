@@ -747,7 +747,7 @@ weighted_permutation_entropy.interpret = _interpret_wpe
 # Priority 1
 # Trend Strength (Medium Complexity)
 @register
-def trend_strength(y: pd.Series) -> Optional[float]:
+def trend_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
     try:
         s = _as_clean_series(y)
         period = infer_period(s)
@@ -784,7 +784,7 @@ trend_strength.interpret = lambda v: (
 
 # Seasonal Strength (Medium Complexity)
 @register
-def seasonal_strength(y: pd.Series) -> Optional[float]:
+def seasonal_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
     try:
         s = _as_clean_series(y)
         period = infer_period(s)
@@ -821,7 +821,7 @@ seasonal_strength.interpret = lambda v: (
 
 # ACF Lag 1 (Low Complexity)
 @register
-def acf_lag1(y: pd.Series) -> Optional[float]:
+def acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Autocorrelation at lag 1."""
     try:
         s = _as_clean_series(y)
@@ -841,7 +841,7 @@ acf_lag1.interpret = lambda v: (
 
 # Series Length (Very Low Complexity)
 @register
-def series_length(y: pd.Series) -> Optional[float]:
+def series_length(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Length of the time series."""
     try:
         s = _as_clean_series(y)
@@ -859,7 +859,7 @@ series_length.interpret = lambda v: (
 
 # Skewness (Very Low Complexity)
 @register
-def skewness(y: pd.Series) -> Optional[float]:
+def skewness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Skewness of the time series."""
     try:
         s = _as_clean_series(y)
@@ -879,7 +879,7 @@ skewness.interpret = lambda v: (
 
 # Kurtosis (Very Low Complexity)
 @register
-def kurtosis(y: pd.Series) -> Optional[float]:
+def kurtosis(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Kurtosis of the time series."""
     try:
         s = _as_clean_series(y)
@@ -899,7 +899,7 @@ kurtosis.interpret = lambda v: (
 
 # Differencing ACF1 (Low Complexity)
 @register
-def diff_acf_lag1(y: pd.Series) -> Optional[float]:
+def diff_acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """ACF at lag 1 of differenced series."""
     try:
         s = _as_clean_series(y)
@@ -922,7 +922,7 @@ diff_acf_lag1.interpret = lambda v: (
 
 # Stability (Low Complexity)
 @register
-def stability(y: pd.Series) -> Optional[float]:
+def stability(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Stability measure based on rolling window variance."""
     try:
         s = _as_clean_series(y)
@@ -953,7 +953,7 @@ stability.interpret = lambda v: (
 
 # Lumpiness (Low Complexity)
 @register
-def lumpiness(y: pd.Series) -> Optional[float]:
+def lumpiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Lumpiness measure based on variance of rolling means."""
     try:
         s = _as_clean_series(y)
@@ -984,7 +984,7 @@ lumpiness.interpret = lambda v: (
 
 # ACF Lag 5 (Sum of Squares) (Low Complexity)
 @register
-def acf_lag5_squared(y: pd.Series) -> Optional[float]:
+def acf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Sum of squared ACF values up to lag 5."""
     try:
         s = _as_clean_series(y)
@@ -1011,7 +1011,7 @@ acf_lag5_squared.interpret = lambda v: (
 
 # PACF Lag 5 (Sum of Squares) (Low Complexity)
 @register
-def pacf_lag5_squared(y: pd.Series) -> Optional[float]:
+def pacf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Sum of squared PACF values up to lag 5."""
     try:
         s = _as_clean_series(y)
@@ -1037,7 +1037,7 @@ pacf_lag5_squared.interpret = lambda v: (
 
 # Spikiness (Medium to High Complexity)
 @register
-def spikiness(y: pd.Series) -> Optional[float]:
+def spikiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Spikiness measure based on extreme values."""
     try:
         s = _as_clean_series(y)
