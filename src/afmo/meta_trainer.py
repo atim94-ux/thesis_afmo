@@ -7,7 +7,7 @@ from joblib import Parallel, delayed
 
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, GroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.impute import SimpleImputer
@@ -22,10 +22,16 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.decom
 warnings.filterwarnings('ignore', category=RuntimeWarning, module='sklearn.utils.extmath')
 
 
-def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names):
+def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names, target_model_family="LightGBM"):
     """
     Process a single window for a single series (for parallel execution).
-    Returns (features_dict, metrics_dict) or None on failure.
+    Returns (features_dict, metrics_dict, series_id) or None on failure.
+    
+    Parameters
+    ----------
+    target_model_family : str
+        The forecast model to use for generating ground-truth metrics.
+        Must be a registered model in FC_MODELS (e.g., "LightGBM", "AUTOARIMA", "ETS").
     """
     # Suppress warnings in parallel workers
     import warnings
@@ -61,11 +67,11 @@ def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_l
 
     # Generate REAL targets using actual forecasting and metric computation
     try:
-        # Use LightGBM for forecasting to get actual predictions
-        from afmo.fc_models import LightGBM
+        # Use the specified target model for forecasting (not hardcoded LightGBM)
+        from afmo.fc_models import get_fc_results
 
-        # Get forecast directly from LightGBM function
-        forecast_result = LightGBM(Y=y_train_window.to_frame(), steps=horizon)
+        # Get forecast using the dynamically specified model
+        forecast_result = get_fc_results(Y=y_train_window.to_frame(), name=target_model_family, steps=horizon)
 
         # Extract the forecast for this specific series
         series_name = y_train_window.name if hasattr(y_train_window, 'name') else col
@@ -136,8 +142,9 @@ def _process_series_window(col, y, window_idx, max_windows, horizon, min_train_l
                 metrics[metric_name] = np.nan
 
         # Only return if we have valid metrics
+        # Include series_id (col) for GroupKFold support
         if not all(np.isnan(v) for v in metrics.values()):
-            return (features, metrics)
+            return (features, metrics, col)
 
     except Exception:
         pass
@@ -190,7 +197,8 @@ def train_and_save_meta_model(
 
         max_windows = min(n_windows, len(y) - min_train_length - horizon)
         for window_idx in range(max_windows):
-            tasks.append((col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names))
+            # Include target_model_family for dynamic model loading
+            tasks.append((col, y, window_idx, max_windows, horizon, min_train_length, meta_feature_names, target_model_family))
         
         # Update progress during task preparation
         if progress_callback and num_columns > 0:
@@ -232,11 +240,13 @@ def train_and_save_meta_model(
     
     all_features_list = []
     all_metrics_list = []
+    all_series_ids = []  # Track series IDs for GroupKFold
     for result in results:
         if result is not None:
-            features, metrics = result
+            features, metrics, series_id = result
             all_features_list.append(features)
             all_metrics_list.append(metrics)
+            all_series_ids.append(series_id)
     
     if progress_callback:
         progress_callback(90, 100, f"Step 1/3: Generated {len(all_features_list)} training samples")
@@ -246,6 +256,7 @@ def train_and_save_meta_model(
 
     X_meta = pd.DataFrame(all_features_list)
     y_meta = pd.DataFrame(all_metrics_list)
+    series_ids = np.array(all_series_ids)  # Convert to numpy for GroupKFold
 
     if progress_callback:
         progress_callback(90, 100, "Step 2/3: Training regression models...")
@@ -262,6 +273,18 @@ def train_and_save_meta_model(
     # Create dataset fingerprint for caching
     dataset_fingerprint = hashlib.md5(pd.util.hash_pandas_object(data).values).hexdigest()[:16]
 
+    # Compute feature statistics for OOD detection (Schritt 3)
+    feature_stats = {}
+    for col in X_meta.columns:
+        col_data = X_meta[col].dropna()
+        if len(col_data) > 0:
+            feature_stats[col] = {
+                'mean': float(col_data.mean()),
+                'std': float(col_data.std()) if len(col_data) > 1 else 0.0,
+                'q01': float(col_data.quantile(0.01)),
+                'q99': float(col_data.quantile(0.99)),
+            }
+
     trained_models_bundle: dict[str, Any] = {
         '__meta__': {
             'feature_names': valid_features,  # Store only valid features
@@ -269,8 +292,12 @@ def train_and_save_meta_model(
             'trained_on_model': target_model_family,
             'horizon': horizon,
             'dataset_fingerprint': dataset_fingerprint,
-            'bundle_version': '1.0',
-            'feature_scaler': StandardScaler().fit(X_meta)
+            'bundle_version': '1.1',  # Updated version for new features
+            'feature_scaler': StandardScaler().fit(X_meta),
+            'feature_stats': feature_stats,  # For OOD detection
+            'series_ids': list(set(series_ids)),  # Unique series used in training
+            'n_series': len(set(series_ids)),  # Number of unique series
+            'cv_method': 'GroupKFold',  # Document the CV method used
         }
     }
 
@@ -301,29 +328,79 @@ def train_and_save_meta_model(
             print(f"Warning: Skipping {metric_name} - insufficient samples ({len(y_filtered)} < 5)")
             continue
 
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_filtered, y_filtered, test_size=0.2, random_state=42
-        )
+        # Get series_ids for the filtered indices (for GroupKFold)
+        series_ids_filtered = series_ids[valid_indices]
+        
+        # Use GroupKFold to prevent data leakage (windows from same series in train AND test)
+        unique_series = np.unique(series_ids_filtered)
+        n_splits = min(5, len(unique_series))  # Can't have more splits than unique series
+        
+        if n_splits < 2:
+            # Not enough series for cross-validation, use simple train/test split
+            print(f"  Warning: Only {len(unique_series)} unique series, using simple split")
+            X_train, X_test, y_train, y_test = train_test_split(
+                X_filtered, y_filtered, test_size=0.2, random_state=42
+            )
+            train_valid_cols = X_train.columns[X_train.notna().any(axis=0)].tolist()
+            X_train = X_train[train_valid_cols]
+            X_test = X_test[train_valid_cols]
+            
+            pipeline_mean = Pipeline(steps=[
+                ('imputer', SimpleImputer(strategy='mean')),
+                ('regressor', RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1))
+            ])
+            pipeline_mean.fit(X_train, y_train)
+            r2_score = pipeline_mean.score(X_test, y_test)
+        else:
+            # Use GroupKFold for proper cross-validation without series leakage
+            gkf = GroupKFold(n_splits=n_splits)
+            cv_r2_scores = []
+            
+            for train_idx, test_idx in gkf.split(X_filtered, y_filtered, groups=series_ids_filtered):
+                X_train = X_filtered.iloc[train_idx]
+                X_test = X_filtered.iloc[test_idx]
+                y_train = y_filtered.iloc[train_idx]
+                y_test = y_filtered.iloc[test_idx]
+                
+                # Filter columns that are all NaN in training set
+                train_valid_cols = X_train.columns[X_train.notna().any(axis=0)].tolist()
+                X_train_fold = X_train[train_valid_cols]
+                X_test_fold = X_test[train_valid_cols]
+                
+                pipeline_fold = Pipeline(steps=[
+                    ('imputer', SimpleImputer(strategy='mean')),
+                    ('regressor', RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1))
+                ])
+                pipeline_fold.fit(X_train_fold, y_train)
+                fold_r2 = pipeline_fold.score(X_test_fold, y_test)
+                cv_r2_scores.append(fold_r2)
+            
+            r2_score = np.mean(cv_r2_scores)
+            results[f'cv_r2_scores_{metric_name}'] = cv_r2_scores
+            
+            # Train final model on all data
+            train_valid_cols = X_filtered.columns[X_filtered.notna().any(axis=0)].tolist()
+            X_train = X_filtered[train_valid_cols]
+            y_train = y_filtered
+            X_test = X_train  # For quantile regressor training
+            y_test = y_train
 
-        # Further filter: remove any columns that are still all NaN in training set
-        # (shouldn't happen after initial filter, but be defensive)
-        train_valid_cols = X_train.columns[X_train.notna().any(axis=0)].tolist()
-        X_train = X_train[train_valid_cols]
-        X_test = X_test[train_valid_cols]
-
-        # Train mean regressor (no scaler for RF)
-        # Warnings about features with no observed values are suppressed at module level
+        # Train final mean regressor on all filtered data
+        X_final = X_filtered[train_valid_cols]
+        y_final = y_filtered
+        
         pipeline_mean = Pipeline(steps=[
             ('imputer', SimpleImputer(strategy='mean')),
             ('regressor', RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1))
         ])
-        pipeline_mean.fit(X_train, y_train)
-        r2_score = pipeline_mean.score(X_test, y_test)
+        pipeline_mean.fit(X_final, y_final)
+        
         results[f'r2_{metric_name}'] = r2_score
         trained_models_bundle[metric_name] = pipeline_mean
-        print(f"  - Trained mean regressor for {metric_name}, R² = {r2_score:.4f}")
+        cv_info = f"(GroupKFold, {n_splits} folds)" if n_splits >= 2 else "(simple split)"
+        print(f"  - Trained mean regressor for {metric_name}, R² = {r2_score:.4f} {cv_info}")
 
-        # Train quantile regressors for intervals
+        # Train quantile regressors for intervals on final training data
         try:
             # For lower quantile (0.05)
             pipeline_q05 = Pipeline(steps=[
@@ -333,7 +410,7 @@ def train_and_save_meta_model(
                     loss='quantile', alpha=0.05, n_estimators=100, random_state=42
                 ))
             ])
-            pipeline_q05.fit(X_train, y_train)
+            pipeline_q05.fit(X_final, y_final)
             trained_models_bundle[f'{metric_name}__q05'] = pipeline_q05
 
             # For upper quantile (0.95)
@@ -344,13 +421,13 @@ def train_and_save_meta_model(
                     loss='quantile', alpha=0.95, n_estimators=100, random_state=42
                 ))
             ])
-            pipeline_q95.fit(X_train, y_train)
+            pipeline_q95.fit(X_final, y_final)
             trained_models_bundle[f'{metric_name}__q95'] = pipeline_q95
             print(f"  - Trained quantile regressors for {metric_name}")
         except Exception as e:
             print(f"Warning: Failed to train quantile regressors for {metric_name}: {e}")
-            y_pred = pipeline_mean.predict(X_train)
-            residuals = y_train - y_pred
+            y_pred = pipeline_mean.predict(X_final)
+            residuals = y_final - y_pred
             residual_quantiles[metric_name] = (
                 np.quantile(residuals, 0.05),
                 np.quantile(residuals, 0.95)
@@ -378,7 +455,7 @@ def train_and_save_meta_model(
     print(f"Model saved to: {model_path}")
     
     if progress_callback:
-        progress_callback(100, 100, "✅ Training completed!")
+        progress_callback(100, 100, "Training completed!")
 
     results['model_path'] = model_path
     results['horizon'] = horizon

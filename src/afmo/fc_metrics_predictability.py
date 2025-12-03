@@ -124,6 +124,7 @@ def rpa(y_true: pd.Series,
     return 1 - np.around(rpe, 4)
 rpa.greater_is_better = True
 rpa.name = 'RPA'
+rpa.bounded_01 = True  # Output is bounded to [0, 1]
 
 @register
 def rqa(y_true: pd.Series,
@@ -197,6 +198,7 @@ def rqa(y_true: pd.Series,
     return 1 - float(np.around(rqe_val, 4))
 rqa.greater_is_better = True
 rqa.name = 'RQA'
+rqa.bounded_01 = True  # Output is bounded to [0, 1]
 
 @register
 def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
@@ -235,6 +237,7 @@ def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     return 1 - float(mie)
 mia.greater_is_better = True
 mia.name = 'MIA'
+mia.bounded_01 = True  # Output is bounded to [0, 1]
 
 def mae(y_true, y_pred, **kwargs):
     """Mean Absolute Error (NaN/inf safe)."""

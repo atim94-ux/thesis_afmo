@@ -1872,6 +1872,23 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             except Exception as e:
                 print(f"Warning: Failed to scale features: {e}")
 
+        # OOD (Out-of-Distribution) detection using feature statistics
+        feature_stats = meta.get('feature_stats', {})
+        ood_features = []
+        if feature_stats:
+            for feat_name, feat_val in feats.items():
+                if feat_name in feature_stats:
+                    stats = feature_stats[feat_name]
+                    q01 = stats.get('q01', float('-inf'))
+                    q99 = stats.get('q99', float('inf'))
+                    if feat_val < q01 or feat_val > q99:
+                        ood_features.append(feat_name)
+        
+        # Add OOD warning to results if features are outside training distribution
+        if ood_features:
+            dict_res['__ood_warning__'] = True
+            dict_res['__ood_features__'] = ood_features
+
         # Predict each individual metric with intervals
         individual_predictions = {}
 
@@ -1909,8 +1926,9 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
                     lower_pred = mean_pred * 0.8
                     upper_pred = mean_pred * 1.2
 
-            # Ensure value ranges for specific metrics
-            if metric_name in ['rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']:
+            # Ensure value ranges for metrics with bounded_01 tag
+            metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
+            if metric_func and getattr(metric_func, 'bounded_01', False):
                 mean_pred = np.clip(mean_pred, 0, 1)
                 lower_pred = np.clip(lower_pred, 0, 1)
                 upper_pred = np.clip(upper_pred, 0, 1)
@@ -1919,17 +1937,22 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             individual_predictions[metric_name] = np.around(dfm, 4)
 
         # Compute aggregate scores (predictability and effectiveness) from individual predictions
+        # Use dynamically loaded metrics from registry (not hardcoded lists)
+        predictability_metrics = list(FC_METRICS_PREDICTABILITY.keys())
+        effectiveness_metrics = list(FC_METRICS_EFFECTIVENESS.keys())
+        
         for score_name in names_fc_metric_scores:
             if score_name == "predictability":
-                # Predictability = 1 - mean(rpa, rqa, mia)
-                predictability_metrics = ['rpa', 'rqa', 'mia']
+                # Predictability = mean of individual predictability metrics
+                # (consistent with fc_metrics_scores.py aggregation)
                 values = []
                 for metric in predictability_metrics:
                     if metric in individual_predictions:
                         values.append(float(individual_predictions[metric].iloc[0]['mean']))
 
                 if values:
-                    predictability_score = 1.0 - np.mean(values)
+                    # Use mean (NOT 1 - mean) to match fc_metrics_scores.py
+                    predictability_score = np.mean(values)
                     predictability_lower = max(0.0, predictability_score * 0.8)
                     predictability_upper = min(1.0, predictability_score * 1.2)
 
@@ -1945,8 +1968,7 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
                             dict_res[metric] = individual_predictions[metric]
 
             elif score_name == "effectiveness":
-                # Effectiveness = mean(bds, ljb, runs)
-                effectiveness_metrics = ['bds', 'ljb', 'runs']
+                # Effectiveness = mean of individual effectiveness metrics
                 values = []
                 for metric in effectiveness_metrics:
                     if metric in individual_predictions:
