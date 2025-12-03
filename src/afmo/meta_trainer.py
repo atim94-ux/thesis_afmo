@@ -214,7 +214,8 @@ def train_and_save_meta_model(
     verbose_level = 10 if len(tasks) > 10 else 1
     
     # Execute in parallel with verbose progress output
-    results = Parallel(n_jobs=n_jobs, verbose=verbose_level, batch_size=batch_size)(
+    # Use threading backend to avoid LightGBM/sklearn pickling issues across processes
+    results = Parallel(n_jobs=n_jobs, verbose=verbose_level, batch_size=batch_size, prefer="threads")(
         delayed(_process_series_window)(*task) for task in tasks
     )
     

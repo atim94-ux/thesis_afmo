@@ -1482,8 +1482,14 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
 cl_density_cv.name = "Density"
 
 @register
-def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
+def best_method(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, *, Y: Optional[pd.DataFrame] = None, **kwargs):
     """Determine Best Method based on features of the whole data set."""
+    # Extract Y from kwargs if not provided (when called via get_pred_value)
+    if Y is None:
+        Y = kwargs.get('Y') or kwargs.get('df')
+    if Y is None or (isinstance(Y, pd.DataFrame) and Y.empty):
+        raise ValueError("best_method requires Y (full dataset) to be provided via Y or df parameter")
+    
     Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
     from .helpers import prep_X
     X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -1605,15 +1611,24 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
                 mean_vals, lower_vals, upper_vals = [], [], []
                 for ts in ts_list:
                     entry = ts_dict.get(ts, None)
+                    if entry is None:
+                        continue
                     # Expected shape is {metric_name: DataFrame with 'mean','lower','upper'}
-                    metric_pred = entry.get(m, None) if isinstance(entry, dict) else entry
+                    if isinstance(entry, dict):
+                        metric_pred = entry.get(m, None)
+                    else:
+                        metric_pred = entry
                     pm, pl, pu = _triplet(metric_pred)
-                    mean_vals.append(pm)
-                    lower_vals.append(pl)
-                    upper_vals.append(pu)
-                pm = float(np.nanmean(mean_vals)) if len(mean_vals) else np.nan
-                pl = float(np.nanmean(lower_vals)) if len(lower_vals) else np.nan
-                pu = float(np.nanmean(upper_vals)) if len(upper_vals) else np.nan
+                    if not (np.isnan(pm) and np.isnan(pl) and np.isnan(pu)):
+                        mean_vals.append(pm)
+                        lower_vals.append(pl)
+                        upper_vals.append(pu)
+                
+                # Suppress warnings for empty arrays and handle them properly
+                with np.errstate(invalid='ignore'):
+                    pm = float(np.nanmean(mean_vals)) if len(mean_vals) > 0 else np.nan
+                    pl = float(np.nanmean(lower_vals)) if len(lower_vals) > 0 else np.nan
+                    pu = float(np.nanmean(upper_vals)) if len(upper_vals) > 0 else np.nan
                 pred_summary[e][m] = {SCORE_KEY_MEAN: pm, SCORE_KEY_LOWER: pl, SCORE_KEY_UPPER: pu}
 
         # Evaluate means via absolute deviation; evaluate intervals via coverage (inside = 0 error, outside = 1)
@@ -1639,8 +1654,10 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
                         l, u = u, l
                     interval_misses.append(0.0 if (l <= a[SCORE_KEY_MEAN] <= u) else 1.0)
 
-            mean_err_agg[e] = float(np.nanmean(mean_errs)) if mean_errs else np.inf
-            int_err_agg[e]  = float(np.nanmean(interval_misses)) if interval_misses else np.inf
+            # Suppress warnings for empty arrays
+            with np.errstate(invalid='ignore'):
+                mean_err_agg[e] = float(np.nanmean(mean_errs)) if mean_errs else np.inf
+                int_err_agg[e]  = float(np.nanmean(interval_misses)) if interval_misses else np.inf
 
         # Rank both criteria (lower is better in both), blend 50/50, and pick the best
         rank_mean = pd.Series(mean_err_agg).rank(ascending=True, method="average")
@@ -1697,7 +1714,7 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
     list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
-    print(f"[AUTO] Best method evaluation completed for series '{y.name}'")
+    print(f"[AUTO] Best method evaluation completed for {len(Y_to_pred.columns)} series")
     return out, {}
 best_method.name = "BestMethod"
 
@@ -1964,13 +1981,9 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             return {}
     
     # Process all series in parallel
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(y) for y_name, y in Y_to_pred.items())
+    # Use threading backend to avoid LightGBM pickling issues across processes
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(y) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
-
-    # Don't clean up temporary files immediately - they might be reused in the same session
-    # (e.g., in best_method where the same model is used for multiple series)
-    # The OS will clean up temp files when the process ends
-
     return out, info
 
 

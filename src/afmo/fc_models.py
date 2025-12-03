@@ -88,7 +88,8 @@ def compute_fcmodels(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
     if func is None:
         return {}
     try:
-        list_res = Parallel(n_jobs=-1)(delayed(func)(y=Y[col], steps=steps, **kwargs) for col in Y.columns)
+        # Use threading backend to avoid pickling issues with some models (e.g., LightGBM)
+        list_res = Parallel(n_jobs=-1, prefer="threads")(delayed(func)(y=Y[col], steps=steps, **kwargs) for col in Y.columns)
         return {str(col): res for col, res in zip(Y.columns, list_res)}
     except Exception:
         return {}
