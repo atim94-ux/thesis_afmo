@@ -1,7 +1,7 @@
-"""Subpage: Forecast section (extracted from 02_Forecast_&_Accuracy.py)"""
+"""Subpage: Forecast section"""
 
 def run_forecast_section():
-    import _bootstrap  # ensure src/ is on sys.path if not installed
+    import _bootstrap
     import streamlit as st
     import pandas as pd
     import numpy as np

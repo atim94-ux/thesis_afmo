@@ -7,15 +7,15 @@ class PlotKind(str, Enum):
     FC_EVAL_HIST = "fc_eval/hist"
     PRED_HIST = "pred/hist"
     VIOLIN_PRED = "violin/pred"
+    VIOLIN_PRED_EVAL = "violin/pred_eval"
+    PRED_EVAL_HIST = "pred_eval/hist"
     SCATTER_FEATURES = "scatter/features"
     SCATTER_CLUSTER = "scatter/cluster"
     HIST_CLUSTER = "hist/cluster"
     LINE_FEATURES = "line/timeseries"
-    PRED_EVAL_HIST = "pred_eval/hist"
     BEST_METHOD_DIST = "best_method/dist"
     BEST_METHOD_QUADRANT = "best_method/quadrant"
     ASSOC_HEATMAPS = "heatmap/assoc"
-    VIOLIN_PRED_EVAL = "violin/pred_eval"
 
 Builder = Callable[[dict, Split], Iterable[PlotArtifact]]
 

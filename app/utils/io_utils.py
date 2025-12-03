@@ -1,7 +1,6 @@
 
 """Shim for legacy imports: utils.io_utils
 Provides load_dataframe_multi(...) and to_csv_bytes(...)
-compatible with Streamlit UploadedFile objects as well as file paths.
 """
 from __future__ import annotations
 import io

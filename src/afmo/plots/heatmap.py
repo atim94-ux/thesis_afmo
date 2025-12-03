@@ -48,6 +48,15 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
     import numpy as np
     import matplotlib.patheffects as pe
 
+    from afmo.core.registry import PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+    fc_scores = list(FC_METRICS_SCORES.keys())
+    fc_metric_pred = list(FC_METRICS_PREDICTABILITY.keys())
+    fc_metric_eff = list(FC_METRICS_EFFECTIVENESS)
+    fc_metrics = [fc_scores[0]] + fc_metric_pred + [fc_scores[1]] + fc_metric_eff
+    fc_method = out['config']['model_name']
+
     # Soft caps for heatmap raster size to avoid OOM during PNG render
     MAX_ROWS, MAX_COLS = 400, 300
     # Soft cap for text annotations to avoid thousands of Text artists on huge matrices
@@ -134,7 +143,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         fc_block = (block or {}).get("features_vs_fc_eval") or {}
         if not fc_block:
             return
-        fc_metrics = sorted(fc_block.keys(), key=str)
+        # fc_metrics = sorted(fc_block.keys(), key=str)
         feats = sorted(
             {feat for fc in fc_metrics for feat in (((fc_block.get(fc) or {}).get("features")) or {}).keys()},
             key=str,
@@ -151,7 +160,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — fc_eval vs. features — {split} (ρ)"
+        title = f"{label}: Forecast accuracy vs. features ({fc_method})"
         fig = _mk_fig_slim(M, feats, fc_metrics, title, xlabel="FC metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -164,7 +173,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         feats_known = _known_features(block)
         predictor_keys = [k for k in (pvf or {}).keys()
                           if not str(k).startswith("__") and k not in feats_known]
-        for predictor in sorted(predictor_keys, key=str):
+        for predictor in predictors: # sorted(predictor_keys, key=str)
             feat_map = pvf.get(predictor) or {}
             feats = sorted((feat_map or {}).keys(), key=str)
             pred_metrics = sorted({pm for feat in feats for pm in ((feat_map.get(feat) or {}).keys())}, key=str)
@@ -186,7 +195,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = res.get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label} — pred_vs_features — {predictor} — {fc} (ρ)"
+                title = f"{label}: Forecast accuracy vs. features: {predictor} — {fc} ({fc_method})"
                 fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -196,10 +205,10 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
     def pred_vs_fc(block, label: str):
         pvfc = (block or {}).get("pred_eval_vs_fc_eval") or {}
-        for predictor in sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str):
+        for predictor in predictors: # sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str):
             pm_map = pvfc.get(predictor) or {}
             pred_metrics = sorted((pm_map or {}).keys(), key=str)
-            fc_metrics = sorted({fc for pm in pred_metrics for fc in ((pm_map.get(pm) or {}).keys())}, key=str)
+            #fc_metrics = sorted({fc for pm in pred_metrics for fc in ((pm_map.get(pm) or {}).keys())}, key=str)
             if not pred_metrics or not fc_metrics:
                 continue
             M = np.full((len(pred_metrics), len(fc_metrics)), np.nan, dtype=np.float32)
@@ -211,7 +220,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — pred_vs_fc — {predictor} (ρ)"
+            title = f"{label}: Prediction vs. forecast accuracy — {predictor} ({fc_method})"
             fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -225,8 +234,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         if not pvf:
             return
         feats_known = _known_features(block)
-        predictors = sorted([k for k in (pvf or {}).keys()
-                             if not str(k).startswith("__") and k not in feats_known], key=str)
+        # predictors = sorted([k for k in (pvf or {}).keys()
+        #                      if not str(k).startswith("__") and k not in feats_known], key=str)
         if not predictors:
             return
         feats = sorted({feat for pred in predictors for feat in ((pvf.get(pred) or {}).keys())}, key=str)
@@ -236,12 +245,12 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             for pm in (pm_map or {}).keys()
         }, key=str)
         for pm in pred_metrics_all:
-            fc_metrics = sorted({
-                fc for pred in predictors
-                for feat, pm_map in ((pvf.get(pred) or {}).items())
-                for fc in (((pm_map.get(pm) or {}) or {}).keys())
-                if not str(fc).startswith("__")
-            }, key=str)
+            # fc_metrics = sorted({
+            #     fc for pred in predictors
+            #     for feat, pm_map in ((pvf.get(pred) or {}).items())
+            #     for fc in (((pm_map.get(pm) or {}) or {}).keys())
+            #     if not str(fc).startswith("__")
+            # }, key=str)
             if not feats or not predictors or not fc_metrics:
                 continue
             for fc in fc_metrics:
@@ -255,7 +264,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = (res_map.get(fc) or {}).get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label} — predictor_vs_features — {pm} - {fc} (ρ̄ )"
+                title = f"{label}: Estimator vs. features — {pm} - {fc} ({fc_method})"
                 fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -267,16 +276,16 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         pvfc = (block or {}).get("pred_eval_vs_fc_eval") or {}
         if not pvfc:
             return
-        predictors = sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str)
+        #predictors = sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str)
         pred_metrics_all = sorted({
             pm for pred in predictors
             for pm in ((pvfc.get(pred) or {}).keys())
         }, key=str)
         for pm in pred_metrics_all:
-            fc_metrics = sorted({
-                fc for pred in predictors
-                for fc in (((pvfc.get(pred) or {}).get(pm) or {}).keys())
-            }, key=str)
+            # fc_metrics = sorted({
+            #     fc for pred in predictors
+            #     for fc in (((pvfc.get(pred) or {}).get(pm) or {}).keys())
+            # }, key=str)
             if not predictors or not fc_metrics:
                 continue
             M = np.full((len(fc_metrics), len(predictors)), np.nan, dtype=np.float32)
@@ -289,7 +298,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — predictor_vs_fc_eval — {pm} (ρ)"
+            title = f"{label}: Estimator vs. forecast accuracy — {pm} ({fc_method})"
             fig = _mk_fig_slim(M, fc_metrics, predictors, title, xlabel="Predictor", ylabel="FC metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -305,7 +314,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         feats_known = _known_features(block)
         predictor_keys = [k for k in (pvf or {}).keys()
                           if not str(k).startswith("__") and k not in feats_known]
-        for predictor in sorted(predictor_keys, key=str):
+        for predictor in predictors: # sorted(predictor_keys, key=str):
             feat_map = pvf.get(predictor) or {}
             feats = sorted((feat_map or {}).keys(), key=str)
             pred_metrics = sorted({pm for feat in feats for pm in ((feat_map.get(feat) or {}).keys())}, key=str)
@@ -320,7 +329,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — pred_vs_features (agg FC) — {predictor} (ρ)"
+            title = f"{label}: Estimation accuracy vs. features — {predictor} ({fc_method})"
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -341,11 +350,11 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             for pm in ((pvf.get(feat) or {}).keys())
             if "__agg_pred__" in ((pvf.get(feat) or {}).get(pm) or {})
         }, key=str)
-        fc_metrics = sorted({
-            fc for feat in feats
-            for pm in pred_metrics
-            for fc in ((((pvf.get(feat) or {}).get(pm) or {}).get("__agg_pred__") or {}).keys())
-        }, key=str)
+        # fc_metrics = sorted({
+        #     fc for feat in feats
+        #     for pm in pred_metrics
+        #     for fc in ((((pvf.get(feat) or {}).get(pm) or {}).get("__agg_pred__") or {}).keys())
+        # }, key=str)
         for fc in fc_metrics:
             M = np.full((len(feats), len(pred_metrics)), np.nan, dtype=np.float32)
             P = np.full_like(M, np.nan, dtype=np.float32)
@@ -357,7 +366,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label} — features_vs_pred_eval (agg Predictors) — {fc} (ρ)"
+            title = f"{label}: Features vs estimation accuracy — {fc} ({fc_method})"
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -390,7 +399,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — features_vs_pred_eval (agg FC+Predictors) — {split} (ρ)"
+        title = f"{label}: Features vs. estimation accuracy ({fc_method})"
         fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -416,7 +425,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label} — pred_eval_vs_fc_eval (agg Predictors) — {split} (ρ)"
+        title = f"{label}: estimation accuracy vs. forecast accuracy ({fc_method})"
         fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -431,7 +440,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             return
 
         feats_known = _known_features(block)
-        predictors = sorted([k for k in pvf.keys() if not str(k).startswith("__") and k not in feats_known], key=str)
+        # predictors = sorted([k for k in pvf.keys() if not str(k).startswith("__") and k not in feats_known], key=str)
         if not predictors:
             return
 
@@ -462,7 +471,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
 
-            title = f"{label} — predictor_vs_features (agg FC) — {pm} (ρ)"
+            title = f"{label}: Estimator vs. features — {pm} ({fc_method})"
             fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -527,8 +536,11 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
         return []
 
     # Collect predictors and pred_metrics
-    predictors = sorted(pred_eval.keys())
-    pred_metrics = sorted({pm for p in predictors for pm in (pred_eval.get(p) or {}).keys()})
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+    #predictors = list(pred_eval.keys())
+    pred_metrics = list({pm for p in predictors for pm in (pred_eval.get(p) or {}).keys()})
 
     figures = []
     for pm in pred_metrics:
@@ -605,9 +617,12 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
                 continue
             ax.plot([i - 0.22, i + 0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
 
-        ax.set_title(f"{pm}")
+        ax.set_title(f"{pm} ({dict_res['config']['model_name']})")
         ax.set_xlabel("Predictor")
         ax.set_ylabel("Value")
+        for label in ax.get_xticklabels():
+            label.set_rotation(45)
+            label.set_ha("right")
         ax.grid(False)
         try:
             import seaborn as sns  # type: ignore
@@ -641,7 +656,10 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
         return []
 
     # Collect predictors, pred_metrics, and fc_metrics
-    predictors = sorted(pred_eval.keys())
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+    # predictors = sorted(pred_eval.keys())
     pred_metrics = sorted({pm for p in predictors for pm in (pred_eval.get(p) or {}).keys()})
     fc_metrics = sorted({fc for p in predictors for pm, d1 in ((pred_eval.get(p) or {}).items()) for fc in (d1 or {}).keys()})
 
@@ -697,9 +715,12 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
                 if not (y == y):  # NaN
                     continue
                 ax.plot([i-0.22, i+0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
-            ax.set_title(f"{pm} × {fc}")
+            ax.set_title(f"{pm} × {fc} ({dict_res['config']['model_name']})")
             ax.set_xlabel("Predictor")
             ax.set_ylabel("Value")
+            for label in ax.get_xticklabels():
+                label.set_rotation(45)
+                label.set_ha("right")
             ax.grid(False)
             try:
                 import seaborn as sns  # type: ignore
@@ -722,7 +743,13 @@ def _collect_pred_long(out: dict, split: Split) -> pd.DataFrame:
     if not isinstance(pred, dict) or not pred:
         return pd.DataFrame(columns=["predictor","fc_metric","stat","value"])
 
-    for predictor, ts_map in pred.items():
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+
+    for predictor in predictors:
+        ts_map = pred[predictor]
+    #for predictor, ts_map in pred.items():
         if not isinstance(ts_map, dict):
             continue
         for ts_key, obj in ts_map.items():
@@ -812,8 +839,12 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
             else:
                 # Fallback: draw three adjacent violins per predictor with matplotlib (grouped positions + legend)
                 # Build data per predictor and stat, then place at grouped positions with small offsets
-                preds = list(df_fc["predictor"].cat.categories if hasattr(df_fc["predictor"], "cat")
-                            else sorted(df_fc["predictor"].unique(), key=str))
+                from afmo.core.registry import PREDICTORS
+                predictors = list(PREDICTORS.keys())
+                predictors.remove('best_method')
+                preds = predictors
+                # preds = list(df_fc["predictor"].cat.categories if hasattr(df_fc["predictor"], "cat")
+                #             else sorted(df_fc["predictor"].unique(), key=str))
                 stat_order = ["mean", "lower", "upper"]
 
                 # Group centers: one center per predictor
@@ -883,7 +914,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 ax.yaxis.set_major_locator(mticker.AutoLocator())
                 ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
 
-            ax.set_title(f"{fc}")
+            ax.set_title(f"{fc} ({out['config']['model_name']})")
             ax.set_xlabel("Predictor")
             ax.set_ylabel("Predicted score")
 

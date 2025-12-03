@@ -1,7 +1,6 @@
 
-"""Subpage: Evaluation section (reconstructed clean version)."""
+"""Subpage: Evaluation section."""
 import os
-
 
 def run_evaluation_section():
     import streamlit as st
@@ -260,22 +259,22 @@ def run_evaluation_section():
                 # Show train button
                 if st.button("Train Meta-Model", key="btn_train_meta", disabled=False):
                     from afmo.meta_trainer import train_and_save_meta_model
-                    
+
                     # Create progress UI elements
                     progress_bar = st.progress(0)
                     status_text = st.empty()
-                    
+
                     # Use the first model as reference for model family
                     if sel_models:
                         model = sel_models[0]
                         h, series_name = _parse_model_key(model)
-                        
+
                         # Progress callback for UI updates
                         def update_progress(current, total, message):
                             progress = current / total if total > 0 else 0
                             progress_bar.progress(progress)
                             status_text.text(f"⏳ {message} ({int(progress*100)}%)")
-                        
+
                         status_text.text("🚀 Starting meta-model training...")
 
                         # Train the meta-model using entire dataset
@@ -340,7 +339,7 @@ def run_evaluation_section():
         if st.button("Perform BestMethod", key="btn_best", disabled=False):
             for model in sel_models:
                 h, series_name = _parse_model_key(model)
-                y = data[series_name].iloc[:-int(h)]
+                y = data[series_name]#.iloc[:-int(h)]
                 dict_res, _ = get_pred_value(
                     name='best_method',
                     Y=data,

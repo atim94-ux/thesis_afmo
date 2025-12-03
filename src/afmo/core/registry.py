@@ -1,17 +1,4 @@
-"""Tiny plugin registries used by the GUI and the core library.
-
-The **goal** is long‑term extensibility **without touching the GUI**:
-new models, evaluators, time‑series features, or error metrics can be
-added by simply importing a module that registers itself via a decorator.
-
-This file deliberately stays dependency‑free and extremely small so it is
-safe to import very early (e.g., from ``__init__`` or the Streamlit app).
-
-Each registry is a dict: ``name -> callable/class``.  Names default to
-``obj.name`` if present, otherwise the class/function name.
-
-All registries are public so advanced users can list or introspect them.
-"""
+"""Tiny plugin registries used by the GUI and the core library."""
 from __future__ import annotations
 from typing import Dict, Any, Callable
 

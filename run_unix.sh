@@ -17,7 +17,6 @@ python -m pip install -e .[ui]
 
 python - <<'PY'
 import pmdarima, numpy
-print("OK", pmdarima.__version__, numpy.__version__)
 PY
 
 exec streamlit run app/AFMo.py

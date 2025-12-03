@@ -267,8 +267,6 @@ def SARIMA(y: pd.Series,
     if seasonal_order[-1] <= 1:
         return ARIMA(y, steps, order, enforce_stationarity)
     
-    import numpy as np
-    import pandas as pd
     from statsmodels.tsa.statespace.sarimax import SARIMAX as sm_SARIMAX
     model = sm_SARIMAX(
         y,
@@ -353,19 +351,18 @@ def ETS(y: pd.Series,
     res = model.fit()
 
     # In-sample fitted values and residuals (used for bootstrap CIs)
-    y_hat_in = res.fittedvalues                 # same (trimmed) index as y after model init
-    y_align  = y.loc[y_hat_in.index]            # align to fitted index
-    resid    = (y_align - y_hat_in).dropna()    # residuals for bootstrap
-
+    y_hat_in = res.fittedvalues
+    y_align  = y.loc[y_hat_in.index]
+    resid    = (y_align - y_hat_in).dropna()
     # Out-of-sample point forecast
-    mean_fc = res.forecast(h)                   # future index (h steps)
+    mean_fc = res.forecast(h)
 
     # 95% CIs via residual bootstrap (fallback: normal approx if too few residuals)
     if len(resid) >= 5 and h > 0:
-        M   = 1000                              # number of bootstrap paths
-        rng = np.random.default_rng(42)         # reproducible randomness
-        E   = rng.choice(resid.values, size=(M, h), replace=True)  # additive errors
-        S   = mean_fc.values[np.newaxis, :] + E                     # simulate paths
+        M   = 1000
+        rng = np.random.default_rng(42)
+        E   = rng.choice(resid.values, size=(M, h), replace=True)
+        S   = mean_fc.values[np.newaxis, :] + E
         lower_fc = np.quantile(S, 0.025, axis=0)
         upper_fc = np.quantile(S, 0.975, axis=0)
     else:
@@ -461,16 +458,6 @@ def LightGBM(Y: pd.DataFrame,
     steps = int(steps)
 
     X_all = prep_X(Y)[3]
-    # if isinstance(prep_out, (list, tuple)):
-    #     # old: (X_raw, X_reduced, pca_pipe, X_scaled)
-    #     # new: (X_raw, X_reduced, pca_pipe, X_scaled, meta)
-    #     if len(prep_out) < 4:
-    #         raise ValueError("prep_X(Y) must return at least 4 values.")
-    #     X_all = prep_out[0]
-    # else:
-    #     # very defensive: if someone returns just the feature DF
-    #     X_all = prep_out
-    # # -------------------------------------------------------------------------------
 
     if not isinstance(X_all, pd.DataFrame):
         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
