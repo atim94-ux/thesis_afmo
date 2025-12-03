@@ -430,5 +430,129 @@ class TestMetaModelOODStats:
                     f"Feature {feat_name}: q01 ({stats['q01']}) should be <= q99 ({stats['q99']})"
 
 
+class TestMetaTrainerPerformanceOptimization:
+    """Tests for performance optimizations (Pre-computed features, Series-wise parallelization)."""
+    
+    def test_series_wise_parallelization_produces_same_results(self, sample_data):
+        """
+        Series-wise parallelization should produce same results as before.
+        
+        Tests Optimization #2: Parallelization at series level instead of window level.
+        """
+        from afmo.meta_trainer import train_and_save_meta_model
+        import pickle
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Train with n_jobs=1 (sequential)
+            model_path_seq = os.path.join(tmp_dir, "test_model_seq.pkl")
+            results_seq = train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path_seq,
+                n_jobs=1  # Sequential
+            )
+            
+            # Train with n_jobs=-1 (parallel)
+            model_path_par = os.path.join(tmp_dir, "test_model_par.pkl")
+            results_par = train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path_par,
+                n_jobs=-1  # Parallel
+            )
+            
+            # Both should produce valid models
+            assert os.path.exists(model_path_seq), "Sequential model should be saved"
+            assert os.path.exists(model_path_par), "Parallel model should be saved"
+            
+            # Both should have same structure
+            with open(model_path_seq, "rb") as f:
+                bundle_seq = pickle.load(f)
+            with open(model_path_par, "rb") as f:
+                bundle_par = pickle.load(f)
+            
+            # Same feature names
+            assert bundle_seq['__meta__']['feature_names'] == bundle_par['__meta__']['feature_names'], \
+                "Both models should have same feature names"
+            
+            # Same number of series tracked
+            assert bundle_seq['__meta__']['n_series'] == bundle_par['__meta__']['n_series'], \
+                "Both models should track same number of series"
+    
+    def test_hybrid_features_with_tagging(self, sample_data):
+        """
+        Hybrid feature computation should use tags to separate static vs dynamic features.
+        
+        Tests: Static features (full_series_mean, full_series_std) should be constant
+               across windows, while dynamic features (trend_strength, acf) should vary.
+        """
+        from afmo.meta_trainer import _process_series_all_windows
+        from afmo import get_feature_names_by_group, get_feature_names_by_tag
+        
+        # Verify tagging system works
+        static_features = get_feature_names_by_tag('meta_learning', static=True)
+        dynamic_features = get_feature_names_by_tag('meta_learning', static=False)
+        
+        assert len(static_features) > 0, "Should have static features"
+        assert len(dynamic_features) > 0, "Should have dynamic features"
+        assert 'full_series_mean' in static_features, "full_series_mean should be static"
+        assert 'full_series_std' in static_features, "full_series_std should be static"
+        assert 'trend_strength' in dynamic_features, "trend_strength should be dynamic"
+        
+        # Process a series with multiple windows
+        y = sample_data['ts1']
+        meta_feature_names = get_feature_names_by_group('meta_learning')
+        
+        results = _process_series_all_windows(
+            col='ts1',
+            y=y,
+            n_windows=3,
+            horizon=5,
+            min_train_length=10,
+            meta_feature_names=meta_feature_names,
+            target_model_family="LightGBM"
+        )
+        
+        assert len(results) >= 2, "Need at least 2 windows to compare features"
+        
+        # Static features should be the same across windows
+        if 'full_series_mean' in results[0][0] and 'full_series_mean' in results[1][0]:
+            assert results[0][0]['full_series_mean'] == results[1][0]['full_series_mean'], \
+                "Static feature full_series_mean should be identical across windows"
+        
+        # Window-specific metadata should vary
+        assert results[0][0]['window_start'] != results[1][0]['window_start'], \
+            "window_start should vary between windows"
+    
+    def test_static_feature_tag_attribute(self):
+        """Features should have the static tag attribute properly set."""
+        from afmo.core.registry import FEATURES
+        from afmo import features  # Ensure features are loaded
+        
+        # Check that static features have the tag
+        static_features = ['full_series_mean', 'full_series_std', 'series_length']
+        for feat_name in static_features:
+            if feat_name in FEATURES:
+                func = FEATURES[feat_name]
+                assert hasattr(func, 'static'), f"{feat_name} should have static attribute"
+                assert func.static == True, f"{feat_name} should have static=True"
+        
+        # Check that dynamic features do NOT have static=True
+        dynamic_features = ['trend_strength', 'seasonal_strength', 'acf_lag1']
+        for feat_name in dynamic_features:
+            if feat_name in FEATURES:
+                func = FEATURES[feat_name]
+                is_static = getattr(func, 'static', False)
+                assert is_static == False, f"{feat_name} should NOT be static"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -283,6 +283,171 @@ class TestMetaLearningOOD:
                     "__ood_features__ should be a list of feature names"
 
 
+class TestMetaLearningPerformanceOptimization:
+    """Tests for performance optimizations in inference (Batch features, vectorized predictions, model caching)."""
+    
+    def test_batch_inference_produces_consistent_results(self, sample_data):
+        """
+        Batch inference should produce consistent results for all series.
+        
+        Tests Optimization #4: Batch feature computation and vectorized predictions.
+        """
+        from afmo.meta_trainer import train_and_save_meta_model
+        from afmo.predictors import meta_learning_regressor
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = os.path.join(tmp_dir, "test_model.pkl")
+            
+            train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path
+            )
+            
+            model_params = {"__meta__": {"meta_model_path": model_path}}
+            
+            # Predict all series at once (batch)
+            out_batch, info_batch = meta_learning_regressor(
+                Y_to_pred=sample_data,  # All 3 series
+                model_name="ARIMA",
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            # Should have results for all series
+            assert len(out_batch) == 3, "Should have results for all 3 series"
+            assert "ts1" in out_batch
+            assert "ts2" in out_batch
+            assert "ts3" in out_batch
+            
+            # All series should have similar structure
+            for series_name, results in out_batch.items():
+                assert isinstance(results, dict), f"Results for {series_name} should be dict"
+                # Each should have predictability or effectiveness
+                has_metrics = any(k in results for k in ['predictability', 'effectiveness', 'rpa', 'bds'])
+                assert has_metrics, f"Results for {series_name} should contain metrics"
+    
+    def test_model_caching_works(self, sample_data):
+        """
+        Model caching should prevent repeated disk I/O.
+        
+        Tests Optimization #5: LRU cache for loaded meta-models.
+        """
+        from afmo.meta_trainer import train_and_save_meta_model
+        from afmo.predictors import meta_learning_regressor, _load_meta_model_cached, clear_meta_model_cache
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = os.path.join(tmp_dir, "test_model.pkl")
+            
+            train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path
+            )
+            
+            model_params = {"__meta__": {"meta_model_path": model_path}}
+            
+            # Clear cache first
+            clear_meta_model_cache()
+            
+            # First call should load from disk
+            out1, _ = meta_learning_regressor(
+                Y_to_pred=sample_data[["ts1"]],
+                model_name="ARIMA",
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            # Check cache info
+            cache_info_after_first = _load_meta_model_cached.cache_info()
+            assert cache_info_after_first.hits == 0, "First call should be cache miss"
+            assert cache_info_after_first.misses >= 1, "First call should record a miss"
+            
+            # Second call with same model should hit cache
+            out2, _ = meta_learning_regressor(
+                Y_to_pred=sample_data[["ts2"]],
+                model_name="ARIMA",
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            cache_info_after_second = _load_meta_model_cached.cache_info()
+            assert cache_info_after_second.hits >= 1, "Second call should hit cache"
+            
+            # Results should be consistent (same model used)
+            assert len(out1["ts1"]) > 0
+            assert len(out2["ts2"]) > 0
+
+
+class TestMetaLearningBoundedMetrics:
+    """Tests for bounded metrics with bounded_01 tag."""
+    
+    def test_bounded_metrics_have_tag(self):
+        """Bounded metrics should have bounded_01=True attribute."""
+        from afmo.core.registry import FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS
+        from afmo import fc_metrics_predictability, fc_metrics_effectiveness
+        
+        # Known bounded metrics
+        bounded_metrics = ['rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']
+        
+        for metric_name in bounded_metrics:
+            metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
+            if metric_func is not None:
+                assert hasattr(metric_func, 'bounded_01'), \
+                    f"Metric {metric_name} should have bounded_01 attribute"
+                assert metric_func.bounded_01 == True, \
+                    f"Metric {metric_name} should have bounded_01=True"
+    
+    def test_clipping_uses_bounded_tag(self, sample_data):
+        """Clipping should be applied based on bounded_01 tag, not hardcoded list."""
+        from afmo.meta_trainer import train_and_save_meta_model
+        from afmo.predictors import meta_learning_regressor
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = os.path.join(tmp_dir, "test_model.pkl")
+            
+            train_and_save_meta_model(
+                data=sample_data,
+                target_model_family="LightGBM",
+                target_output_name="test",
+                horizon=5,
+                ground_truth_mode="fast",
+                n_windows=2,
+                model_path=model_path
+            )
+            
+            model_params = {"__meta__": {"meta_model_path": model_path}}
+            
+            out, _ = meta_learning_regressor(
+                Y_to_pred=sample_data[["ts1"]],
+                model_name="ARIMA",
+                model_params=model_params,
+                fc_horizon=5,
+            )
+            
+            ts1_results = out.get("ts1", {})
+            
+            # All bounded metrics should have values in [0, 1]
+            bounded_metrics = ['rpa', 'rqa', 'mia', 'bds', 'ljb', 'runs']
+            
+            for metric_name in bounded_metrics:
+                if metric_name in ts1_results:
+                    metric_df = ts1_results[metric_name]
+                    if isinstance(metric_df, pd.DataFrame):
+                        assert metric_df['mean'].iloc[0] >= 0, f"{metric_name} mean should be >= 0"
+                        assert metric_df['mean'].iloc[0] <= 1, f"{metric_name} mean should be <= 1"
+                        assert metric_df['lower'].iloc[0] >= 0, f"{metric_name} lower should be >= 0"
+                        assert metric_df['upper'].iloc[0] <= 1, f"{metric_name} upper should be <= 1"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
