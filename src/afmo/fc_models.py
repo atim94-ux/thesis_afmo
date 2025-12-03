@@ -260,8 +260,8 @@ def ARIMA(y: pd.Series,
 @register
 def SARIMA(y: pd.Series,
            steps,
-           order,
-           seasonal_order,
+           order=(1, 1, 1),
+           seasonal_order=(1, 1, 1, 12),
            enforce_stationarity=True) -> dict:
 
     # if m=1, use ARIMA without Seasonality
