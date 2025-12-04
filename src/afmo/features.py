@@ -1131,3 +1131,63 @@ spikiness.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("Smooth" if v < 0.05 else "Moderately spiky" if v < 0.1 else "Very spiky")
 )
+
+# Linearity (R² of linear trend) - Quick Win from scientific research
+@register
+def linearity(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """R² of linear regression - measures how linear the trend is.
+    
+    Higher values indicate the series follows a straight-line trend.
+    Complements trend_strength by describing the SHAPE of the trend
+    (linear vs. curved) rather than just its strength.
+    """
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        slope, intercept, r_value, p_value, std_err = linregress(np.arange(len(s)), s.values)
+        return float(r_value ** 2)
+    except Exception:
+        return None
+
+linearity.name = "Linearity"
+linearity.note = "R² of linear regression; 0 = no linear trend, 1 = perfectly linear."
+linearity.group = 'meta_learning'
+linearity.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("No linear trend" if v < 0.1 else "Weak linear trend" if v < 0.4 else 
+     "Moderate linear trend" if v < 0.7 else "Strong linear trend")
+)
+
+# Crossing Points (median crossings) - Quick Win from scientific research
+@register
+def crossing_points(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Fraction of times the series crosses its median.
+    
+    Measures oscillatory behavior / mean-reversion tendency.
+    - High value: frequent oscillation around median (stationary-like)
+    - Low value: persistent deviation (trending or mean-shifting)
+    
+    Complements autocorrelation features by capturing return-to-center behavior.
+    """
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        median = s.median()
+        above_median = (s > median).astype(int)
+        # Count sign changes (crossings)
+        crossings = above_median.diff().abs().sum() / 2
+        # Normalize by possible crossings
+        return float(crossings / (len(s) - 1))
+    except Exception:
+        return None
+
+crossing_points.name = "Crossing Points"
+crossing_points.note = "Fraction of median crossings; 0 = never crosses, 0.5 = oscillates frequently."
+crossing_points.group = 'meta_learning'
+crossing_points.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Very persistent" if v < 0.1 else "Persistent" if v < 0.3 else 
+     "Moderate oscillation" if v < 0.5 else "High oscillation")
+)
