@@ -1856,6 +1856,10 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     if not final_model_path:
         return {col: {} for col in Y_to_pred.columns}, {"error": "No meta-model path was provided and auto-training not possible (no dataset available)."}
 
+    # Log inference mode (pre-trained model found, no training needed)
+    n_series = len(Y_to_pred.columns) if Y_to_pred is not None else 0
+    print(f"[META-LEARNING] Using pre-trained model for inference on {n_series} series...")
+
     # OPTIMIZED: Use LRU-cached model loading to avoid repeated disk I/O
     try:
         models = _load_meta_model_cached(str(final_model_path))

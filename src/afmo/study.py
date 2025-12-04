@@ -29,6 +29,17 @@ def timed(label: str):
     dt = time.perf_counter() - t0
     print(f"[timing] {label}: {dt:.3f}s")
 
+def _log_progress(phase: str, current: int, total: int, extra: str = ""):
+    """Print a progress line for long-running operations."""
+    pct = int(100 * current / total) if total > 0 else 0
+    bar_len = 20
+    filled = int(bar_len * current / total) if total > 0 else 0
+    bar = "█" * filled + "░" * (bar_len - filled)
+    suffix = f" | {extra}" if extra else ""
+    print(f"\r[{phase}] {bar} {current}/{total} ({pct}%){suffix}", end="", flush=True)
+    if current >= total:
+        print()  # newline when complete
+
 # explicit registry imports with aliases to avoid name shadowing
 from afmo.core.registry import (
     FEATURES as REG_FEATURES,
@@ -174,28 +185,46 @@ def make_predictions(df_split: pd.DataFrame,
                      PREDICTORS: Dict[str, Any],
                      dict_df_cluster_train,
                      exclude: Optional[Set[str]] = None,
-                     split_name: str = 'undefined'):
+                     split_name: str = 'undefined',
+                     meta_model_path: Optional[str] = None):
     """
     Produce predictions and return:
       pred = {predictor_name: {ts_key: pred_obj}}
     Also return the payload_path for optional cleanup and an optional dict of nearest_ts per series.
+    
+    Parameters
+    ----------
+    meta_model_path : str, optional
+        Path to pre-trained meta-learning model. If provided, meta_learning_regressor
+        will use this model for inference instead of auto-training.
     """
     ex = set(map(str, (exclude or set())))
     ex_lower = {e.lower() for e in ex}
     predictors_to_run = [name for name in PREDICTORS.keys()
                          if name.lower() != "best_method" and name.lower() not in ex_lower]
 
+    n_predictors = len(predictors_to_run)
+    n_series = len(df_split.columns)
+    print(f"\n[PREDS {split_name}] Running {n_predictors} predictors on {n_series} series...")
+    
     pred: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dict_nearest_ts: Dict[str, Dict] = {}
     dict_info_all: Dict[str, Dict] = {}
 
-    for predictor_name in predictors_to_run:
+    for pred_idx, predictor_name in enumerate(predictors_to_run, 1):
+        _log_progress(f"PREDS {split_name}", pred_idx, n_predictors, predictor_name)
         with timed(f"{split_name}: {predictor_name}: preds"):
             if split_name == "val" or predictor_name not in dict_df_cluster_train.keys():
                 df_cluster_train = None
             else:
                 df_cluster_train = dict_df_cluster_train[predictor_name]
             payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, meta=meta, X_train=X_train, X_target=X_target, fc_train=fc, df_cluster_train=df_cluster_train)
+            
+            # Build __meta__ dict with optional meta_model_path for meta_learning_regressor
+            meta_dict = {"_simcv_payload_path": payload_path}
+            if meta_model_path:
+                meta_dict["meta_model_path"] = meta_model_path
+            
             per_ts, dict_info = get_pred_values(
                         name=predictor_name,
                         df=df_train,
@@ -204,7 +233,7 @@ def make_predictions(df_split: pd.DataFrame,
                         model_name=model_name,
                         model_params={
                             "__user__": dict(model_params),
-                            "__meta__": {"_simcv_payload_path": payload_path},
+                            "__meta__": meta_dict,
                         },
                         fc_horizon=fc_horizon,
                         Y_train=df_train,
@@ -1400,6 +1429,37 @@ def run_experiment_split(df: pd.DataFrame,
                 "X_target": X_target,
                 "X_sel": X_sel,
             }
+    
+    # Train meta-learning model on TRAIN split (to avoid data leakage)
+    if split_name == "train":
+        with timed(f"{split_name}: meta_learning_train"):
+            from afmo.meta_trainer import train_and_save_meta_model
+            
+            # Create a temporary file for the model
+            with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp:
+                meta_model_path = tmp.name
+            
+            n_split_series = len(df_split.columns)
+            print(f"\n[META-LEARNING] Training on TRAIN split ({n_split_series} series)...")
+            training_results = train_and_save_meta_model(
+                data=df_split,
+                target_model_family=model_name,
+                target_output_name="meta_model",
+                horizon=fc_horizon,
+                ground_truth_mode="fast",
+                n_windows=5,
+                model_path=meta_model_path,
+                n_jobs=-1
+            )
+            
+            # Store the model path for VAL/TEST splits
+            if training_results.get('model_path'):
+                out["meta_model_path"] = training_results['model_path']
+                print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
+            else:
+                print(f"[META-LEARNING] Warning: Training failed, no model saved")
+                out["meta_model_path"] = None
+    
     if split_name != "train":
         with timed(f"{split_name}: preds"):
             if split_name == 'val':
@@ -1422,7 +1482,8 @@ def run_experiment_split(df: pd.DataFrame,
                 PREDICTORS=PREDICTORS,
                 exclude=exclude_predictors,
                 split_name=split_name,
-                dict_df_cluster_train=dict_df_cluster_train
+                dict_df_cluster_train=dict_df_cluster_train,
+                meta_model_path=out.get("meta_model_path")  # Pass pre-trained model from TRAIN
             )
             if split_name == "val":
                 for predictor in list(dict_info.keys()):
@@ -1529,6 +1590,17 @@ def run_experiment(df: pd.DataFrame,
 
     splits = make_splits(df, n=n, fc_horizon=fc_horizon, freq=freq)
 
+    n_series = len(df.columns)
+    n_predictors = len([p for p in PREDICTORS.keys() if p.lower() != "best_method" and p.lower() not in {e.lower() for e in (exclude_predictors or set())}])
+    
+    print("=" * 60)
+    print(f"[EVAL STUDY] Starting evaluation study")
+    print(f"[EVAL STUDY] Series: {n_series} | Horizon: {fc_horizon} | Model: {model_name}")
+    print(f"[EVAL STUDY] Predictors: {n_predictors} | Splits: {list(splits.keys())}")
+    print("=" * 60)
+    
+    experiment_start = time.perf_counter()
+
     out: Dict[str, Any] = {
         "config": {
             "freq": freq,
@@ -1543,6 +1615,11 @@ def run_experiment(df: pd.DataFrame,
 
     # for train, val and test
     for count_split, (split_name, df_split) in enumerate(splits.items()):
+        split_start = time.perf_counter()
+        n_split_series = len(df_split.columns)
+        print(f"\n{'='*60}")
+        print(f"[SPLIT {count_split+1}/3] Processing '{split_name}' split ({n_split_series} series)")
+        print(f"{'='*60}")
         with timed(f"{split_name}: fc"):
             fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)
         with timed(f"{split_name}: fc_eval"):
@@ -1567,6 +1644,36 @@ def run_experiment(df: pd.DataFrame,
                 "X_target": X_target,
                 "X_sel": X_sel,
             }
+        
+        # Train meta-learning model on TRAIN split (to avoid data leakage)
+        if split_name == "train":
+            with timed(f"{split_name}: meta_learning_train"):
+                from afmo.meta_trainer import train_and_save_meta_model
+                
+                # Create a temporary file for the model
+                with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp:
+                    meta_model_path = tmp.name
+                
+                print(f"\n[META-LEARNING] Training on TRAIN split ({n_split_series} series)...")
+                training_results = train_and_save_meta_model(
+                    data=df_split,
+                    target_model_family=model_name,
+                    target_output_name="meta_model",
+                    horizon=fc_horizon,
+                    ground_truth_mode="fast",
+                    n_windows=5,
+                    model_path=meta_model_path,
+                    n_jobs=-1
+                )
+                
+                # Store the model path for VAL/TEST splits
+                if training_results.get('model_path'):
+                    out["meta_model_path"] = training_results['model_path']
+                    print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
+                else:
+                    print(f"[META-LEARNING] Warning: Training failed, no model saved")
+                    out["meta_model_path"] = None
+        
         # for val and test only
         if split_name != "train":
             with timed(f"{split_name}: preds"):
@@ -1590,7 +1697,8 @@ def run_experiment(df: pd.DataFrame,
                     PREDICTORS=PREDICTORS,
                     exclude=exclude_predictors,
                     split_name=split_name,
-                    dict_df_cluster_train=dict_df_cluster_train
+                    dict_df_cluster_train=dict_df_cluster_train,
+                    meta_model_path=out.get("meta_model_path")  # Pass pre-trained model from TRAIN
                 )
                 if split_name == "val":
                     out["splits"]["train"]["df_cluster_train"] = {}
@@ -1631,6 +1739,15 @@ def run_experiment(df: pd.DataFrame,
                     os.remove(payload_path)
                 except OSError:
                     pass
+        
+        # Split summary
+        split_elapsed = time.perf_counter() - split_start
+        print(f"\n[SPLIT '{split_name}'] Completed in {split_elapsed:.1f}s")
+
+    # Post-processing phase
+    print(f"\n{'='*60}")
+    print(f"[POST] Computing test-validation nearest series and evaluations...")
+    print(f"{'='*60}")
 
     # nearest validation series for each test series
     from afmo.helpers import find_nearest_series_euclidean
@@ -1667,5 +1784,21 @@ def run_experiment(df: pd.DataFrame,
         )
         
     out["splits"]["test"]["rank_deviation"] = rank_dev
+
+    # Final summary
+    total_elapsed = time.perf_counter() - experiment_start
+    print(f"\n{'='*60}")
+    print(f"[EVAL STUDY] ✅ Completed in {total_elapsed:.1f}s")
+    print(f"[EVAL STUDY] Processed {n_series} series across 3 splits")
+    
+    # Show best method distribution
+    if "best_method" in out["splits"].get("test", {}):
+        from collections import Counter
+        bm_dist = Counter(out["splits"]["test"]["best_method"].values())
+        print(f"[EVAL STUDY] Best method distribution (test):")
+        for method, count in bm_dist.most_common():
+            pct = 100 * count / sum(bm_dist.values())
+            print(f"[EVAL STUDY]   {method}: {count} ({pct:.1f}%)")
+    print(f"{'='*60}\n")
 
     return out

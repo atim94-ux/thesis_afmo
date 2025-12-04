@@ -82,14 +82,37 @@ def get_fc_result(y: pd.Series, name, steps, **kwargs) -> dict:
         return {}
     
 from joblib import Parallel, delayed
+
+def _log_fc_progress(current: int, total: int, model_name: str):
+    """Print a progress line for forecasting."""
+    pct = int(100 * current / total) if total > 0 else 0
+    bar_len = 20
+    filled = int(bar_len * current / total) if total > 0 else 0
+    bar = "█" * filled + "░" * (bar_len - filled)
+    print(f"\r[FC {model_name}] {bar} {current}/{total} ({pct}%)", end="", flush=True)
+    if current >= total:
+        print()  # newline when complete
     
 def compute_fcmodels(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
     func = FC_MODELS.get(name)
     if func is None:
         return {}
     try:
-        # Use threading backend to avoid pickling issues with some models (e.g., LightGBM)
-        list_res = Parallel(n_jobs=-1, prefer="threads")(delayed(func)(y=Y[col], steps=steps, **kwargs) for col in Y.columns)
+        n_series = len(Y.columns)
+        print(f"[FC {name}] Starting forecast for {n_series} series...")
+
+        completed = [0]  # mutable counter for thread-safe increment
+        
+        def _process_with_progress(col):
+            result = func(y=Y[col], steps=steps, **kwargs)
+            completed[0] += 1
+            if completed[0] % max(1, n_series // 20) == 0 or completed[0] == n_series:
+                _log_fc_progress(completed[0], n_series, name)
+            return result
+        
+        list_res = Parallel(n_jobs=-1, prefer="threads")(
+            delayed(_process_with_progress)(col) for col in Y.columns
+        )
         return {str(col): res for col, res in zip(Y.columns, list_res)}
     except Exception:
         return {}
