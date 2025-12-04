@@ -1820,13 +1820,13 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             
             training_results = train_and_save_meta_model(
                 data=training_data,
-                target_model_family=model_name or "LightGBM",  # Use the target model family if available
+                target_model_family=model_name or "LightGBM",
                 target_output_name="metric",
                 horizon=fc_horizon or 12,
                 ground_truth_mode="fast",
-                n_windows=max(1, max_windows),  # At least 1 window
+                n_windows=max(1, max_windows),
                 model_path=tmp_model_path,
-                n_jobs=-1  # Use all cores for parallel training
+                n_jobs=-1
             )
 
             # Get the model path from training results
