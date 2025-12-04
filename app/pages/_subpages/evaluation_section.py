@@ -233,7 +233,7 @@ def run_evaluation_section():
             newly_trained_path = st.session_state.get("_newly_trained_model_path")
             if newly_trained_path and os.path.exists(newly_trained_path):
                 # Auto-load the newly trained model
-                st.success(f"✅ Auto-loading newly trained model: {os.path.basename(newly_trained_path)}")
+                st.success(f"Auto-loading newly trained model: {os.path.basename(newly_trained_path)}")
                 # Store the path directly (preferred method)
                 st.session_state["meta_model_file_path"] = newly_trained_path
                 # Clear the flag
@@ -333,9 +333,9 @@ def run_evaluation_section():
                         def update_progress(current, total, message):
                             progress = current / total if total > 0 else 0
                             progress_bar.progress(progress)
-                            status_text.text(f"⏳ {message} ({int(progress*100)}%)")
+                            status_text.text(f"{message} ({int(progress*100)}%)")
 
-                        status_text.text("🚀 Starting meta-model training...")
+                        status_text.text("Starting meta-model training...")
 
                         # Train the meta-model using entire dataset
                         # Pass model_params from session (e.g., order/seasonal_order for SARIMA)

@@ -193,14 +193,29 @@ def _page():
                 dict_res = st.session_state["study_results"]
         else:
             with st.spinner("Running evaluation study..."):
+                # Progress display elements below spinner
+                status_container = st.empty()
+                progress_bar = st.progress(0.0)
+                
+                def update_progress(phase: str, message: str, progress: float):
+                    """Callback to update UI progress."""
+                    status_container.text(f"[{phase}] {message}")
+                    progress_bar.progress(min(progress, 1.0))
+                
+                status_container.text("Initializing...")
                 dict_res = run_experiment(
                     df=st.session_state["data"],
                     freq=m,
                     fc_horizon=26,
                     n=5,
                     model_name=model_name,
-                    model_params={'m': m, 'seasonal': seasonal}
+                    model_params={'m': m, 'seasonal': seasonal},
+                    progress_callback=update_progress
                 )
+                
+                # Clear progress elements after completion
+                status_container.empty()
+                progress_bar.empty()
 
         # Store both raw and packed forms in session
         st.session_state["study_results"] = dict_res

@@ -186,7 +186,8 @@ def make_predictions(df_split: pd.DataFrame,
                      dict_df_cluster_train,
                      exclude: Optional[Set[str]] = None,
                      split_name: str = 'undefined',
-                     meta_model_path: Optional[str] = None):
+                     meta_model_path: Optional[str] = None,
+                     progress_callback: Optional[callable] = None):
     """
     Produce predictions and return:
       pred = {predictor_name: {ts_key: pred_obj}}
@@ -197,6 +198,8 @@ def make_predictions(df_split: pd.DataFrame,
     meta_model_path : str, optional
         Path to pre-trained meta-learning model. If provided, meta_learning_regressor
         will use this model for inference instead of auto-training.
+    progress_callback : callable, optional
+        Function called with (phase, message, progress) for UI updates.
     """
     ex = set(map(str, (exclude or set())))
     ex_lower = {e.lower() for e in ex}
@@ -213,6 +216,14 @@ def make_predictions(df_split: pd.DataFrame,
 
     for pred_idx, predictor_name in enumerate(predictors_to_run, 1):
         _log_progress(f"PREDS {split_name}", pred_idx, n_predictors, predictor_name)
+        
+        # Notify progress callback with current predictor
+        if progress_callback:
+            try:
+                progress_callback(predictor_name, pred_idx, n_predictors)
+            except Exception:
+                pass
+        
         with timed(f"{split_name}: {predictor_name}: preds"):
             if split_name == "val" or predictor_name not in dict_df_cluster_train.keys():
                 df_cluster_train = None
@@ -1574,12 +1585,27 @@ def run_experiment(df: pd.DataFrame,
                    METRICS: Optional[Dict[str, Any]] = None,
                    PREDICTORS: Optional[Dict[str, Any]] = None,
                    PREDICTOR_METRICS: Optional[Dict[str, Any]] = None,
-                   exclude_predictors: Optional[Set[str]] = None) -> Dict[str, Any]:
+                   exclude_predictors: Optional[Set[str]] = None,
+                   progress_callback: Optional[callable] = None) -> Dict[str, Any]:
     """
     Execute the full pipeline and return a structured dict.
     The 'out' structure and keys remain exactly the same as before, plus:
       - out["splits"]["test"]["rank_deviation"] with per-series ranks and histogram.
+    
+    Parameters
+    ----------
+    progress_callback : callable, optional
+        Function called with (phase: str, message: str, progress: float) 
+        where progress is 0.0 to 1.0. Used for UI updates.
     """
+    
+    def _notify(phase: str, message: str, progress: float):
+        """Helper to call progress callback if provided."""
+        if progress_callback:
+            try:
+                progress_callback(phase, message, progress)
+            except Exception:
+                pass  # Don't let callback errors break the pipeline
     if exclude_predictors is None:
         exclude_predictors = {"best_method"}   # {predictor for predictor in list(_resolve_registry(PREDICTORS, REG_PREDICTORS, "PREDICTORS").keys())[:-2]}# {"best_method"}  
 
@@ -1599,6 +1625,8 @@ def run_experiment(df: pd.DataFrame,
     print(f"[EVAL STUDY] Predictors: {n_predictors} | Splits: {list(splits.keys())}")
     print("=" * 60)
     
+    _notify("init", f"Starting evaluation study ({n_series} series)", 0.0)
+    
     experiment_start = time.perf_counter()
 
     out: Dict[str, Any] = {
@@ -1613,17 +1641,26 @@ def run_experiment(df: pd.DataFrame,
         "splits": {}
     }
 
+    # Progress tracking: train=0-33%, val=33-66%, test=66-95%, post=95-100%
+    split_progress = {"train": (0.0, 0.33), "val": (0.33, 0.66), "test": (0.66, 0.95)}
+
     # for train, val and test
     for count_split, (split_name, df_split) in enumerate(splits.items()):
         split_start = time.perf_counter()
         n_split_series = len(df_split.columns)
+        base_progress, end_progress = split_progress.get(split_name, (0.0, 1.0))
+        
         print(f"\n{'='*60}")
         print(f"[SPLIT {count_split+1}/3] Processing '{split_name}' split ({n_split_series} series)")
         print(f"{'='*60}")
+        
+        _notify(split_name.upper(), f"Computing forecasts ({n_split_series} series)", base_progress)
         with timed(f"{split_name}: fc"):
             fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)
         with timed(f"{split_name}: fc_eval"):
             fc_eval = evaluate_fc(df_split, fc, METRICS, fc_horizon)
+        
+        _notify(split_name.upper(), "Computing features", base_progress + 0.05)
         with timed(f"{split_name}: features"):
             # calculate features for train model
             X_raw, X_reduced, pca_pipe, X_train, meta = build_features_train(df_split, fc_horizon)
@@ -1647,6 +1684,7 @@ def run_experiment(df: pd.DataFrame,
         
         # Train meta-learning model on TRAIN split (to avoid data leakage)
         if split_name == "train":
+            _notify("TRAIN", "Training meta-learning model", 0.10)
             with timed(f"{split_name}: meta_learning_train"):
                 from afmo.meta_trainer import train_and_save_meta_model
                 
@@ -1676,6 +1714,16 @@ def run_experiment(df: pd.DataFrame,
         
         # for val and test only
         if split_name != "train":
+            _notify(split_name.upper(), f"Running {n_predictors} predictors", base_progress + 0.10)
+            
+            # Create predictor progress callback
+            def _predictor_progress(predictor_name, pred_idx, total_preds):
+                # Calculate progress within this split's range
+                pred_progress = pred_idx / total_preds
+                split_range = end_progress - base_progress - 0.10  # Reserve 0.10 for fc/features
+                current_progress = base_progress + 0.10 + (pred_progress * split_range * 0.8)
+                _notify(split_name.upper(), f"Running {predictor_name} ({pred_idx}/{total_preds})", current_progress)
+            
             with timed(f"{split_name}: preds"):
                 if split_name == 'val':
                     dict_df_cluster_train = None
@@ -1698,7 +1746,8 @@ def run_experiment(df: pd.DataFrame,
                     exclude=exclude_predictors,
                     split_name=split_name,
                     dict_df_cluster_train=dict_df_cluster_train,
-                    meta_model_path=out.get("meta_model_path")  # Pass pre-trained model from TRAIN
+                    meta_model_path=out.get("meta_model_path"),  # Pass pre-trained model from TRAIN
+                    progress_callback=_predictor_progress
                 )
                 if split_name == "val":
                     out["splits"]["train"]["df_cluster_train"] = {}
@@ -1745,6 +1794,7 @@ def run_experiment(df: pd.DataFrame,
         print(f"\n[SPLIT '{split_name}'] Completed in {split_elapsed:.1f}s")
 
     # Post-processing phase
+    _notify("POST", "Computing final evaluations", 0.95)
     print(f"\n{'='*60}")
     print(f"[POST] Computing test-validation nearest series and evaluations...")
     print(f"{'='*60}")
@@ -1787,8 +1837,9 @@ def run_experiment(df: pd.DataFrame,
 
     # Final summary
     total_elapsed = time.perf_counter() - experiment_start
+    _notify("DONE", f"Completed in {total_elapsed:.1f}s", 1.0)
     print(f"\n{'='*60}")
-    print(f"[EVAL STUDY] ✅ Completed in {total_elapsed:.1f}s")
+    print(f"[EVAL STUDY] Completed in {total_elapsed:.1f}s")
     print(f"[EVAL STUDY] Processed {n_series} series across 3 splits")
     
     # Show best method distribution
