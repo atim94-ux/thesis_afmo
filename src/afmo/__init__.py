@@ -1,6 +1,28 @@
 """Utilities for AFMo (src/afmo/__init__.py)."""
+import logging
+
 # AFMO public API
 __version__ = "1.1.0"
+
+
+def enable_debug_logging(level=logging.DEBUG):
+    """
+    Enable debug logging for AFMO modules.
+    
+    Usage:
+        import afmo
+        afmo.enable_debug_logging()  # Shows all debug messages
+        afmo.enable_debug_logging(logging.WARNING)  # Only warnings and errors
+    """
+    logging.basicConfig(
+        level=level,
+        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        datefmt='%H:%M:%S'
+    )
+    # Set level for afmo modules specifically
+    for mod_name in ['afmo.fc_models', 'afmo.meta_trainer', 'afmo.features', 'afmo.predictors']:
+        logging.getLogger(mod_name).setLevel(level)
+
 
 # IO & session round‑trip
 from .io import (
