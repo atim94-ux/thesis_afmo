@@ -543,6 +543,26 @@ def train_and_save_meta_model(
     if residual_quantiles:
         trained_models_bundle['__meta__']['residual_quantiles'] = residual_quantiles
 
+    # Store feature importance for each metric (for scientific analysis)
+    feature_importance = {}
+    for metric_name in y_meta.columns:
+        pipeline = trained_models_bundle.get(metric_name)
+        if pipeline is not None and hasattr(pipeline, 'named_steps'):
+            regressor = pipeline.named_steps.get('regressor')
+            if regressor is not None and hasattr(regressor, 'feature_importances_'):
+                importance_dict = dict(zip(valid_features, regressor.feature_importances_))
+                # Sort by importance descending
+                feature_importance[metric_name] = dict(
+                    sorted(importance_dict.items(), key=lambda x: x[1], reverse=True)
+                )
+    if feature_importance:
+        trained_models_bundle['__meta__']['feature_importance'] = feature_importance
+        print(f"\nFeature Importance (Top 5 per metric):")
+        for metric_name, imp_dict in feature_importance.items():
+            top5 = list(imp_dict.items())[:5]
+            top5_str = ", ".join([f"{k}: {v:.3f}" for k, v in top5])
+            print(f"  {metric_name}: {top5_str}")
+
     if progress_callback:
         progress_callback(98, 100, "Step 3/3: Saving model...")
 
