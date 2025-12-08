@@ -10,6 +10,7 @@ pytest
 pytest-cov
 seaborn>=0.13.0
 sklearn
+statsforecast
 tsfresh
 tslearn
 matplotlib>=3.7.0

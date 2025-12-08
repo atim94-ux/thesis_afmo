@@ -113,12 +113,20 @@ def insample(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_ho
     rng = np.random.default_rng(random_state)
     alpha = (1.0 - ci_level) / 2.0
 
+    if fc_train is None:
+        # fc for each window
+        dict_fc = get_fc_results(Y=Y_to_pred, name=model_name, steps=int(fc_horizon), **model_params)
+    else:
+        dict_fc = get_fc_results(name=model_name, Y=Y_to_pred, steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
+
     def get_pred_y(y):
         dict_res = {}
-        if fc_train is not None:
-            df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])[y.name]["forecast"]
-        else:
-            df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+        # if fc_train is not None:
+        #     df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])[y.name]["forecast"]
+        # else:
+        #     df_fc = get_fc_results(name=model_name, Y=y.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+
+        df_fc = dict_fc[y.name]['forecast']
 
         # in-sample predictions
         y_is = df_fc['is'].dropna().copy()
@@ -248,21 +256,47 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
     rng = np.random.default_rng(random_state)
     alpha = (1.0 - ci_level) / 2.0
 
+    Y_to_pred_cut = cut_last_non_na(Y_to_pred, fc_horizon).copy()
+    diff = len(Y_to_pred_cut[Y_to_pred_cut.columns[0]].dropna(axis=0)) - 2*model_params['m'] - 5
+    if diff <= 0:
+        fc_horizon -= abs(diff)
+        fc_horizon = max(1, fc_horizon)
+
+    if fc_train is None:
+        # fc for each window
+        dict_fc = get_fc_results(Y=cut_last_non_na(Y_to_pred, fc_horizon), name=model_name, steps=int(fc_horizon), **model_params)
+    else:
+        dict_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_to_pred, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
+
     def get_pred_y(y):
+        print('DEBUGA ', fc_horizon, y)
         dict_res = {}
         # do forecast for backtest
         y_to_fc = y.iloc[:-fc_horizon].copy()
         y_true = y.iloc[-fc_horizon:].copy()
+        print('DEBUGB ', y_to_fc)
+        print('DEBUGC ', y_true)
 
-        if fc_train is not None:
-            df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])[y.name]["forecast"]
-        else:
-            df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+
+        # if fc_train is not None:
+        #     df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])[y.name]["forecast"]
+        # else:
+        #     df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params)[y.name]["forecast"]
+
+        df_fc = dict_fc[y.name]['forecast']
 
         # align predictions to the forecast horizon index (avoid misalignment)
         y_pred = df_fc.get("mean", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
         y_low = df_fc.get("lower", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
         y_high = df_fc.get("upper", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
+
+        print('DEBUGD ', df_fc['mean'])
+        print('DEBUGE ', df_fc['lower'])
+        print('DEBUGF ', df_fc['upper'])
+
+        print('DEBUG INDICE ', y.index[0], y.index[-1])
+        print('DEBUG INDICE past true', y_to_fc.index[0], y_to_fc.index[-1], y_true.index[0], y_true.index[-1])
+        print('DEBUG INDICE fc ', df_fc['mean'].dropna().index[0], df_fc['mean'].dropna().index[-1])
 
         # drop positions where y_pred is NA and align y_true / bounds accordingly
         common_idx = y_true.index.intersection(y_pred.dropna().index)
@@ -294,6 +328,13 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
 
         for name in names_fc_metric_scores:
             # point estimate on full aligned data (y_past=y_to_fc kept as in original)
+
+            print('DEBUG y_true ', y_true)
+            print('DEBUG y_pred ', y_pred)
+            print('DEBUG y_past ', y_to_fc)
+            print('DEBUG y_low ', y_high) # nur past ist da
+            print('DEBUG y_high ', y_high)
+
             dict_val = get_metric_value(
                 name,
                 y_true=y_true,
@@ -357,7 +398,7 @@ backtest_k.name = "Backtest"
 @register
 def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, fc_train=None, **kwargs):
     """RollingCV: fixed-length rolling origin with horizon h over last W samples, averaged over n windows."""
-    n = 5
+    n = 10
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
@@ -385,22 +426,38 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
 
+    df_win = split_windows(Y_to_pred, n=int(n), window_length=int(model_params['m']*2+3*fc_horizon*(fc_horizon/model_params['m'])), sep="__rol_")
+
+    df_win_cut = cut_last_non_na(df_win, fc_horizon).copy()
+    diff = len(df_win_cut[df_win_cut.columns[0]].dropna(axis=0)) - 2*model_params['m'] - 5
+    if diff <= 0:
+        fc_horizon -= abs(diff)
+        fc_horizon = max(1, fc_horizon)
+    if fc_train is None:
+        # fc for each window
+        dict_fc = {}
+        for window in range(n):
+            dict_fc.update(get_fc_results(Y=cut_last_non_na(df_win.loc[:, df_win.columns.str.contains(f"__rol_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
+    else:
+        dict_fc = {}
+        for window in range(n):
+            dict_fc.update(get_fc_results(Y=cut_last_non_na(df_win.loc[:, df_win.columns.str.contains(f"__rol_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model']))
+
     def get_pred_y(y):
         dict_res = {}
         # Build (y_true, y_pred) pairs from split_windows; rely on column order (__win_0, __win_1, ...)
         H = int(fc_horizon)
-        df_win = split_windows(y.to_frame(name=y.name or "y"), n=int(n), fc_horizon=H, sep="__win_")
-
+        # df_win = split_windows(y.to_frame(name=y.name or "y"), n=int(n), fc_horizon=H, sep="__win_")
         y_sets = []
         if not df_win.empty and len(df_win) > H:
-            cols = list(df_win.columns)  # already in window order
+            cols = list(df_win.loc[:, df_win.columns.str.contains(y.name)].columns)  # already in window order
             # bunch do fc
-            if fc_train is None:
-                dict_fc = get_fc_results(Y=df_win, name=model_name, steps=H, **model_params)
-            else:
-                dict_fc = get_fc_results(name=model_name, Y=df_win, steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]])
+            # if fc_train is None:
+            #     dict_fc = get_fc_results(Y=df_win, name=model_name, steps=H, **model_params)
+            # else:
+            #     dict_fc = get_fc_results(name=model_name, Y=df_win, steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
             for col in cols:
-                s = df_win[col]
+                s = df_win[col].dropna()
                 # Train on the window's history and validate on the last H points
                 y_train = s.iloc[:-H]
                 y_true  = s.iloc[-H:]
@@ -447,7 +504,7 @@ rolling_cv.name = "RollingCV"
 @register
 def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, **kwargs):
     """SimCV."""
-    n = 5
+    n = 10
     # Load side-channel payload, if present
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
@@ -523,7 +580,7 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
 
     # get Y_train
     if Y_train is None:
-        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
+        Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep = '_feat_')
         
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
@@ -534,6 +591,18 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
     dict_info = {'X_train': X_train,
                  'X_target': X_target
                  }
+    if fc_train is None:
+        # fc for each window
+        dict_df_fc = {}
+        for window in range(n):
+            dict_df_fc.update(get_fc_results(Y=cut_last_non_na(Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
+    else:
+        dict_df_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_train, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
+
+    # if fc_train is None:
+    #     dict_df_fc = get_fc_results(Y=Y_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
+    # else:
+    #     dict_df_fc = get_fc_results(name=model_name, Y=Y_train[:-fc_horizon], steps=fc_horizon, **model_params) # fc_train
     def get_pred_y(y):
         dict_res = {}
         # transform to dict
@@ -542,12 +611,8 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=max(4, min(30, int(np.ceil(len(Y_train.columns) * 0.1)))))
         # fc results
         y_sets = []
-        if fc_train is None:
-            dict_df_fc = get_fc_results(Y=Y_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
-        else:
-            dict_df_fc = fc_train
         for ts in list(nearest_ts.index):
-            s = Y_train[ts]
+            s = Y_train[ts].dropna()
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
             y_true  = s.iloc[-fc_horizon:]
@@ -698,7 +763,7 @@ def select_best_k(
 @register
 def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
     """ClKMeansCV."""
-    n = 5
+    n = 10
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
@@ -773,7 +838,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
 
     # get Y_train
     if Y_train is None:
-        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
+        Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep='_feat_')
         
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
@@ -819,6 +884,13 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
                  'X_target': X_target,
                  'df_cluster_train': df_cluster_train
                  }
+    if fc_train is None:
+        # fc for each window
+        dict_df_fc = {}
+        for window in range(n):
+            dict_df_fc.update(get_fc_results(Y=cut_last_non_na(Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
+    else:
+        dict_df_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_train, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
     def get_pred_y(y):
         # dict_res = {}
         # # transform to dict
@@ -850,12 +922,12 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
 
         # fc results
         y_sets = []
-        if fc_train is None:
-            dict_df_fc = get_fc_results(Y=Y_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
-        else:
-            dict_df_fc = fc_train
+        # if fc_train is None:
+        #     dict_df_fc = get_fc_results(Y=Y_train[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
+        # else:
+        #     dict_df_fc = fc_train
         for ts in list(nearest_ts.index):
-            s = Y_train[ts]
+            s = Y_train[ts].dropna()
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
             y_true  = s.iloc[-fc_horizon:]
@@ -913,7 +985,7 @@ cl_kmeans_cv.name = "KMeans"
 @register
 def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
     """ClHierCV."""
-    n = 5
+    n = 10
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
@@ -987,7 +1059,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
         model_params = (model_params or {}).get("__user__", model_params or {})
 
     if Y_train is None:
-        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
+        Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep='_feat_')
     if X_train is None:
         from .helpers import prep_X
         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -1021,6 +1093,13 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
                  'X_target': X_target,
                  'df_cluster_train': df_cluster_train
                  }
+    if fc_train is None:
+        # fc for each window
+        dict_df_fc = {}
+        for window in range(n):
+            dict_df_fc.update(get_fc_results(Y=cut_last_non_na(Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
+    else:
+        dict_df_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_train, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
     def get_pred_y(y):
         dict_res = {}
         # transform to dict
@@ -1046,12 +1125,12 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
 
         # fc results
         y_sets = []
-        if fc_train is None:
-            dict_df_fc = get_fc_results(Y=Y_train, name=model_name, steps=fc_horizon, **model_params)
-        else:
-            dict_df_fc = fc_train
+        # if fc_train is None:
+        #     dict_df_fc = get_fc_results(Y=Y_train, name=model_name, steps=fc_horizon, **model_params)
+        # else:
+        #     dict_df_fc = fc_train
         for ts in list(nearest_ts.index):
-            s = Y_train[ts]
+            s = Y_train[ts].dropna()
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
             y_true  = s.iloc[-fc_horizon:]
@@ -1111,7 +1190,7 @@ cl_hier_cv.name = "Agglomerative"
 @register
 def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
     """ClDensityCV."""
-    n = 5
+    n = 10
 
     # Split model_params into meta (payload etc.) and user (real hyperparams)
     meta = (model_params or {}).get("__meta__", {})
@@ -1185,7 +1264,7 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
         model_params = (model_params or {}).get("__user__", model_params or {})
 
     if Y_train is None:
-        Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
+        Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep='_feat_')
     if X_train is None:
         from .helpers import prep_X
         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -1287,10 +1366,14 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
             else:
                 labels_train = best_neg["labels"]
 
-            df_cluster_train = pd.DataFrame(index=X_nonan.index, data=labels_train, columns=["label"])
-            list_res.append(df_cluster_train)
+            df_result = pd.DataFrame(index=X_nonan.index, data=labels_train, columns=["label"])
+            list_res.append(df_result)
         list_res = [df for df in list_res if df["label"].nunique() >= range_cluster[0]]
-        k, df_cluster_train = select_best_k(X_train, list_res)
+        if not list_res:
+            k = 1
+            df_cluster_train = df_result
+        else:
+            k, df_cluster_train = select_best_k(X_train, list_res)
     if X_target is None:
         from .helpers import prep_x
         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
@@ -1298,6 +1381,13 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
                  'X_target': X_target,
                  'df_cluster_train': df_cluster_train
                  }
+    if fc_train is None:
+        # fc for each window
+        dict_df_fc = {}
+        for window in range(n):
+            dict_df_fc.update(get_fc_results(Y=cut_last_non_na(Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
+    else:
+        dict_df_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_train, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
     def get_pred_y(y):
         dict_res = {}
         # transform to dict
@@ -1320,12 +1410,12 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
 
         # fc results
         y_sets = []
-        if fc_train is None:
-            dict_df_fc = get_fc_results(Y=Y_train, name=model_name, steps=fc_horizon, **model_params)
-        else:
-            dict_df_fc = fc_train
+        # if fc_train is None:
+        #     dict_df_fc = get_fc_results(Y=Y_train, name=model_name, steps=fc_horizon, **model_params)
+        # else:
+        #     dict_df_fc = fc_train
         for ts in list(nearest_ts.index):
-            s = Y_train[ts]
+            s = Y_train[ts].dropna()
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
             y_true  = s.iloc[-fc_horizon:]
@@ -1384,13 +1474,17 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
 cl_density_cv.name = "Density"
 
 @register
-def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
+def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=10, **kwargs):
     """Determine Best Method based on features of the whole data set."""
-    Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
+    Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep='_feat_')
     from .helpers import prep_X
     X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
     #dict_features_y = get_feature_values(y)
     from .helpers import prep_x
+    # fc for each window
+    dict_df_fc = {}
+    for window in range(n):
+        dict_df_fc.update(get_fc_results(Y=cut_last_non_na(Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")], fc_horizon), name=model_name, steps=int(fc_horizon), **model_params))
     def get_pred_y(y):
         dict_res = {}
         x = prep_x(y.to_frame(), pca_pipe_train, meta)
@@ -1401,15 +1495,16 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
         # fc results
         y_sets = []
         for ts in list(nearest_ts.index):
-            s = Y_train[ts]
+            s = Y_train[ts].dropna()
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
             y_true  = s.iloc[-fc_horizon:]
             if len(y_train) == 0 or len(y_true) != fc_horizon:
                 continue
-            df_fc = get_fc_result(
-                name=model_name, y=y_train, steps=fc_horizon, **model_params
-            )["forecast"]
+            df_fc = dict_df_fc[ts]['forecast']
+            # df_fc = get_fc_result(
+            #     name=model_name, y=y_train, steps=fc_horizon, **model_params
+            # )["forecast"]
             y_pred = df_fc["mean"].dropna()
             y_low = df_fc["lower"].dropna()
             y_high = df_fc["upper"].dropna()

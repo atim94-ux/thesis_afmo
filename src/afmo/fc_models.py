@@ -2,9 +2,37 @@
 from __future__ import annotations
 import numpy as np
 import pandas as pd
+try:
+    from statsforecast import StatsForecast
+    from statsforecast.models import AutoARIMA
+except:
+    StatsForecast = None
+    AutoARIMA = None
 
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
+
+import logging
+
+# Silence the 'missing ScriptRunContext' warnings
+logging.getLogger(
+    "streamlit.runtime.scriptrunner_utils.script_run_context"
+).setLevel(logging.ERROR)
+
+import warnings
+
+# Very specific filters
+warnings.filterwarnings(
+    "ignore",
+    message=".*possible convergence problem: minimize gave code 2.*",
+    category=UserWarning,
+)
+
+warnings.filterwarnings(
+    "ignore",
+    message=".*Stepwise search was stopped early due to reaching the model number limit: nmodels=10.*",
+    category=UserWarning,
+)
 
 from afmo.helpers import make_df_fc_meanfill, choose_d_and_D
 
@@ -102,6 +130,12 @@ def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
                 return {}
             else:
                 return func(Y, steps, **kwargs)
+        elif name == 'AUTOARIMA':
+            func = FC_MODELS.get(name)
+            if func is None:
+                return {}
+            else:
+                return func(Y, steps, **kwargs)
         elif len(Y.columns) == 1:
             return {Y.columns[0]: compute_fcmodel(Y[Y.columns[0]], name, steps, **kwargs)}
         else:
@@ -110,12 +144,27 @@ def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
         # Very defensive fallback: empty dict on failure
         return {}
 
-@register
-def AUTOARIMA(y: pd.Series,
+
+import inspect
+import warnings
+from typing import Dict
+
+import numpy as np
+import pandas as pd
+from statsforecast import StatsForecast
+from statsforecast.models import AutoARIMA as SFAutoARIMA
+
+try:
+    # Naive is used as optional fallback if the StatsForecast version supports it
+    from statsforecast.models import Naive
+except Exception:
+    Naive = None
+
+def AUTOARIMA_single(y: pd.Series,
               steps,
               seasonal=True,
               m=52,
-              max_p=5, max_d=2, max_q=5, #TODO
+              max_p=5, max_d=2, max_q=5,
               max_P=2, max_D=2, max_Q=2,
               information_criterion='aic',
               **kwargs
@@ -145,6 +194,7 @@ def AUTOARIMA(y: pd.Series,
                 # Run auto_arima with fixed d and D so the search does not waste time on differencing.
                 # Setting max_d=d and max_D=D ensures no search over differencing orders.
                 import pmdarima as pm
+                is_long = len(y) > 100
                 model = pm.auto_arima(
                     y=y,
                     seasonal=bool(seasonal),
@@ -154,7 +204,12 @@ def AUTOARIMA(y: pd.Series,
                     max_p=int(max_p), max_q=int(max_q),
                     max_P=int(max_P), max_Q=int(max_Q),
                     information_criterion=information_criterion,
-                    suppress_warnings=True
+                    suppress_warnings=True,
+                    error_action='ignore',
+                    stepwise=True,
+                    n_fits=10,
+                    approximation=is_long,
+                    max_order=4
                 )
 
                 # Produce forecasts with confidence intervals.
@@ -186,6 +241,523 @@ def AUTOARIMA(y: pd.Series,
         key = f"AUTOARIMA|{str(steps)}|{y.name}"
         dict_res = {"model_key": key, "forecast": make_df_fc_meanfill(y, steps), "model": None}
         return dict_res
+
+@register
+def AUTOARIMA(
+    Y: pd.DataFrame,
+    steps,
+    seasonal: bool = True,
+    m: int = 52,
+    max_p: int = 5, max_d: int = 2, max_q: int = 5,
+    max_P: int = 2, max_D: int = 2, max_Q: int = 2,
+    information_criterion: str = 'aic',
+    **kwargs
+) -> Dict[str, dict]:
+    """
+    Fast multi-series AutoARIMA using StatsForecast.
+    - returns a dict mapping series name -> {"model_key", "forecast", "model"}
+    - "forecast" is a DataFrame with index y.index ∪ future_index and columns:
+      ["mean", "lower", "upper", "is", "is_lower", "is_upper"]
+    - "model" is always None
+    """
+
+    # Fallback to old ARIMA implementation if Y contains a single time series
+    if isinstance(Y, pd.Series):
+        dict_res = AUTOARIMA_single(
+            y=Y,
+            steps=steps,
+            seasonal=seasonal,
+            m=m,
+            max_p=max_p, max_d=max_d, max_q=max_q,
+            max_P=max_P, max_D=max_D, max_Q=max_Q,
+            information_criterion=information_criterion,
+            **kwargs,
+        )
+        if dict_res:
+            return dict_res
+
+    results: Dict[str, dict] = {}
+
+    if Y is None or Y.empty:
+        return results
+
+    panel_parts = []
+    series_lengths: Dict[str, int] = {}
+    series_valid_index: Dict[str, pd.Index] = {}
+
+    for name, y in Y.items():
+        # Ensure a clean float Series
+        y_series = pd.Series(y, copy=False).astype(float)
+
+        # Trim leading and trailing NaNs for ARIMA fitting
+        first = y_series.first_valid_index()
+        last = y_series.last_valid_index()
+
+        if first is not None and last is not None:
+            y_valid = y_series.loc[first:last]
+        else:
+            y_valid = y_series
+
+        if y_valid.empty or not np.isfinite(y_valid.to_numpy()).any():
+            # If a series is empty or entirely non-finite, we still create
+            # an all-NaN forecast later and continue.
+            series_lengths[name] = 0
+            continue
+
+        # Remember which original timestamps belong to the valid segment
+        series_valid_index[name] = y_valid.index
+
+        arr = y_valid.to_numpy(dtype=float)
+        n = len(arr)
+
+        series_lengths[name] = n
+        ds_values = np.arange(n, dtype=int)
+
+        panel_parts.append(
+            pd.DataFrame(
+                {
+                    "unique_id": name,
+                    "ds": ds_values,
+                    "y": arr,
+                }
+            )
+        )
+
+    if not panel_parts:
+        # All series were empty / invalid
+        results = {}
+        for name, y in Y.items():
+            results[name] = {
+                "model_key": f"AUTOARIMA|{str(steps)}|{y.name}",
+                "forecast": make_df_fc_meanfill(y, steps),
+                "model": None,
+            }
+        return results
+
+    df_sf = pd.concat(panel_parts, ignore_index=True)
+
+    max_series_len = max(series_lengths.values()) if series_lengths else 0
+    is_long = max_series_len > 100
+
+    autoarima_sig = inspect.signature(SFAutoARIMA)
+    arima_kwargs = {}
+
+    # Seasonality / season length
+    season_length = int(m) if seasonal else 1
+    if "season_length" in autoarima_sig.parameters:
+        arima_kwargs["season_length"] = season_length
+    elif "sp" in autoarima_sig.parameters:
+        arima_kwargs["sp"] = season_length
+
+    if "seasonal" in autoarima_sig.parameters:
+        arima_kwargs["seasonal"] = bool(seasonal)
+
+    # Order bounds
+    if "max_p" in autoarima_sig.parameters:
+        arima_kwargs["max_p"] = int(max_p)
+    if "max_q" in autoarima_sig.parameters:
+        arima_kwargs["max_q"] = int(max_q)
+    if "max_P" in autoarima_sig.parameters:
+        arima_kwargs["max_P"] = int(max_P)
+    if "max_Q" in autoarima_sig.parameters:
+        arima_kwargs["max_Q"] = int(max_Q)
+    if "max_d" in autoarima_sig.parameters:
+        arima_kwargs["max_d"] = int(max_d)
+    if "max_D" in autoarima_sig.parameters:
+        arima_kwargs["max_D"] = int(max_D)
+    if "max_order" in autoarima_sig.parameters:
+        # Hard cap on p+q+P+Q to keep things fast
+        arima_kwargs["max_order"] = 4
+
+    # Information criterion (map to ic / information_criterion)
+    ic = str(information_criterion).lower()
+    if ic not in ("aic", "aicc", "bic"):
+        ic = "aicc"
+    if "ic" in autoarima_sig.parameters:
+        arima_kwargs["ic"] = ic
+    elif "information_criterion" in autoarima_sig.parameters:
+        arima_kwargs["information_criterion"] = ic
+
+    # Fast search setup: stepwise + limited n_fits + approximation for long series
+    if "stepwise" in autoarima_sig.parameters:
+        arima_kwargs["stepwise"] = True
+    if "approximation" in autoarima_sig.parameters:
+        arima_kwargs["approximation"] = bool(is_long)
+    if "n_fits" in autoarima_sig.parameters:
+        arima_kwargs["n_fits"] = 10
+    elif "nmodels" in autoarima_sig.parameters:
+        arima_kwargs["nmodels"] = 10
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        warnings.simplefilter("ignore", category=UserWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message="possible convergence problem: minimize gave code 2",
+            category=UserWarning,
+            module="statsforecast.arima",
+        )
+        sf_autoarima = SFAutoARIMA(**arima_kwargs)
+
+    sf_kwargs = {
+        "models": [sf_autoarima],
+        "freq": 1,        # integer ds index
+        "n_jobs": -1,     # use all cores
+    }
+
+    sf_sig = inspect.signature(StatsForecast)
+    if "verbose" in sf_sig.parameters:
+        sf_kwargs["verbose"] = False
+
+    # Optional per-series fallback (if supported by this StatsForecast version)
+    if "fallback_model" in sf_sig.parameters and Naive is not None and season_length > 1:
+        sf_kwargs["fallback_model"] = Naive()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        warnings.simplefilter("ignore", category=UserWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message="possible convergence problem: minimize gave code 2",
+            category=UserWarning,
+            module="statsforecast.arima",
+        )
+        sf = StatsForecast(**sf_kwargs)
+
+    h = int(steps)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        warnings.simplefilter("ignore", category=UserWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message="possible convergence problem: minimize gave code 2",
+            category=UserWarning,
+            module="statsforecast.arima",
+        )
+        try:
+            fcst_df = sf.forecast(df=df_sf, h=h, level=[95], fitted=True)
+            insample_df = sf.forecast_fitted_values()
+        except Exception:
+            # Global failure: return NaN forecasts instead of raising.
+            results = {}
+            for name, y in Y.items():
+                results[name] = {
+                    "model_key": f"AUTOARIMA|{str(steps)}|{y.name}",
+                    "forecast": make_df_fc_meanfill(y, steps),
+                    "model": None,
+                }
+            return results
+
+    model_cols = [c for c in fcst_df.columns if c not in ("unique_id", "ds")]
+    if not model_cols:
+        # No model columns: still return empty forecasts
+        results = {}
+        for name, y in Y.items():
+            results[name] = {
+                "model_key": f"AUTOARIMA|{str(steps)}|{y.name}",
+                "forecast": make_df_fc_meanfill(y, steps),
+                "model": None,
+            }
+        return results
+
+    main_col = model_cols[0]
+    lower_col = f"{main_col}-lo-95"
+    upper_col = f"{main_col}-hi-95"
+
+    for name, y in Y.items():
+        idx_hist = y.index
+        valid_idx = series_valid_index.get(name, idx_hist)
+
+        # Build future index based on the last valid (fitted) timestamp
+        idx_fut = _make_future_index(valid_idx, h)
+        full_index = idx_hist.union(idx_fut)
+
+        fc = pd.DataFrame(
+            index=full_index,
+            columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+            dtype=float,
+        )
+
+        # Out-of-sample forecast
+        df_oos = fcst_df[fcst_df["unique_id"] == name].copy()
+        if not df_oos.empty:
+            df_oos = df_oos.sort_values("ds").tail(h)
+            if main_col in df_oos.columns:
+                fc.loc[idx_fut, "mean"] = df_oos[main_col].to_numpy()
+            if lower_col in df_oos.columns:
+                fc.loc[idx_fut, "lower"] = df_oos[lower_col].to_numpy()
+            if upper_col in df_oos.columns:
+                fc.loc[idx_fut, "upper"] = df_oos[upper_col].to_numpy()
+
+        # In-sample fitted values (only for the non-NaN segment used in fitting)
+        df_is = insample_df[insample_df["unique_id"] == name].copy()
+        if not df_is.empty and main_col in df_is.columns:
+            df_is = df_is.sort_values("ds")
+
+            is_vals = df_is[main_col].to_numpy()
+            if len(is_vals) >= len(valid_idx):
+                is_vals = is_vals[-len(valid_idx):]
+            fc.loc[valid_idx, "is"] = is_vals
+
+            if lower_col in df_is.columns:
+                is_lower_vals = df_is[lower_col].to_numpy()
+                if len(is_lower_vals) >= len(valid_idx):
+                    is_lower_vals = is_lower_vals[-len(valid_idx):]
+                fc.loc[valid_idx, "is_lower"] = is_lower_vals
+
+            if upper_col in df_is.columns:
+                is_upper_vals = df_is[upper_col].to_numpy()
+                if len(is_upper_vals) >= len(valid_idx):
+                    is_upper_vals = is_upper_vals[-len(valid_idx):]
+                fc.loc[valid_idx, "is_upper"] = is_upper_vals
+
+        key = f"AUTOARIMA|{str(steps)}|{name}"
+        results[name] = {"model_key": key, "forecast": fc, "model": None}
+
+    return results
+
+
+# @register
+# def AUTOARIMA(Y: pd.DataFrame,
+#               steps,
+#               seasonal: bool = True,
+#               m: int = 52,
+#               max_p: int = 5, max_d: int = 2, max_q: int = 5,
+#               max_P: int = 2, max_D: int = 2, max_Q: int = 2,
+#               information_criterion: str = 'aic',
+#               **kwargs) -> Dict[str, dict]:
+#     """
+#     Fast multi-series AutoARIMA using StatsForecast.
+#     - returns a dict mapping series name -> {"model_key", "forecast", "model"}
+#     - "forecast" is a DataFrame with index y.index ∪ future_index and columns:
+#       ["mean", "lower", "upper", "is", "is_lower", "is_upper"]
+#     - "model" is always None
+#     """
+
+#     # fallback to old ARIMA implementation if Y contains single time series
+#     if isinstance(Y, pd.Series):
+#         dict_res = AUTOARIMA_single(y=Y,
+#                 steps=steps,
+#                 seasonal=seasonal,
+#                 m=m,
+#                 max_p=max_p, max_d=max_d, max_q=max_q,
+#                 max_P=max_P, max_D=max_D, max_Q=max_Q,
+#                 information_criterion=information_criterion,
+#                 **kwargs)
+#         if dict_res:
+#             return dict_res
+
+#     results: Dict[str, dict] = {}
+
+#     if Y is None or Y.empty:
+#         return results
+
+#     panel_parts = []
+#     series_lengths: Dict[str, int] = {}
+
+#     for name, y in Y.items():
+#         # Ensure numpy float array; keep original index for later.
+#         y_series = pd.Series(y, copy=False)
+#         arr = y_series.to_numpy(dtype=float)
+#         n = len(arr)
+
+#         if n == 0 or not np.isfinite(arr).any():
+#             # If a series is empty or entirely non-finite, we still create
+#             # an all-NaN forecast later and continue.
+#             series_lengths[name] = 0
+#             continue
+
+#         series_lengths[name] = n
+#         ds_values = np.arange(n, dtype=int)
+
+#         panel_parts.append(
+#             pd.DataFrame(
+#                 {
+#                     "unique_id": name,
+#                     "ds": ds_values,
+#                     "y": arr,
+#                 }
+#             )
+#         )
+
+#     if not panel_parts:
+#         # All series were empty / invalid
+#         for name, y in Y.items():
+#             idx_hist = y.index
+#             idx_fut = _make_future_index(idx_hist, int(steps))
+#             fc = pd.DataFrame(
+#                 index=idx_hist.union(idx_fut),
+#                 columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+#                 dtype=float,
+#             )
+#             key = f"AUTOARIMA|{str(steps)}|{name}"
+#             results[name] = {"model_key": key, "forecast": fc, "model": None}
+#         return results
+
+#     df_sf = pd.concat(panel_parts, ignore_index=True)
+
+#     max_series_len = max(series_lengths.values()) if series_lengths else 0
+#     is_long = max_series_len > 100
+
+#     autoarima_sig = inspect.signature(SFAutoARIMA)
+#     arima_kwargs = {}
+
+#     # Seasonality / season length
+#     season_length = int(m) if seasonal else 1
+#     if "season_length" in autoarima_sig.parameters:
+#         arima_kwargs["season_length"] = season_length
+#     elif "sp" in autoarima_sig.parameters:
+#         # Some older wrappers might use "sp" instead of "season_length"
+#         arima_kwargs["sp"] = season_length
+
+#     if "seasonal" in autoarima_sig.parameters:
+#         arima_kwargs["seasonal"] = bool(seasonal)
+
+#     # Order bounds
+#     if "max_p" in autoarima_sig.parameters:
+#         arima_kwargs["max_p"] = int(max_p)
+#     if "max_q" in autoarima_sig.parameters:
+#         arima_kwargs["max_q"] = int(max_q)
+#     if "max_P" in autoarima_sig.parameters:
+#         arima_kwargs["max_P"] = int(max_P)
+#     if "max_Q" in autoarima_sig.parameters:
+#         arima_kwargs["max_Q"] = int(max_Q)
+#     if "max_d" in autoarima_sig.parameters:
+#         arima_kwargs["max_d"] = int(max_d)
+#     if "max_D" in autoarima_sig.parameters:
+#         arima_kwargs["max_D"] = int(max_D)
+#     if "max_order" in autoarima_sig.parameters:
+#         # Hard cap on p+q+P+Q to keep things fast
+#         arima_kwargs["max_order"] = 4
+
+#     # Information criterion (map to ic / information_criterion)
+#     ic = str(information_criterion).lower()
+#     if ic not in ("aic", "aicc", "bic"):
+#         ic = "aicc"
+#     if "ic" in autoarima_sig.parameters:
+#         arima_kwargs["ic"] = ic
+#     elif "information_criterion" in autoarima_sig.parameters:
+#         arima_kwargs["information_criterion"] = ic
+
+#     # Fast search setup: stepwise + limited n_fits + approximation for long series
+#     if "stepwise" in autoarima_sig.parameters:
+#         arima_kwargs["stepwise"] = True
+#     if "approximation" in autoarima_sig.parameters:
+#         arima_kwargs["approximation"] = bool(is_long)
+#     if "n_fits" in autoarima_sig.parameters:
+#         arima_kwargs["n_fits"] = 10
+#     elif "nmodels" in autoarima_sig.parameters:
+#         # Some versions used "nmodels"
+#         arima_kwargs["nmodels"] = 10
+
+#     sf_autoarima = SFAutoARIMA(**arima_kwargs)
+
+#     sf_kwargs = {
+#         "models": [sf_autoarima],
+#         "freq": 1,        # integer ds index
+#         "n_jobs": -1,     # use all cores
+#     }
+
+#     sf_sig = inspect.signature(StatsForecast)
+#     if "verbose" in sf_sig.parameters:
+#         sf_kwargs["verbose"] = False
+
+#     # Optional per-series fallback (if supported by this StatsForecast version)
+#     if "fallback_model" in sf_sig.parameters and Naive is not None and season_length > 1:
+#         sf_kwargs["fallback_model"] = Naive() # season_length=season_length
+
+#     sf = StatsForecast(**sf_kwargs)
+
+#     h = int(steps)
+
+#     with warnings.catch_warnings():
+#         warnings.simplefilter("ignore", category=FutureWarning)
+#         try:
+#             fcst_df = sf.forecast(df=df_sf, h=h, level=[95], fitted=True)
+#             insample_df = sf.forecast_fitted_values()
+#         except Exception:
+#             # Global failure: return NaN forecasts instead of raising.
+#             for name, y in Y.items():
+#                 idx_hist = y.index
+#                 idx_fut = _make_future_index(idx_hist, h)
+#                 fc = pd.DataFrame(
+#                     index=idx_hist.union(idx_fut),
+#                     columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+#                     dtype=float,
+#                 )
+#                 key = f"AUTOARIMA|{str(steps)}|{name}"
+#                 results[name] = {"model_key": key, "forecast": fc, "model": None}
+#             return results
+
+#     model_cols = [c for c in fcst_df.columns if c not in ("unique_id", "ds")]
+#     if not model_cols:
+#         # No model columns: still return empty forecasts
+#         for name, y in Y.items():
+#             idx_hist = y.index
+#             idx_fut = _make_future_index(idx_hist, h)
+#             fc = pd.DataFrame(
+#                 index=idx_hist.union(idx_fut),
+#                 columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+#                 dtype=float,
+#             )
+#             key = f"AUTOARIMA|{str(steps)}|{name}"
+#             results[name] = {"model_key": key, "forecast": fc, "model": None}
+#         return results
+
+#     main_col = model_cols[0]
+#     lower_col = f"{main_col}-lo-95"
+#     upper_col = f"{main_col}-hi-95"
+
+#     for name, y in Y.items():
+#         idx_hist = y.index
+#         idx_fut = _make_future_index(idx_hist, h)
+#         full_index = idx_hist.union(idx_fut)
+
+#         fc = pd.DataFrame(
+#             index=full_index,
+#             columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+#             dtype=float,
+#         )
+
+#         # out-of-sample forecast 
+#         df_oos = fcst_df[fcst_df["unique_id"] == name].copy()
+#         if not df_oos.empty:
+#             df_oos = df_oos.sort_values("ds").tail(h)
+#             if main_col in df_oos.columns:
+#                 fc.loc[idx_fut, "mean"] = df_oos[main_col].to_numpy()
+#             if lower_col in df_oos.columns:
+#                 fc.loc[idx_fut, "lower"] = df_oos[lower_col].to_numpy()
+#             if upper_col in df_oos.columns:
+#                 fc.loc[idx_fut, "upper"] = df_oos[upper_col].to_numpy()
+
+#         # in-sample fitted values
+#         df_is = insample_df[insample_df["unique_id"] == name].copy()
+#         if not df_is.empty and main_col in df_is.columns:
+#             df_is = df_is.sort_values("ds")
+
+#             is_vals = df_is[main_col].to_numpy()
+#             if len(is_vals) >= len(idx_hist):
+#                 is_vals = is_vals[-len(idx_hist):]
+#             fc.loc[idx_hist, "is"] = is_vals
+
+#             if lower_col in df_is.columns:
+#                 is_lower_vals = df_is[lower_col].to_numpy()
+#                 if len(is_lower_vals) >= len(idx_hist):
+#                     is_lower_vals = is_lower_vals[-len(idx_hist):]
+#                 fc.loc[idx_hist, "is_lower"] = is_lower_vals
+
+#             if upper_col in df_is.columns:
+#                 is_upper_vals = df_is[upper_col].to_numpy()
+#                 if len(is_upper_vals) >= len(idx_hist):
+#                     is_upper_vals = is_upper_vals[-len(idx_hist):]
+#                 fc.loc[idx_hist, "is_upper"] = is_upper_vals
+
+#         key = f"AUTOARIMA|{str(steps)}|{name}"
+#         results[name] = {"model_key": key, "forecast": fc, "model": None}
+
+#     return results
+
 
 @register
 def ARIMA(y: pd.Series,

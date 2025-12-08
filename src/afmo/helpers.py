@@ -58,6 +58,167 @@ def fill_beginner_zeros(df, columns=None):
     
     return result
 
+# def prep_X(df):
+#     """
+#     Extract features, apply z-score normalization, fit PCA, and store all
+#     statistics required to reproduce the transformation later.
+
+#     Note:
+#         - `meta` contains only JSON-serializable types (lists, bool, None),
+#           no pandas Series and no model objects.
+#     """
+
+#     # If time series begin with zeros, set these zeros to NaN
+#     df_adapted = fill_beginner_zeros(df)
+
+#     # Extract features
+#     X_raw = extract_efficient_tsfresh_features(df_adapted)
+#     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+#     # z-score statistics from training data
+#     z_mu = X_raw.mean(axis=0)
+#     z_sigma = X_raw.std(axis=0, ddof=0).replace(0.0, 1.0)
+#     X_z = (X_raw - z_mu) / z_sigma
+
+#     # Fit PCA (or pipeline) on z-scored data
+#     X_reduced, pca_model, _ = fit_pca_feature_reducer(X_z)
+
+#     # Min/max on PCA space from training
+#     pca_min = X_reduced.min(axis=0)
+#     pca_max = X_reduced.max(axis=0)
+#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
+
+#     X_01 = (X_reduced - pca_min) / pca_denom
+
+#     # Convert everything that goes into meta to plain Python lists
+#     feature_columns = list(X_raw.columns)
+#     pca_columns = list(X_reduced.columns)
+
+#     z_mu_list = z_mu.astype(float).tolist()
+#     z_sigma_list = z_sigma.astype(float).tolist()
+#     pca_min_list = pca_min.astype(float).tolist()
+#     pca_max_list = pca_max.astype(float).tolist()
+
+#     # Find the PCA estimator inside a possible pipeline
+#     pca_estimator = pca_model
+#     if hasattr(pca_model, "steps"):  # e.g. sklearn.pipeline.Pipeline
+#         for _, step in reversed(pca_model.steps):
+#             if hasattr(step, "components_"):
+#                 pca_estimator = step
+#                 break
+
+#     components = getattr(pca_estimator, "components_", None)
+#     mean = getattr(pca_estimator, "mean_", None)
+#     explained_variance = getattr(pca_estimator, "explained_variance_", None)
+#     whiten = bool(getattr(pca_estimator, "whiten", False))
+
+#     if components is None:
+#         raise ValueError(
+#             "PCA estimator has no 'components_' attribute; "
+#             "cannot serialize PCA parameters into meta."
+#         )
+
+#     components_list = np.asarray(components, dtype=float).tolist()
+
+#     if mean is None:
+#         # Fallback if the estimator does not provide a mean_
+#         mean_list = [0.0] * len(feature_columns)
+#     else:
+#         mean_list = np.asarray(mean, dtype=float).tolist()
+
+#     if explained_variance is not None:
+#         explained_variance_list = np.asarray(explained_variance, dtype=float).tolist()
+#     else:
+#         explained_variance_list = None
+
+#     meta = {
+#         "feature_columns": feature_columns,
+#         "z_mu": z_mu_list,
+#         "z_sigma": z_sigma_list,
+#         "pca_columns": pca_columns,
+#         "pca_min": pca_min_list,
+#         "pca_max": pca_max_list,
+#         # PCA parameters as plain numbers/lists:
+#         "pca_components": components_list,             # 2D list: [n_components][n_features]
+#         "pca_mean": mean_list,                         # 1D list: [n_features]
+#         "pca_whiten": whiten,                          # bool
+#         "pca_explained_variance": explained_variance_list,  # 1D list or None
+#     }
+
+#     # Return signature and order unchanged
+#     return X_raw, X_reduced, pca_model, X_01, meta
+
+# def prep_x(df, pca_model, meta):
+#     """
+#     Apply the same transformation as in prep_X to new data.
+
+#     Note:
+#         - The argument `pca_model` is intentionally not used.
+#         - All required information is read from `meta`, which contains only
+#           basic Python types (lists, bool, None).
+#     """
+
+#     # If time series begin with zeros, set these zeros to NaN
+#     df_adapted = fill_beginner_zeros(df)
+
+#     # Extract features
+#     x_raw = extract_efficient_tsfresh_features(df_adapted)
+#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+#     # Align feature columns to training columns
+#     train_cols = meta["feature_columns"]
+#     x_raw_aligned = x_raw.reindex(columns=train_cols)
+#     x_raw_aligned = x_raw_aligned.apply(pd.to_numeric, errors="coerce")
+
+#     # z-score using statistics stored in meta
+#     z_mu = pd.Series(meta["z_mu"], index=train_cols, dtype=float)
+#     z_sigma = pd.Series(meta["z_sigma"], index=train_cols, dtype=float).replace(0.0, 1.0)
+
+#     x_z = (x_raw_aligned - z_mu) / z_sigma
+#     x_z = x_z.fillna(0.0)
+
+#     # Reconstruct PCA transform from meta only (ignore pca_model)
+#     pca_components = np.asarray(meta["pca_components"], dtype=float)   # (n_components, n_features)
+#     pca_mean = np.asarray(meta["pca_mean"], dtype=float)              # (n_features,)
+#     pca_whiten = bool(meta.get("pca_whiten", False))
+#     pca_explained_variance = meta.get("pca_explained_variance")
+
+#     if pca_explained_variance is not None:
+#         pca_explained_variance = np.asarray(pca_explained_variance, dtype=float)
+
+#     x_z_arr = x_z.to_numpy()
+
+#     # Center as in sklearn.PCA.transform
+#     if pca_mean is not None and pca_mean.size == x_z_arr.shape[1]:
+#         x_centered = x_z_arr - pca_mean
+#     else:
+#         x_centered = x_z_arr
+
+#     # Project onto principal components
+#     x_red_arr = x_centered.dot(pca_components.T)
+
+#     # Reproduce whitening behavior if used during training
+#     if pca_whiten and pca_explained_variance is not None:
+#         x_red_arr /= np.sqrt(pca_explained_variance)
+
+#     x_reduced = pd.DataFrame(
+#         x_red_arr,
+#         index=x_z.index,
+#         columns=meta["pca_columns"],
+#     )
+
+#     # Min/max scaling in PCA space
+#     pca_min = pd.Series(meta["pca_min"], index=meta["pca_columns"], dtype=float)
+#     pca_max = pd.Series(meta["pca_max"], index=meta["pca_columns"], dtype=float)
+#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
+
+#     x_scaled = (x_reduced - pca_min) / pca_denom
+#     x_scaled = x_scaled.fillna(0.0)
+
+#     # Return signature unchanged
+#     return x_scaled
+
+
 def prep_X(df):
     """
     Extract features, z-score, fit PCA, store all stats for later.
@@ -331,45 +492,48 @@ def fit_pca_feature_reducer(
     if len(all_nan_cols) > 0:
         Xn = Xn.drop(columns=all_nan_cols)
 
-    # Choose scaler
-    if scaler == "robust":
-        scaler_step = RobustScaler()
-    elif scaler == "standard":
-        scaler_step = StandardScaler()
-    else:
-        raise ValueError("scaler must be 'robust' or 'standard'.")
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        # Choose scaler
+        if scaler == "robust":
+            scaler_step = RobustScaler()
+        elif scaler == "standard":
+            scaler_step = StandardScaler()
+        else:
+            raise ValueError("scaler must be 'robust' or 'standard'.")
 
-    # First pass: PCA by variance retention
-    pca = PCA(n_components=var_keep, svd_solver="full", random_state=random_state)
-    pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca)])
-    pipe.fit(Xn.values)
-
-    # Clamp number of components to [min_components, max_components] and <= rank
-    n_kept = int(pipe.named_steps["pca"].n_components_)
-    rank_cap = int(min(Xn.shape[0], Xn.shape[1]))  # PCA can't exceed data rank
-    n_target = n_kept
-    n_target = min(n_target, max_components, rank_cap)
-    n_target = max(n_target, min(min_components, rank_cap))
-    if n_target != n_kept:
-        pca_cap = PCA(n_components=n_target, svd_solver="full", random_state=random_state)
-        pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca_cap)])
+        # First pass: PCA by variance retention
+        pca = PCA(n_components=var_keep, svd_solver="full", random_state=random_state)
+        pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca)])
         pipe.fit(Xn.values)
+
+        # Clamp number of components to [min_components, max_components] and <= rank
         n_kept = int(pipe.named_steps["pca"].n_components_)
+        rank_cap = int(min(Xn.shape[0], Xn.shape[1]))  # PCA can't exceed data rank
+        n_target = n_kept
+        n_target = min(n_target, max_components, rank_cap)
+        n_target = max(n_target, min(min_components, rank_cap))
+        if n_target != n_kept:
+            pca_cap = PCA(n_components=n_target, svd_solver="full", random_state=random_state)
+            pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca_cap)])
+            pipe.fit(Xn.values)
+            n_kept = int(pipe.named_steps["pca"].n_components_)
 
-    # persist feature order and scaler center for reproducible transforms
-    pipe.feature_names_fit_ = list(Xn.columns)
-    scaler_fitted = pipe.named_steps["scaler"]
-    if hasattr(scaler_fitted, "mean_") and scaler_fitted.mean_ is not None:
-        pipe.center_series_ = pd.Series(scaler_fitted.mean_, index=pipe.feature_names_fit_)
-    elif hasattr(scaler_fitted, "center_") and scaler_fitted.center_ is not None:
-        pipe.center_series_ = pd.Series(scaler_fitted.center_, index=pipe.feature_names_fit_)
-    else:
-        pipe.center_series_ = pd.Series(0.0, index=pipe.feature_names_fit_)
+        # persist feature order and scaler center for reproducible transforms
+        pipe.feature_names_fit_ = list(Xn.columns)
+        scaler_fitted = pipe.named_steps["scaler"]
+        if hasattr(scaler_fitted, "mean_") and scaler_fitted.mean_ is not None:
+            pipe.center_series_ = pd.Series(scaler_fitted.mean_, index=pipe.feature_names_fit_)
+        elif hasattr(scaler_fitted, "center_") and scaler_fitted.center_ is not None:
+            pipe.center_series_ = pd.Series(scaler_fitted.center_, index=pipe.feature_names_fit_)
+        else:
+            pipe.center_series_ = pd.Series(0.0, index=pipe.feature_names_fit_)
 
-    # Transform to reduced space
-    Z = pipe.transform(Xn.values)
-    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
-    X_reduced = pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
+        # Transform to reduced space
+        Z = pipe.transform(Xn.values)
+        pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
+        X_reduced = pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
 
     # Collect metadata for inspection/reports
     evr = pipe.named_steps["pca"].explained_variance_ratio_
@@ -409,7 +573,10 @@ def apply_pca_reducer(
 
     Xn = Xn.fillna(centers)
 
-    Z = fitted_pipe.transform(Xn.values)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        Z = fitted_pipe.transform(Xn.values)
     n_kept = fitted_pipe.named_steps["pca"].n_components_
     pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
     return pd.DataFrame(Z, index=Xn.index, columns=pc_cols)

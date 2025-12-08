@@ -7,7 +7,7 @@ def run_forecast_section():
     import numpy as np
     from utils.theme_utils import theme_header
     from utils.io_utils import _get_selected_series_list, infer_m_from_freq
-    from afmo.fc_models import get_fc_result
+    from afmo.fc_models import get_fc_result, get_fc_results
 
     # Page header with theme & session controls
     theme_header("Forecast & Accuracy", key="hdr_forecast")
@@ -56,7 +56,7 @@ def run_forecast_section():
     left, right = st.columns([1, 1])
     with left:
         from afmo.core.registry import FC_MODELS
-        available_modes = [n for n in FC_MODELS.keys()][:-1] # exclude LightGBM for now
+        available_modes = [n for n in FC_MODELS.keys()] # [:-1] # exclude LightGBM for now
         if not available_modes:
             available_modes = ["AUTOARIMA"]
         mode = st.selectbox(
@@ -203,6 +203,35 @@ def run_forecast_section():
                     st.session_state["model_params"][key] = {
                         'trend': trend,
                         'seasonal': seasonal,
+                        'm': m
+                    }
+                    st.session_state["forecasts"][key] = fc.copy()
+                    st.success(f"Stored forecast: {key}")
+                if st.session_state.get("_active_page") == "Forecast & Accuracy":
+                    st.plotly_chart(
+                    _plot_fc(data, series, fc, title=key),
+                    use_container_width=True
+                )
+                    
+    # LightGBM
+    if mode == "LightGBM":
+        with st.expander("LightGBM settings", expanded=True):
+            st.caption("Hyperparameters will be selected automatically.")
+            m = st.number_input("Seasonal period m", 0, 365, int(m_default), step=1, key="lgbm_m")
+
+        if st.button("Fit LightGBM (AUTO) & Forecast", key="btn_ets_auto"):
+            for series in sel_series:
+                with st.spinner(f"Fitting LightGBM (AUTO) for {series}…"):
+                    y_train = data[series].dropna()
+
+                    dict_res = get_fc_results(name="LightGBM", Y=data, steps=int(c_h), m=m)[y_train.name]
+                    key = dict_res["model_key"]
+                    fc = dict_res["forecast"]
+                    res = dict_res["model"]
+
+                    st.session_state["models"][key] = res
+                    st.session_state["model_name"][key] = mode
+                    st.session_state["model_params"][key] = {
                         'm': m
                     }
                     st.session_state["forecasts"][key] = fc.copy()

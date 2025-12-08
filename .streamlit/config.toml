@@ -1,0 +1,10 @@
+[server]
+maxUploadSize = 500  # in MB, e.g. 1024 = 1 GB
+
+[global]
+# unterdrückt die "use streamlit run"-Warnung bei direkter Ausführung
+showWarningOnDirectExecution = false
+
+[logger]
+# macht ALLE Streamlit-Logger ab "ERROR" laut (Warnings weg)
+level = "error"

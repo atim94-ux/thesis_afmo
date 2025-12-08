@@ -10,7 +10,7 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
-from afmo.split import split_df_train_val_test
+from afmo.split import split_df_train_val_test, cut_last_non_na
 from afmo.core.registry import FEATURES, FC_MODELS, PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, PREDICTOR_METRICS
 from afmo.features import get_feature_values
 from afmo.fc_models import get_fc_result, get_fc_results
@@ -67,7 +67,7 @@ def compute_fc_for_split(df_split: pd.DataFrame,
     Compute forecasts per series and return a dict keyed by series name (stringified).
     Uses registry implementation when available, else falls back to get_fc_result.
     """
-    dict_fc_results = get_fc_results(Y=df_split.iloc[:-fc_horizon], name=model_name, steps=fc_horizon, **model_params)
+    dict_fc_results = get_fc_results(Y=cut_last_non_na(df_split, fc_horizon), name=model_name, steps=fc_horizon, **model_params)
     return dict_fc_results
 
 def evaluate_fc(df_split: pd.DataFrame,
@@ -133,7 +133,7 @@ def build_features_train(df_split: pd.DataFrame, fc_horizon: int):
     IMPORTANT: keep index labels exactly as df_split.columns (no str()).
     """
     from .helpers import prep_X
-    X_raw, X_reduced, pca_pipe, X, meta = prep_X(df_split.iloc[:-fc_horizon])
+    X_raw, X_reduced, pca_pipe, X, meta = prep_X(cut_last_non_na(df_split, fc_horizon))
 
     return X_raw, X_reduced, pca_pipe, X, meta
 
@@ -142,7 +142,7 @@ def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_r
     Build feature matrix X_target using dict assembly to reduce pandas overhead.
     """
     from .helpers import prep_x
-    X_target = prep_x(Y_target.iloc[:-fc_horizon], pca_pipe_train, meta)
+    X_target = prep_x(cut_last_non_na(Y_target, fc_horizon), pca_pipe_train, meta)
 
     return X_target
 
@@ -151,7 +151,7 @@ def get_features_selected(df_split: pd.DataFrame, fc_horizon: int, freq: int):
     Build feature matrix X using dict assembly to reduce pandas overhead.
     IMPORTANT: keep index labels exactly as df_split.columns (no str()).
     """
-    df_train_part = df_split.iloc[:-fc_horizon]
+    df_train_part = cut_last_non_na(df_split, fc_horizon)
     feat_rows = {}
     for ts_name, series in df_train_part.items():
         feat_rows[ts_name] = get_feature_values(series, freq)  # keep original label
@@ -198,9 +198,8 @@ def make_predictions(df_split: pd.DataFrame,
             payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, meta=meta, X_train=X_train, X_target=X_target, fc_train=fc, df_cluster_train=df_cluster_train)
             per_ts, dict_info = get_pred_values(
                         name=predictor_name,
-                        df=df_train,
-                        Y=df_split.iloc[:-fc_horizon],
-                        Y_to_pred=df_split.iloc[:-fc_horizon],
+                        Y=df_train,
+                        Y_to_pred=cut_last_non_na(df_split, fc_horizon),
                         model_name=model_name,
                         model_params={
                             "__user__": dict(model_params),
@@ -1425,12 +1424,12 @@ def run_experiment_split(df: pd.DataFrame,
                 dict_df_cluster_train=dict_df_cluster_train
             )
             if split_name == "val":
+                out["splits"]["train"]["df_cluster_train"] = {}
                 for predictor in list(dict_info.keys()):
-                    out["splits"]["train"]["df_cluster_train"] = {}
                     out["splits"]["train"]["df_cluster_train"][predictor] = dict_info[predictor]["df_cluster_train"]
             if split_name == "val" or split_name == "test":
+                out["splits"][split_name]["df_cluster_target"] = {}
                 for predictor in list(dict_info.keys()):
-                    out["splits"][split_name]["df_cluster_target"] = {}
                     out["splits"][split_name]["df_cluster_target"][predictor] = dict_info[predictor]["df_cluster_target"]
         with timed(f"{split_name}: pred_eval"):
             pred_eval = evaluate_predictions(fc_eval, pred, PREDICTOR_METRICS)
