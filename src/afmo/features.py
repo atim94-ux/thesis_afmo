@@ -90,17 +90,22 @@ def _as_clean_series(y: pd.Series) -> pd.Series:
 def get_feature_names_by_group(group: str) -> list[str]:
     """
     Collects the names of all registered features that belong to a specific group.
-    Features are assigned to a group by setting the '.group' attribute on the function object.
+    Features are assigned to a group by setting the '.group' attribute (single group)
+    or '.groups' attribute (list of groups) on the function object.
 
     Args:
-        group: The name of the group to filter by (e.g., 'meta_learning').
+        group: The name of the group to filter by (e.g., 'meta_learning', 'study').
 
     Returns:
         A list of feature names.
     """
     names = []
     for name, func in FEATURES.items():
+        # Check single group attribute
         if hasattr(func, 'group') and func.group == group:
+            names.append(name)
+        # Check groups list attribute
+        elif hasattr(func, 'groups') and group in func.groups:
             names.append(name)
     return names
 
@@ -184,6 +189,7 @@ def adf_pvalue(y: pd.Series, period) -> Optional[float]:
 adf_pvalue.name = "ADF-p"
 adf_pvalue.note = "H0: unit root (non-stationary). Small p rejects H0."
 adf_pvalue.interpret = _interpret_adf
+adf_pvalue.group = 'study'
 
 # BDS p-value
 def _bds_pvalue(y: pd.Series, max_dim: int = 2) -> Optional[float]:
@@ -238,6 +244,7 @@ coefficient_of_variation.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("Low dispersion" if v < 0.2 else "Moderate dispersion" if v < 0.5 else "High dispersion")
 )
+coefficient_of_variation.group = 'study'
 
 # Hurst exponent
 def _hurst_exponent(y: pd.Series) -> Optional[float]:
@@ -335,6 +342,7 @@ def kpss_pvalue(y: pd.Series, period) -> Optional[float]:
 kpss_pvalue.name = "KPSS-p"
 kpss_pvalue.note = "H0: (trend-)stationary. Small p rejects H0."
 kpss_pvalue.interpret = _interpret_kpss
+kpss_pvalue.group = 'study'
 
 # Kurtosis
 def _kurtosis(y: pd.Series) -> Optional[float]:
@@ -387,6 +395,7 @@ def kurtosis(y: pd.Series, period) -> Optional[float]:
 kurtosis.name = "Kurtosis"
 kurtosis.note = "<=0.5 = normally distr., 0.5<y<=2 = heavy-tailed, >2 = very heavy-tailed."
 kurtosis.interpret = _interpret_kurtosis
+# Note: kurtosis is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 # Ljung–Box p-value
@@ -450,6 +459,7 @@ def ratio_zeros(y: pd.Series, period) -> Optional[float]:
 ratio_zeros.name = "Ratio Zeros"
 ratio_zeros.note = "Ratio of zeros from 0 (0%) to 1 (100%)."
 ratio_zeros.interpret = _interpret_ratio_zeros
+ratio_zeros.group = 'study'
 
 # Runs sign-change ratio
 def _interpret_runs_ratio(value):
@@ -659,6 +669,7 @@ def seasonal_strength(y: pd.Series, period) -> Optional[float]:
 seasonal_strength.name = "Seasonal sth."
 seasonal_strength.note = "Hyndman seasonal strength in [0, 1] based on STL decomposition."
 seasonal_strength.interpret = _interpret_seasonal_strength
+# Note: seasonal_strength is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 @register
@@ -671,6 +682,7 @@ def trend_strength(y: pd.Series, period) -> Optional[float]:
 trend_strength.name = "Trend sth."
 trend_strength.note = "Hyndman trend strength in [0, 1] based on STL decomposition."
 trend_strength.interpret = _interpret_trend_strength
+# Note: trend_strength is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Optional[float]:
@@ -769,7 +781,7 @@ def weighted_permutation_entropy(y: pd.Series, period) -> Optional[float]:
         return None
 weighted_permutation_entropy.name = "W. P. Entropy"
 weighted_permutation_entropy.note = "0 = predictable, 1 = highly complex/random."
-weighted_permutation_entropy.group = 'meta_learning'
+weighted_permutation_entropy.groups = ['meta_learning', 'study']  # Both groups
 weighted_permutation_entropy.interpret = _interpret_wpe
 
 
@@ -806,7 +818,7 @@ def trend_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
 
 trend_strength.name = "Trend Strength"
 trend_strength.note = "0 = no trend, 1 = strong trend."
-trend_strength.group = 'meta_learning'
+trend_strength.groups = ['meta_learning', 'study']  # Both groups
 trend_strength.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("No trend" if v < 0.1 else "Weak trend" if v < 0.4 else "Moderate trend" if v < 0.7 else "Strong trend")
@@ -843,7 +855,7 @@ def seasonal_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
 
 seasonal_strength.name = "Seasonal Strength"
 seasonal_strength.note = "0 = no seasonality, 1 = strong seasonality."
-seasonal_strength.group = 'meta_learning'
+seasonal_strength.groups = ['meta_learning', 'study']  # Both groups
 seasonal_strength.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     (
@@ -959,7 +971,7 @@ def kurtosis(y: pd.Series, *args, **kwargs) -> Optional[float]:
 
 kurtosis.name = "Kurtosis"
 kurtosis.note = "Measure of tail heaviness."
-kurtosis.group = 'meta_learning'
+kurtosis.groups = ['meta_learning', 'study']  # Both groups
 kurtosis.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("Light-tailed" if v < 0 else "Normal" if v < 3 else "Heavy-tailed")

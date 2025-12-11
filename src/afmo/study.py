@@ -160,14 +160,25 @@ def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_r
 def get_features_selected(df_split: pd.DataFrame, fc_horizon: int, freq: int):
     """
     Build feature matrix X using dict assembly to reduce pandas overhead.
+    Only includes features from the 'study' group for evaluation display.
     IMPORTANT: keep index labels exactly as df_split.columns (no str()).
     """
+    from .features import get_feature_names_by_group
+
     df_train_part = df_split.iloc[:-fc_horizon]
     feat_rows = {}
     for ts_name, series in df_train_part.items():
         feat_rows[ts_name] = get_feature_values(series, freq)  # keep original label
     X = pd.DataFrame.from_dict(feat_rows, orient="index")
     X = _sanitize_features_df(X)
+
+    # Filter to only study group features
+    study_features = get_feature_names_by_group('study')
+    if study_features:
+        available_study_features = [f for f in study_features if f in X.columns]
+        if available_study_features:
+            X = X[available_study_features]
+
     return X
 
 def make_predictions(df_split: pd.DataFrame,
@@ -1468,7 +1479,8 @@ def run_experiment_split(df: pd.DataFrame,
                 out["meta_model_path"] = training_results['model_path']
                 print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
             else:
-                print(f"[META-LEARNING] Warning: Training failed, no model saved")
+                error_msg = training_results.get('error', 'Unknown error')
+                print(f"[META-LEARNING] Warning: Training failed - {error_msg}")
                 out["meta_model_path"] = None
     
     if split_name != "train":
@@ -1709,7 +1721,8 @@ def run_experiment(df: pd.DataFrame,
                     out["meta_model_path"] = training_results['model_path']
                     print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
                 else:
-                    print(f"[META-LEARNING] Warning: Training failed, no model saved")
+                    error_msg = training_results.get('error', 'Unknown error')
+                    print(f"[META-LEARNING] Warning: Training failed - {error_msg}")
                     out["meta_model_path"] = None
         
         # for val and test only

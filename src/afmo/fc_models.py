@@ -808,6 +808,7 @@ def LightGBM(Y: pd.DataFrame,
     
     # Only log for multiple series (skip single-series calls from meta-learning)
     log_enabled = n_series > 1
+    log_enabled = False # temporarily disable logging
     
     start_time = _time.time()
     log_interval = max(1, min(n_series // 10, 10))

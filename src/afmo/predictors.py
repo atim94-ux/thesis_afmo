@@ -487,12 +487,13 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
     n = 5
     # Load side-channel payload, if present
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -836,12 +837,13 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
     """ClKMeansCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -1050,12 +1052,13 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
     """ClHierCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -1248,12 +1251,13 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
     """ClDensityCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -1601,6 +1605,14 @@ def best_method(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc
                     model_name=model_name,
                     model_params=model_params,
                     fc_horizon=int(fc_horizon),
+                    # Pass feature data for clustering-based predictors
+                    Y=Y_train,
+                    Y_train=Y_train,
+                    X_train=X_train,
+                    X_raw_train=X_raw_train,
+                    X_reduced_train=X_reduced_train,
+                    pca_pipe_train=pca_pipe_train,
+                    meta=meta,
                 )
             if (i + 1) % 5 == 0 or i + 1 == len(ts_list):
                 print(f"[AUTO]   Series {i+1}/{len(ts_list)}: {ts}")
@@ -1766,8 +1778,6 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     
     Parameters match other predictors: (Y_to_pred, model_name, model_params, fc_horizon, ...)
     """
-    import pickle
-    from pathlib import Path
 
     # Extract dataset from kwargs for automatic training
     df = kwargs.get('df', None)

@@ -264,16 +264,31 @@ def train_and_save_meta_model(
     meta_feature_names = get_feature_names_by_group('meta_learning')
     min_train_length = horizon * 2
 
+    # Minimum length requirement: need at least horizon*3 for meaningful training
+    min_series_length = horizon * 3
+    
     print(f"Generating training data for {num_columns} series with horizon {horizon} (using {n_jobs} jobs)...")
+    print(f"  Minimum series length required: {min_series_length} points (horizon * 3)")
 
     # Step 1.1: Prepare series-level tasks (OPTIMIZED: series-wise instead of window-wise)
     if progress_callback:
         progress_callback(0, 100, "Step 1/3: Preparing series tasks...")
     
     series_tasks = []
+    skipped_short = 0
+    skipped_empty = 0
+    series_lengths = []
+    
     for i, col in enumerate(data.columns):
         y = data[col].dropna()
-        if y.empty or len(y) < horizon * 3:
+        if y.empty:
+            skipped_empty += 1
+            continue
+        
+        series_lengths.append(len(y))
+        
+        if len(y) < min_series_length:
+            skipped_short += 1
             continue
         
         # One task per series (processes all windows internally)
@@ -285,8 +300,24 @@ def train_and_save_meta_model(
             progress = min(5, int((i + 1) / num_columns * 5))
             progress_callback(progress, 100, f"Step 1/3: Preparing series ({i+1}/{num_columns})...")
 
+    # Debug output
+    if series_lengths:
+        import numpy as np
+        len_min, len_max, len_median = min(series_lengths), max(series_lengths), int(np.median(series_lengths))
+        print(f"  Series length stats: min={len_min}, max={len_max}, median={len_median}")
+        
+        # Warning if series are too short
+        if len_max < min_series_length:
+            print(f"\n  ⚠️  WARNING: All series are too short for Meta-Learning!")
+            print(f"      Your series have {len_max} points max, but horizon={horizon} requires {min_series_length} points minimum.")
+            print(f"      Consider using a smaller horizon (e.g., horizon={len_max // 3}) or longer time series.")
+            print(f"      Meta-Learning will be SKIPPED for this dataset.\n")
+    
+    print(f"  Skipped: {skipped_empty} empty, {skipped_short} too short (< {min_series_length} points)")
+    print(f"  Valid series for training: {len(series_tasks)}/{num_columns}")
+
     if not series_tasks:
-        return {"error": "No valid training data generated"}
+        return {"error": f"No valid training data - all {num_columns} series are too short (need >= {min_series_length} points for horizon={horizon})"}
 
     # Step 1.2: Execute in parallel with progress tracking (SERIES-WISE PARALLELIZATION)
     if progress_callback:
