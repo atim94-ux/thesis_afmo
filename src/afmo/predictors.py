@@ -8,6 +8,9 @@ them via the central :data:`EVALUATORS` registry using :func:`register_evaluator
 
 from __future__ import annotations
 from typing import Optional
+from functools import lru_cache
+import pickle
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
@@ -23,6 +26,38 @@ from afmo.helpers import find_nearest_series_euclidean
 
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
+
+
+# ============================================================
+# MODEL CACHING (Optimization #5: LRU Cache for loaded models)
+# ============================================================
+
+@lru_cache(maxsize=8)
+def _load_meta_model_cached(path: str) -> dict:
+    """
+    Load meta-model from disk with LRU caching.
+    
+    This prevents repeated disk I/O when the same model is used
+    multiple times in a session.
+    
+    Parameters
+    ----------
+    path : str
+        Path to the pickled meta-model file.
+        
+    Returns
+    -------
+    dict
+        The loaded model bundle.
+    """
+    with open(Path(path), "rb") as f:
+        return pickle.load(f)
+
+
+def clear_meta_model_cache():
+    """Clear the meta-model cache (useful for testing or memory management)."""
+    _load_meta_model_cached.cache_clear()
+
 
 def compute_pred(name, y, **kwargs):
     func = PREDICTORS.get(name)
@@ -45,7 +80,7 @@ def get_pred_value(name, y, **kwargs):
     except Exception:
         # Very defensive fallback: empty dict on failure
         return {}, {}
-    
+
 def compute_preds(name, **kwargs):
     # try:
     #     Y = kwargs["Y"]
@@ -60,7 +95,7 @@ def compute_preds(name, **kwargs):
         return {}, {}
 
     try:
-        res = Parallel(n_jobs=-1)(delayed(_safe_call)(col) for col in Y.columns)
+        res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(col) for col in Y.columns)
     except Exception:
         # Fallback
         res = [_safe_call(col) for col in Y.columns]
@@ -205,7 +240,8 @@ def insample(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_ho
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    # Use threading backend to avoid LightGBM/fork crash on macOS
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -349,7 +385,8 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    # Use threading backend to avoid LightGBM/fork crash on macOS
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, {}
 backtest_k.name = "Backtest"
@@ -438,7 +475,7 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
             return out
         except Exception:
             return {}
-    list_dict_res = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_dict_res = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_dict_res[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
     return out, {}
@@ -450,12 +487,13 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
     n = 5
     # Load side-channel payload, if present
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -524,7 +562,6 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
     # get Y_train
     if Y_train is None:
         Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
-        
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -589,7 +626,7 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     return out, dict_info
@@ -800,12 +837,13 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
     """ClKMeansCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -874,7 +912,6 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
     # get Y_train
     if Y_train is None:
         Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
-        
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -900,7 +937,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
                 warnings.filterwarnings(
                     "ignore",
                     category=UserWarning,
-                    module=r"^tslearn(\.|$)" 
+                    module=r"^tslearn(\.|$)"
                 )
                 # build the research using parameters
                 model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean', random_state=42)
@@ -997,7 +1034,7 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
     # create df_cluster_target
@@ -1015,12 +1052,13 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
     """ClHierCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -1185,7 +1223,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
         if any(d.isna().any().any() for d in dict_res.values()):
             print('ZZZ preds are nan ', Y_train, Y_train.sum(), fc_train, y_sets)
             raise Exception('preds are nan ', Y_train, Y_train.sum(), fc_train, y_sets)
-        
+
         return dict_res, {'nearest_ts': nearest_ts, 'label': labels_val}
     def _safe_call(func, y):
         try:
@@ -1195,7 +1233,7 @@ def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1213,12 +1251,13 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
     """ClDensityCV."""
     n = 5
 
-    # Split model_params into meta (payload etc.) and user (real hyperparams)
-    meta = (model_params or {}).get("__meta__", {})
+    # Split model_params into _mp_meta (payload etc.) and user (real hyperparams)
+    # Note: Do NOT overwrite meta parameter here - it may contain feature metadata from caller
+    _mp_meta = (model_params or {}).get("__meta__", {})
     user = (model_params or {}).get("__user__", model_params or {})
-    # Load side-channel payload (path is inside meta)
+    # Load side-channel payload (path is inside _mp_meta)
     import os
-    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
     # Fill only if still None; support both keys fc_train / list_fc
     if payload_path and os.path.exists(payload_path):
         import pickle
@@ -1459,9 +1498,9 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
         if any(d.isna().any().any() for d in dict_res.values()):
             print('ZZZ preds are nan ', Y_train, Y_train.sum(), fc_train, y_sets)
             raise Exception('preds are nan ', Y_train, Y_train.sum(), fc_train, y_sets)
-        
+
         return dict_res, {'nearest_ts': nearest_ts, 'label': labels_val}
-    
+
     def _safe_call(func, y):
         try:
             a, b = func(y)
@@ -1470,7 +1509,7 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
             return a, b
         except Exception:
             return {}, {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count][0] for count, y_name in enumerate(Y_to_pred.columns)}
     dict_info['per_ts'] = {y_name: list_results[count][1] for count, y_name in enumerate(Y_to_pred.columns)}
         # create df_cluster_target
@@ -1484,8 +1523,14 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
 cl_density_cv.name = "Density"
 
 @register
-def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, **kwargs):
+def best_method(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, n=5, *, Y: Optional[pd.DataFrame] = None, **kwargs):
     """Determine Best Method based on features of the whole data set."""
+    # Extract Y from kwargs if not provided (when called via get_pred_value)
+    if Y is None:
+        Y = kwargs.get('Y') or kwargs.get('df')
+    if Y is None or (isinstance(Y, pd.DataFrame) and Y.empty):
+        raise ValueError("best_method requires Y (full dataset) to be provided via Y or df parameter")
+    
     Y_train = split_windows(cut_last_non_na(Y, fc_horizon), n, fc_horizon)
     from .helpers import prep_X
     X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -1498,9 +1543,11 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
         dict_features_y = {feature: x[feature].squeeze() for feature in x.columns}
         # nearest series
         nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=int(min(np.ceil(len(Y.columns)*0.1), 10)))
+        print(f"[AUTO] Found {len(nearest_ts)} nearest series for comparison")
         # fc results
         y_sets = []
-        for ts in list(nearest_ts.index):
+        print(f"[AUTO] Generating forecasts for nearest series...")
+        for i, ts in enumerate(list(nearest_ts.index)):
             s = Y_train[ts]
             # Train on the window's history and validate on the last H points
             y_train = s.iloc[:-fc_horizon]
@@ -1515,9 +1562,11 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
             y_high = df_fc["upper"].dropna()
             if len(y_pred) == fc_horizon:
                 y_sets.append((y_true, y_pred, y_train, y_low, y_high))
+            print(f"[AUTO] Forecast {i+1}/{len(nearest_ts)}: {ts}")
+        print(f"[AUTO] Generated {len(y_sets)} valid forecast sets")
 
         # Evaluate metrics using the cached forecasts
-        names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_METRICS_SCORES.items()]
+        names_fc_metric_scores = list(FC_METRICS_SCORES.keys())#[getattr(f, "name", k) for k, f in FC_F_SCORES.items()]
         subnames_fc_metrics = [list(get_metric_value(name=name, y_true=y_sets[0][0], y_pred=y_sets[0][1], y_past=y_sets[0][2], y_low=y_sets[0][3], y_high=y_sets[0][4]).keys()) for name in names_fc_metric_scores]
         dict_res = {}
         for count_name, name in enumerate(names_fc_metric_scores):
@@ -1535,20 +1584,38 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
 
         # Build predictions per evaluator × ts
         evaluator_names = [getattr(f, "name", k) for k, f in PREDICTORS.items()]
-        dict_preds = {e: {} for e in evaluator_names[:-1]}
+        # Exclude "BestMethod" specifically to avoid circular dependency
+        evaluator_names_filtered = [name for name in evaluator_names if name != "BestMethod"]
+        dict_preds = {e: {} for e in evaluator_names_filtered}
         ts_list = list(nearest_ts.index)
 
+        print(f"[AUTO] Evaluating {len(evaluator_names_filtered)} predictors on {len(ts_list)} series...")
         # get evaluations from each evaluator for splitted df
-        for count, e in enumerate(evaluator_names[:-1]):
+        for count, e in enumerate(evaluator_names_filtered):
+            print(f"[AUTO] Evaluating predictor {count+1}/{len(evaluator_names_filtered)}: {e}")
             for i, ts in enumerate(ts_list):
+                # Find the original function name for get_pred_value
+                original_name = next((k for k, f in PREDICTORS.items() if getattr(f, "name", k) == e), None)
+                if original_name is None:
+                    continue
                 dict_preds[e][ts], _ = get_pred_value(
-                    name=list(PREDICTORS.items())[count][0],
+                    name=original_name,
                     df=Y_train.iloc[:-fc_horizon],
                     y=Y_train[ts].iloc[:-fc_horizon],
                     model_name=model_name,
                     model_params=model_params,
                     fc_horizon=int(fc_horizon),
+                    # Pass feature data for clustering-based predictors
+                    Y=Y_train,
+                    Y_train=Y_train,
+                    X_train=X_train,
+                    X_raw_train=X_raw_train,
+                    X_reduced_train=X_reduced_train,
+                    pca_pipe_train=pca_pipe_train,
+                    meta=meta,
                 )
+            if (i + 1) % 5 == 0 or i + 1 == len(ts_list):
+                print(f"[AUTO]   Series {i+1}/{len(ts_list)}: {ts}")
 
         # Extract the actual summary for each metric into a plain dictionary for easy access
         actual_summary = {}
@@ -1593,15 +1660,24 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
                 mean_vals, lower_vals, upper_vals = [], [], []
                 for ts in ts_list:
                     entry = ts_dict.get(ts, None)
+                    if entry is None:
+                        continue
                     # Expected shape is {metric_name: DataFrame with 'mean','lower','upper'}
-                    metric_pred = entry.get(m, None) if isinstance(entry, dict) else entry
+                    if isinstance(entry, dict):
+                        metric_pred = entry.get(m, None)
+                    else:
+                        metric_pred = entry
                     pm, pl, pu = _triplet(metric_pred)
-                    mean_vals.append(pm)
-                    lower_vals.append(pl)
-                    upper_vals.append(pu)
-                pm = float(np.nanmean(mean_vals)) if len(mean_vals) else np.nan
-                pl = float(np.nanmean(lower_vals)) if len(lower_vals) else np.nan
-                pu = float(np.nanmean(upper_vals)) if len(upper_vals) else np.nan
+                    if not (np.isnan(pm) and np.isnan(pl) and np.isnan(pu)):
+                        mean_vals.append(pm)
+                        lower_vals.append(pl)
+                        upper_vals.append(pu)
+                
+                # Suppress warnings for empty arrays and handle them properly
+                with np.errstate(invalid='ignore'):
+                    pm = float(np.nanmean(mean_vals)) if len(mean_vals) > 0 else np.nan
+                    pl = float(np.nanmean(lower_vals)) if len(lower_vals) > 0 else np.nan
+                    pu = float(np.nanmean(upper_vals)) if len(upper_vals) > 0 else np.nan
                 pred_summary[e][m] = {SCORE_KEY_MEAN: pm, SCORE_KEY_LOWER: pl, SCORE_KEY_UPPER: pu}
 
         # Evaluate means via absolute deviation; evaluate intervals via coverage (inside = 0 error, outside = 1)
@@ -1627,8 +1703,10 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
                         l, u = u, l
                     interval_misses.append(0.0 if (l <= a[SCORE_KEY_MEAN] <= u) else 1.0)
 
-            mean_err_agg[e] = float(np.nanmean(mean_errs)) if mean_errs else np.inf
-            int_err_agg[e]  = float(np.nanmean(interval_misses)) if interval_misses else np.inf
+            # Suppress warnings for empty arrays
+            with np.errstate(invalid='ignore'):
+                mean_err_agg[e] = float(np.nanmean(mean_errs)) if mean_errs else np.inf
+                int_err_agg[e]  = float(np.nanmean(interval_misses)) if interval_misses else np.inf
 
         # Rank both criteria (lower is better in both), blend 50/50, and pick the best
         rank_mean = pd.Series(mean_err_agg).rank(ascending=True, method="average")
@@ -1645,17 +1723,35 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
             "combined_rank": combined_rank
         }).sort_values("combined_rank")
 
-        dict_res_best, _ = get_pred_value(
-                name=next((f.__name__ for f in PREDICTORS.values()
-                    if getattr(f, "name", None) == best_evaluator), None),
-                df=Y,
-                y=y,
-                model_name=model_name,
-                model_params=model_params,
-                fc_horizon=int(fc_horizon),
-            )
+        print(f"[AUTO] Ranking results:")
+        for idx, row in ranking_df.iterrows():
+            print(f"[AUTO]   {idx}: mean_error={row['mean_error']:.4f}, interval_miss={row['interval_miss_rate']:.4f}, combined_rank={row['combined_rank']:.2f}")
+        print(f"[AUTO] Selected best predictor: {best_evaluator}")
+
+        print(f"[AUTO] Running final evaluation with best predictor...")
+        best_func_name = next((f.__name__ for f in PREDICTORS.values()
+                  if getattr(f, "name", None) == best_evaluator), None)
+        if best_func_name is None:
+            print(f"[AUTO] Warning: Could not find function name for '{best_evaluator}'")
+            return {}
+        
+        dict_res_best, info_best = get_pred_value(
+            name=best_func_name,
+            df=Y,
+            y=y,
+            model_name=model_name,
+            model_params=model_params,
+            fc_horizon=int(fc_horizon),
+        )
+        
+        if not dict_res_best:
+            print(f"[AUTO] Warning: Final evaluation returned empty results for '{best_evaluator}'")
+            print(f"[AUTO] Info: {info_best}")
+        else:
+            print(f"[AUTO] Final evaluation returned {len(dict_res_best)} metrics")
+        
         return dict_res_best
-    
+
     def _safe_call(func, y):
         try:
             a = func(y)
@@ -1664,8 +1760,324 @@ def best_method(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model
             return a
         except Exception:
             return {}
-    list_results = Parallel(n_jobs=-1)(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
+    list_results = Parallel(n_jobs=-1, prefer="threads")(delayed(_safe_call)(get_pred_y, y.dropna()) for y_name, y in Y_to_pred.items())
     out = {y_name: list_results[count] for count, y_name in enumerate(Y_to_pred.columns)}
 
+    print(f"[AUTO] Best method evaluation completed for {len(Y_to_pred.columns)} series")
     return out, {}
 best_method.name = "BestMethod"
+
+
+@register
+def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int,
+                            *, model_path: Optional[str] = None, **kwargs):
+    """Meta-Learning: estimate metrics using a fitted regressor bundle.
+
+    If `model_path` is provided, loads a pre-trained model.
+    If no model is provided, automatically trains a new model using the entire dataset.
+    
+    Parameters match other predictors: (Y_to_pred, model_name, model_params, fc_horizon, ...)
+    """
+
+    # Extract dataset from kwargs for automatic training
+    df = kwargs.get('df', None)
+
+    # Try to get model path from different sources
+    final_model_path = model_path
+    if final_model_path is None and model_params:
+        final_model_path = (model_params.get("__meta__", {}) or {}).get("meta_model_path")
+    if final_model_path is None:
+        final_model_path = kwargs.get("meta_model_path")
+    
+    # Handle uploaded file from Streamlit
+    meta_model_file = kwargs.get("meta_model_file")
+    if meta_model_file is not None and final_model_path is None:
+        # Save uploaded file to a temporary location
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp_file:
+            tmp_file.write(meta_model_file.read())
+            final_model_path = tmp_file.name
+            # Rewind the file for potential re-reads
+            meta_model_file.seek(0)
+
+    # If no model path provided, train automatically using available data
+    if not final_model_path:
+        try:
+            from .meta_trainer import train_and_save_meta_model
+
+            # Use df if provided, otherwise try to use Y_to_pred as training data
+            training_data = df if df is not None else Y_to_pred
+            
+            if training_data is None or len(training_data.columns) == 0:
+                return {col: {} for col in Y_to_pred.columns}, {"error": "No dataset available for auto-training"}
+
+            # Create a temporary file for the model
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp_file:
+                tmp_model_path = tmp_file.name
+
+            # Train the model using the available dataset
+            print(f"Auto-training meta-learning model on dataset with {len(training_data.columns)} series...")
+            # Use default parameters for automatic training
+            # Adjust n_windows based on data size to ensure we have enough training samples
+            min_required_length = (fc_horizon or 12) * 3
+            max_windows = 5
+            # Reduce windows if data is small
+            for col in training_data.columns:
+                series_len = len(training_data[col].dropna())
+                if series_len < min_required_length:
+                    max_windows = min(max_windows, max(1, (series_len - min_required_length) // (fc_horizon or 12)))
+            
+            training_results = train_and_save_meta_model(
+                data=training_data,
+                target_model_family=model_name or "LightGBM",
+                target_output_name="metric",
+                horizon=fc_horizon or 12,
+                ground_truth_mode="fast",
+                n_windows=max(1, max_windows),
+                model_path=tmp_model_path,
+                n_jobs=-1
+            )
+
+            # Get the model path from training results
+            final_model_path = training_results.get('model_path')
+            if not final_model_path or 'error' in training_results:
+                error_msg = training_results.get('error', 'Auto-training completed but no model path returned')
+                print(f"Auto-training failed: {error_msg}")
+                return {col: {} for col in Y_to_pred.columns}, {"error": error_msg}
+
+            # Store the model path for potential reuse
+            if model_params is None:
+                model_params = {}
+            if "__meta__" not in model_params:
+                model_params["__meta__"] = {}
+            model_params["__meta__"]["meta_model_path"] = final_model_path
+
+            # Mark this as a temporary file for cleanup
+            model_params["__meta__"]["is_temporary"] = True
+            print(f"Auto-training completed successfully. Model saved to: {final_model_path}")
+
+        except Exception as e:
+            import traceback
+            print(f"Auto-training failed: {e}")
+            print(traceback.format_exc())
+            return {col: {} for col in Y_to_pred.columns}, {"error": f"Auto-training failed: {e}"}
+
+    if not final_model_path:
+        return {col: {} for col in Y_to_pred.columns}, {"error": "No meta-model path was provided and auto-training not possible (no dataset available)."}
+
+    # Log inference mode (pre-trained model found, no training needed)
+    n_series = len(Y_to_pred.columns) if Y_to_pred is not None else 0
+    print(f"[META-LEARNING] Using pre-trained model for inference on {n_series} series...")
+
+    # Use LRU-cached model loading to avoid repeated disk I/O
+    try:
+        models = _load_meta_model_cached(str(final_model_path))
+    except FileNotFoundError:
+        return {col: {} for col in Y_to_pred.columns}, {"error": f"Meta-model file not found at: {final_model_path}"}
+    except Exception as e:
+        return {col: {} for col in Y_to_pred.columns}, {"error": f"Failed to load meta-model: {e}"}
+
+    # Import metrics modules to ensure registration
+    from . import fc_metrics_predictability, fc_metrics_effectiveness
+    from .core.registry import FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, FC_METRICS_SCORES
+    from afmo import get_feature_names_by_group, compute_features
+    
+    meta_feature_names = get_feature_names_by_group('meta_learning')
+    all_metrics = list(FC_METRICS_PREDICTABILITY.keys()) + list(FC_METRICS_EFFECTIVENESS.keys())
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
+    predictability_metrics = list(FC_METRICS_PREDICTABILITY.keys())
+    effectiveness_metrics = list(FC_METRICS_EFFECTIVENESS.keys())
+    
+    meta = models.get("__meta__", {})
+    feature_names = meta.get("feature_names", [])
+    scaler = meta.get("scaler", None)
+    feature_stats = meta.get('feature_stats', {})
+    residual_quantiles = meta.get("residual_quantiles", {})
+    
+    info = {"model_path": str(final_model_path)}
+    
+    # ---------------------------------------------------------------
+    # Batch feature computation: compute all features for all series
+    # ---------------------------------------------------------------
+
+    def _compute_features_for_series(y):
+        """Compute features for a single series."""
+        try:
+            freq = pd.infer_freq(y.index)
+        except:
+            freq = None
+        feats = compute_features(y.dropna(), freq=freq, features=meta_feature_names)
+        feats['horizon'] = float(fc_horizon)
+        feats['series_length'] = float(len(y.dropna()))
+        return feats
+    
+    # Compute features in parallel for all series
+    series_list = [(y_name, Y_to_pred[y_name]) for y_name in Y_to_pred.columns]
+    all_feats_list = Parallel(n_jobs=-1, prefer="threads")(
+        delayed(_compute_features_for_series)(y) for _, y in series_list
+    )
+    
+    # Build batch feature DataFrame (all series at once)
+    all_feats_df = pd.DataFrame(all_feats_list, index=Y_to_pred.columns)
+    
+    # Align columns and handle missing features
+    for col in feature_names:
+        if col not in all_feats_df.columns:
+            all_feats_df[col] = np.nan
+    
+    if feature_names:
+        all_feats_df = all_feats_df[feature_names].astype(float)
+    else:
+        all_feats_df = all_feats_df.astype(float)
+    
+    # Fill NaNs with column means
+    col_means = all_feats_df.mean(numeric_only=True)
+    all_feats_df = all_feats_df.fillna(col_means)
+    
+    # Store unscaled features for OOD detection
+    unscaled_feats_df = all_feats_df.copy()
+    
+    # Scale features if scaler exists
+    if scaler is not None:
+        try:
+            all_feats_df = pd.DataFrame(
+                scaler.transform(all_feats_df), 
+                index=all_feats_df.index,
+                columns=feature_names
+            )
+        except Exception as e:
+            print(f"Warning: Failed to scale features: {e}")
+    
+    # ---------------------------------------------------------------
+    # Out-of-distribution (OOD) detection
+    # ---------------------------------------------------------------
+
+    ood_results = {}
+    if feature_stats:
+        for series_name in all_feats_df.index:
+            ood_features = []
+            for feat_name in unscaled_feats_df.columns:
+                if feat_name in feature_stats:
+                    feat_val = unscaled_feats_df.loc[series_name, feat_name]
+                    stats = feature_stats[feat_name]
+                    q01 = stats.get('q01', float('-inf'))
+                    q99 = stats.get('q99', float('inf'))
+                    if feat_val < q01 or feat_val > q99:
+                        ood_features.append(feat_name)
+            ood_results[series_name] = ood_features
+    
+    # ---------------------------------------------------------------
+    # Batch predictions: predict all series at once for each metric
+    # ---------------------------------------------------------------
+
+    # Store all predictions: {metric_name: DataFrame with columns [mean, lower, upper], index=series}
+    batch_predictions = {}
+    
+    for metric_name in all_metrics:
+        pipeline_mean = models.get(metric_name)
+        if pipeline_mean is None:
+            continue
+        
+        try:
+            # Predict all series at once
+            mean_preds = pipeline_mean.predict(all_feats_df)
+        except Exception as e:
+            print(f"Warning: Failed to predict {metric_name}: {e}")
+            continue
+        
+        # Try quantile predictions
+        pipeline_q05 = models.get(f"{metric_name}__q05")
+        pipeline_q95 = models.get(f"{metric_name}__q95")
+        
+        if pipeline_q05 is not None and pipeline_q95 is not None:
+            try:
+                lower_preds = pipeline_q05.predict(all_feats_df)
+                upper_preds = pipeline_q95.predict(all_feats_df)
+            except:
+                lower_preds = mean_preds * 0.8
+                upper_preds = mean_preds * 1.2
+        else:
+            # Fallback: use residual quantiles
+            if metric_name in residual_quantiles:
+                q05, q95 = residual_quantiles[metric_name]
+                lower_preds = mean_preds + q05
+                upper_preds = mean_preds + q95
+            else:
+                lower_preds = mean_preds * 0.8
+                upper_preds = mean_preds * 1.2
+        
+        # Clip bounded metrics to [0, 1]
+        metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
+        if metric_func and getattr(metric_func, 'bounded_01', False):
+            mean_preds = np.clip(mean_preds, 0, 1)
+            lower_preds = np.clip(lower_preds, 0, 1)
+            upper_preds = np.clip(upper_preds, 0, 1)
+        
+        batch_predictions[metric_name] = pd.DataFrame({
+            'mean': mean_preds,
+            'lower': lower_preds,
+            'upper': upper_preds
+        }, index=all_feats_df.index)
+    
+    # ---------------------------------------------------------------
+    # Build results per series
+    # ---------------------------------------------------------------
+
+    out = {}
+    # Store OOD info in the info dict (not in results, which breaks table rendering)
+    info['ood_warnings'] = {}
+    
+    for series_name in Y_to_pred.columns:
+        dict_res = {}
+        
+        # Store OOD warning in info dict (not in results - breaks UI table rendering)
+        if series_name in ood_results and ood_results[series_name]:
+            info['ood_warnings'][series_name] = ood_results[series_name]
+        
+        individual_predictions = {}
+        
+        # Extract predictions for this series
+        for metric_name, pred_df in batch_predictions.items():
+            if series_name in pred_df.index:
+                row = pred_df.loc[series_name]
+                dfm = pd.DataFrame([[row['mean'], row['lower'], row['upper']]], 
+                                   columns=["mean", "lower", "upper"])
+                individual_predictions[metric_name] = np.around(dfm, 4)
+        
+        # Compute aggregate scores
+        for score_name in names_fc_metric_scores:
+            if score_name == "predictability":
+                values = [float(individual_predictions[m].iloc[0]['mean']) 
+                          for m in predictability_metrics if m in individual_predictions]
+                if values:
+                    score = np.mean(values)
+                    df_score = pd.DataFrame(
+                        [[score, max(0.0, score * 0.8), min(1.0, score * 1.2)]],
+                        columns=["mean", "lower", "upper"]
+                    )
+                    dict_res["predictability"] = np.around(df_score, 4)
+                    for m in predictability_metrics:
+                        if m in individual_predictions:
+                            dict_res[m] = individual_predictions[m]
+            
+            elif score_name == "effectiveness":
+                values = [float(individual_predictions[m].iloc[0]['mean']) 
+                          for m in effectiveness_metrics if m in individual_predictions]
+                if values:
+                    score = np.mean(values)
+                    df_score = pd.DataFrame(
+                        [[score, max(0.0, score * 0.8), min(1.0, score * 1.2)]],
+                        columns=["mean", "lower", "upper"]
+                    )
+                    dict_res["effectiveness"] = np.around(df_score, 4)
+                    for m in effectiveness_metrics:
+                        if m in individual_predictions:
+                            dict_res[m] = individual_predictions[m]
+        
+        out[series_name] = dict_res
+    
+    return out, info
+
+
+meta_learning_regressor.name = "Meta-Learning"

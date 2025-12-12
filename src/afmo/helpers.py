@@ -1,8 +1,14 @@
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 import re
 
 from typing import Iterable, Optional, Tuple, Literal, Dict, Any
+
+# Suppress tsfresh pkg_resources deprecation warning
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning, message='.*pkg_resources is deprecated.*')
 
 from tsfresh import extract_features
 from tsfresh.feature_extraction import EfficientFCParameters
@@ -14,49 +20,51 @@ from sklearn.pipeline import Pipeline
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import adfuller, kpss, acf
 
+
 def fill_beginner_zeros(df, columns=None):
     """
     Replace leading zeros in each column with NaN.
-    
+
     A "leading zero" is defined as a zero that appears before the first
     non-zero value in that column. Zeros after the first non-zero value
     are left unchanged.
-    
+
     Parameters
     ----------
     df : pd.DataFrame
         Input DataFrame.
     columns : list or Index, optional
         Columns to process. If None, all numeric columns are used.
-        
+
     Returns
     -------
     pd.DataFrame
         A copy of the DataFrame with leading zeros replaced by NaN
         in the specified columns.
     """
-    
+
     # If no columns are specified, use all numeric columns
     if columns is None:
         columns = df.select_dtypes(include="number").columns
-    
+
     # Work on a copy to avoid modifying the original DataFrame in-place
     result = df.copy()
-    
+
     # True where the value is exactly zero
     is_zero = result[columns].eq(0)
-    
+
     # True from the first occurrence of a non-zero value onwards
     # cumsum() counts how many non-zero values have appeared so far
     non_zero_seen = result[columns].ne(0).cumsum() > 0
-    
+
     # Leading zeros: value is zero AND no non-zero value has been seen yet
     leading_zeros = is_zero & ~non_zero_seen
-    
+
     # Replace leading zeros with NaN
     result[columns] = result[columns].mask(leading_zeros)
-    
+
     return result
+
 
 def prep_X(df):
     """
@@ -98,6 +106,7 @@ def prep_X(df):
 
     # return both: raw PCA + scaled PCA
     return X_raw, X_reduced, pca_model, X_01, meta
+
 
 def prep_x(df, pca_model, meta):
     # if time series begin with zeros, set these zeros to nan
@@ -146,16 +155,17 @@ def prep_x(df, pca_model, meta):
 
     return x_scaled
 
+
 def extract_efficient_tsfresh_features(
-    wide_df: pd.DataFrame,
-    n_jobs: int = 0,
-    disable_fragile: bool = True,
-    extra_disable: Optional[Iterable[str]] = None,
-    clean_strategy: str = "none", # "ffill_bfill_median",
-    jitter_on_constant: bool = True,
-    jitter_epsilon: float = 1e-9,
-    jitter_seed: Optional[int] = 0,
-    feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
+        wide_df: pd.DataFrame,
+        n_jobs: int = 0,
+        disable_fragile: bool = True,
+        extra_disable: Optional[Iterable[str]] = None,
+        clean_strategy: str = "none",  # "ffill_bfill_median",
+        jitter_on_constant: bool = True,
+        jitter_epsilon: float = 1e-9,
+        jitter_seed: Optional[int] = 0,
+        feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
 ) -> pd.DataFrame:
     """
     Extract hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
@@ -235,9 +245,9 @@ def extract_efficient_tsfresh_features(
 
     long_df = (
         df.reset_index(drop=False)
-          .rename(columns={df.index.name if df.index.name else "index": "time"})
-          .melt(id_vars=["time"], var_name="id", value_name="value")
-          .sort_values(["id", "time"], kind="mergesort")
+        .rename(columns={df.index.name if df.index.name else "index": "time"})
+        .melt(id_vars=["time"], var_name="id", value_name="value")
+        .sort_values(["id", "time"], kind="mergesort")
     )
 
     # When clean_strategy == "none", explicitly drop samples with NaN values.
@@ -298,13 +308,14 @@ def extract_efficient_tsfresh_features(
 
     return X
 
+
 def fit_pca_feature_reducer(
-    X: pd.DataFrame,
-    var_keep: float = 0.95,
-    max_components: int = 3,
-    scaler: Literal["robust", "standard"] = "robust",
-    random_state: Optional[int] = 0,
-    min_components: int = 3,
+        X: pd.DataFrame,
+        var_keep: float = 0.95,
+        max_components: int = 3,
+        scaler: Literal["robust", "standard"] = "robust",
+        random_state: Optional[int] = 0,
+        min_components: int = 3,
 ) -> Tuple[pd.DataFrame, Pipeline, Dict[str, Any]]:
     """
     Fits a PCA-based reducer on a feature matrix (rows = series labels, columns = features)
@@ -381,17 +392,18 @@ def fit_pca_feature_reducer(
         "scaler": scaler,
         "var_keep_target": var_keep,
         "max_components_cap": max_components,
-        "min_components": min_components,             # NEW
+        "min_components": min_components,  # NEW
         "random_state": random_state,
         "feature_names_fit": pipe.feature_names_fit_,
     }
 
     return X_reduced, pipe, meta
 
+
 def apply_pca_reducer(
-    X_new: pd.DataFrame,
-    fitted_pipe: Pipeline,
-    strict: bool = False,
+        X_new: pd.DataFrame,
+        fitted_pipe: Pipeline,
+        strict: bool = False,
 ) -> pd.DataFrame:
     if not hasattr(fitted_pipe, "feature_names_fit_"):
         raise ValueError("fitted_pipe lacks 'feature_names_fit_'. Fit with fit_pca_feature_reducer first.")
@@ -416,25 +428,30 @@ def apply_pca_reducer(
 
 
 def make_df_fc_meanfill(s, X):
-    ni=(pd.RangeIndex(s.index[-1]+1,s.index[-1]+1+X) if not isinstance(s.index,pd.DatetimeIndex) else pd.date_range(s.index[-1]+(s.index.freq or pd.tseries.frequencies.to_offset(pd.infer_freq(s.index) or "D")), periods=X, freq=(s.index.freq or pd.infer_freq(s.index) or "D")))
-    idx=s.index.append(ni)
-    df=pd.DataFrame(index=idx, columns=["mean","lower","upper","is", "is_lower", "is_upper"], dtype=float)
-    m=float(s.mean())
-    df.loc[s.index,["mean","lower","upper"]] = np.nan
-    df.loc[idx.difference(s.index),"mean"] = m
-    df.loc[idx.difference(s.index),"lower"] = np.around(m - (m*0.95), 4)
-    df.loc[idx.difference(s.index),"upper"] = np.around(m + (m*0.95), 4)
-    df.loc[s.index,"is"] = m
-    df.loc[s.index,"is_lower"] = np.around(m - (m*0.95), 4)
-    df.loc[s.index,"is_upper"] = np.around(m + (m*0.95), 4)
-    df.loc[idx.difference(s.index),["is","is_lower","is_upper"]] = np.nan
+    ni = (pd.RangeIndex(s.index[-1] + 1, s.index[-1] + 1 + X) if not isinstance(s.index,
+                                                                                pd.DatetimeIndex) else pd.date_range(
+        s.index[-1] + (s.index.freq or pd.tseries.frequencies.to_offset(pd.infer_freq(s.index) or "D")), periods=X,
+        freq=(s.index.freq or pd.infer_freq(s.index) or "D")))
+    idx = s.index.append(ni)
+    df = pd.DataFrame(index=idx, columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"], dtype=float)
+    m = float(s.mean())
+    df.loc[s.index, ["mean", "lower", "upper"]] = np.nan
+    df.loc[idx.difference(s.index), "mean"] = m
+    df.loc[idx.difference(s.index), "lower"] = np.around(m - (m * 0.95), 4)
+    df.loc[idx.difference(s.index), "upper"] = np.around(m + (m * 0.95), 4)
+    df.loc[s.index, "is"] = m
+    df.loc[s.index, "is_lower"] = np.around(m - (m * 0.95), 4)
+    df.loc[s.index, "is_upper"] = np.around(m + (m * 0.95), 4)
+    df.loc[idx.difference(s.index), ["is", "is_lower", "is_upper"]] = np.nan
     return df
+
 
 def _clean_series(y: pd.Series) -> pd.Series:
     # Force float Series and drop NaN/Inf
     y = pd.Series(y).astype(float)
     y = y.replace([np.inf, -np.inf], np.nan).dropna()
     return y
+
 
 def _ndiff(y: pd.Series, d: int) -> pd.Series:
     # Apply non-seasonal differencing d times
@@ -443,12 +460,14 @@ def _ndiff(y: pd.Series, d: int) -> pd.Series:
         z = z.diff().dropna()
     return z
 
+
 def _seasonal_diff(y: pd.Series, m: int, D: int) -> pd.Series:
     # Apply seasonal differencing with period m, D times
     z = y.copy()
     for _ in range(D):
         z = z.diff(m).dropna()
     return z
+
 
 def _is_stationary(x: pd.Series, alpha: float = 0.05) -> bool:
     """
@@ -473,6 +492,7 @@ def _is_stationary(x: pd.Series, alpha: float = 0.05) -> bool:
         p_kpss = 1.0
     return (p_adf < alpha) and (p_kpss > alpha)
 
+
 def estimate_d(y: pd.Series, max_d: int = 2, alpha: float = 0.05,
                min_informative: int = 10) -> int:
     """
@@ -489,6 +509,7 @@ def estimate_d(y: pd.Series, max_d: int = 2, alpha: float = 0.05,
         if _is_stationary(x, alpha=alpha):
             return d
     return int(max_d)
+
 
 def estimate_D(y: pd.Series, m: int, max_D: int = 1, alpha: float = 0.05,
                acf_threshold: float = 0.3, min_len: int = 2) -> int:
@@ -525,6 +546,7 @@ def estimate_D(y: pd.Series, m: int, max_D: int = 1, alpha: float = 0.05,
             return D
 
     return int(max_D)
+
 
 def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_threshold: float = 0.9) -> bool:
     """
@@ -592,14 +614,15 @@ def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
         D = 0
     return d, D
 
+
 def find_nearest_series_euclidean(
-    X: pd.DataFrame,
-    dict_features_y: dict | pd.Series,
-    k: int = 30,                  # acts as max_k
-    min_k: int = 5,               # lower bound after slope cut
-    slope_cut: bool = True,
-    sensitivity: str = "medium",  # "low" | "medium" | "strong"
-    alpha_override: float | None = None,  # if set, overrides sensitivity mapping
+        X: pd.DataFrame,
+        dict_features_y: dict | pd.Series,
+        k: int = 30,  # acts as max_k
+        min_k: int = 5,  # lower bound after slope cut
+        slope_cut: bool = True,
+        sensitivity: str = "medium",  # "low" | "medium" | "strong"
+        alpha_override: float | None = None,  # if set, overrides sensitivity mapping
 ) -> pd.DataFrame:
     """
     k-NN using standardized Euclidean distance + optional slope cut on the sorted neighbor distances.
@@ -709,6 +732,7 @@ def find_nearest_series_euclidean(
 
     return out
 
+
 def freq_to_periods_per_year(freq, *, days=365.0, bdays=260.0) -> int:
     """
     Map pandas frequency strings to integer periods per year.
@@ -740,4 +764,97 @@ def freq_to_periods_per_year(freq, *, days=365.0, bdays=260.0) -> int:
     return max(1, int(round(per_year / float(n))))
 
 
+def infer_period(y: pd.Series, max_lag: int = 60) -> int:
+    """
+    Estimates the dominant seasonal period (m) of a time series.
 
+    Strategy:
+    1. Attempts to read the period from the Pandas index frequency string (fast and reliable).
+    2. If that fails, analyzes the autocorrelation function (ACF) of
+         the time series values to find the most dominant seasonal peak.
+    3. Returns 12 as a default fallback if no clear period is found.
+    """
+    if hasattr(y, "index") and hasattr(y.index, "freqstr") and y.index.freqstr:
+        try:
+            return freq_to_periods_per_year(y.index.freqstr)
+        except (ValueError, TypeError):
+            pass
+
+    s = _clean_series(y)
+    n = len(s)
+
+    if n < 3:
+        return 12
+
+    calc_lags = min(max_lag, n // 2)
+    if calc_lags < 2:
+        return 12
+
+    try:
+        autocorr = acf(s, nlags=calc_lags, fft=True)
+
+        peaks = []
+        for i in range(2, len(autocorr) - 1):
+            if autocorr[i] > autocorr[i - 1] and autocorr[i] > autocorr[i + 1]:
+                peaks.append((i, autocorr[i]))
+
+        if peaks:
+            best_period, best_corr = max(peaks, key=lambda item: item[1])
+            if best_corr > 0.25:
+                return int(best_period)
+
+    except Exception:
+        pass
+
+    return 12
+
+
+def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
+    """
+    Calculate seasonal strength [0, 1] using STL decomposition.
+    STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
+    Returns None if m <= 1 or insufficient data.
+    """
+    try:
+        # STL needs at least two full seasons
+        if m <= 1 or len(y) < m * 2:
+            return None
+
+        stl = STL(y, period=m, robust=True).fit()
+        resid = pd.Series(stl.resid)
+        seas_plus_resid = pd.Series(stl.seasonal) + resid
+        var_resid = float(np.var(resid, ddof=1))
+        var_total = float(np.var(seas_plus_resid, ddof=1))
+        if var_total < 1e-10:
+            return 1.0  # perfect seasonality (no residual variance)
+
+        strength = max(0.0, 1.0 - var_resid / var_total)
+        return strength
+    except Exception:
+        return None
+
+
+def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
+    """
+    Calculate trend strength [0, 1] using STL decomposition.
+    STL trend-strength heuristic per Hyndman: strength near 1 implies strong trend
+    Returns None if m <= 1 or insufficient data.
+    """
+    try:
+        if m <= 1 or len(y) < 2 * m:
+            return None
+
+        stl = STL(y, period=m, robust=True).fit()
+        resid = stl.resid
+        trend_plus_resid = stl.trend + resid
+
+        var_resid = float(np.var(resid))
+        var_total = float(np.var(trend_plus_resid))
+
+        if var_total < 1e-10:
+            return 1.0  # perfect trend (no residual variance)
+
+        strength = max(0.0, 1.0 - var_resid / var_total)
+        return float(strength)
+    except Exception:
+        return None

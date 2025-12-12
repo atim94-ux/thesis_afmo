@@ -11,8 +11,12 @@ import pandas as pd
 import random
 
 import warnings
+
+from scipy.stats import linregress
 from statsmodels.tools.sm_exceptions import InterpolationWarning
 from statsmodels.tsa.seasonal import STL as SM_STL
+
+from .helpers import calculate_seasonal_strength, infer_period, calculate_trend_strength
 
 warnings.filterwarnings("ignore", category=InterpolationWarning,message=r".*The test statistic is outside of the range of p-values available in the*")
 
@@ -83,6 +87,64 @@ def _as_clean_series(y: pd.Series) -> pd.Series:
     s = pd.to_numeric(pd.Series(y).astype(float), errors="coerce").dropna()
     return s
 
+def get_feature_names_by_group(group: str) -> list[str]:
+    """
+    Collects the names of all registered features that belong to a specific group.
+    Features are assigned to a group by setting the '.group' attribute (single group)
+    or '.groups' attribute (list of groups) on the function object.
+
+    Args:
+        group: The name of the group to filter by (e.g., 'meta_learning', 'study').
+
+    Returns:
+        A list of feature names.
+    """
+    names = []
+    for name, func in FEATURES.items():
+        # Check single group attribute
+        if hasattr(func, 'group') and func.group == group:
+            names.append(name)
+        # Check groups list attribute
+        elif hasattr(func, 'groups') and group in func.groups:
+            names.append(name)
+    return names
+
+
+def get_feature_names_by_tag(group: str, static: bool = None) -> list[str]:
+    """
+    Get feature names filtered by group and optionally by static tag.
+    
+    Features can be tagged with `.static = True` to indicate they are
+    invariant across different windows of a series (e.g., full_series_mean).
+    Window-dependent features (trend_strength, acf_lag1, etc.) should NOT
+    have this tag or have `.static = False`.
+    
+    Args:
+        group: The name of the group to filter by (e.g., 'meta_learning').
+        static: If True, return only static features. If False, return only
+                window-dependent features. If None, return all features in group.
+    
+    Returns:
+        A list of feature names matching the criteria.
+    """
+    group_features = get_feature_names_by_group(group)
+    if static is None:
+        return group_features
+    
+    filtered = []
+    for name in group_features:
+        func = FEATURES.get(name)
+        if func is not None:
+            is_static = getattr(func, 'static', False)
+            if is_static == static:
+                filtered.append(name)
+    return filtered
+
+
+# --------------------------------------------------------------------------------------
+# Built-in example feature (kept for documentation and tests)
+# --------------------------------------------------------------------------------------
+
 # ADF p-value
 def _interpret_adf(value):
     if value is None:
@@ -127,6 +189,7 @@ def adf_pvalue(y: pd.Series, period) -> Optional[float]:
 adf_pvalue.name = "ADF-p"
 adf_pvalue.note = "H0: unit root (non-stationary). Small p rejects H0."
 adf_pvalue.interpret = _interpret_adf
+adf_pvalue.group = 'study'
 
 # BDS p-value
 def _bds_pvalue(y: pd.Series, max_dim: int = 2) -> Optional[float]:
@@ -181,6 +244,7 @@ coefficient_of_variation.interpret = lambda v: (
     "No result (insufficient data)" if v is None else
     ("Low dispersion" if v < 0.2 else "Moderate dispersion" if v < 0.5 else "High dispersion")
 )
+coefficient_of_variation.group = 'study'
 
 # Hurst exponent
 def _hurst_exponent(y: pd.Series) -> Optional[float]:
@@ -278,6 +342,7 @@ def kpss_pvalue(y: pd.Series, period) -> Optional[float]:
 kpss_pvalue.name = "KPSS-p"
 kpss_pvalue.note = "H0: (trend-)stationary. Small p rejects H0."
 kpss_pvalue.interpret = _interpret_kpss
+kpss_pvalue.group = 'study'
 
 # Kurtosis
 def _kurtosis(y: pd.Series) -> Optional[float]:
@@ -330,6 +395,7 @@ def kurtosis(y: pd.Series, period) -> Optional[float]:
 kurtosis.name = "Kurtosis"
 kurtosis.note = "<=0.5 = normally distr., 0.5<y<=2 = heavy-tailed, >2 = very heavy-tailed."
 kurtosis.interpret = _interpret_kurtosis
+# Note: kurtosis is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 # Ljung–Box p-value
@@ -393,6 +459,7 @@ def ratio_zeros(y: pd.Series, period) -> Optional[float]:
 ratio_zeros.name = "Ratio Zeros"
 ratio_zeros.note = "Ratio of zeros from 0 (0%) to 1 (100%)."
 ratio_zeros.interpret = _interpret_ratio_zeros
+ratio_zeros.group = 'study'
 
 # Runs sign-change ratio
 def _interpret_runs_ratio(value):
@@ -602,6 +669,7 @@ def seasonal_strength(y: pd.Series, period) -> Optional[float]:
 seasonal_strength.name = "Seasonal sth."
 seasonal_strength.note = "Hyndman seasonal strength in [0, 1] based on STL decomposition."
 seasonal_strength.interpret = _interpret_seasonal_strength
+# Note: seasonal_strength is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 @register
@@ -614,6 +682,7 @@ def trend_strength(y: pd.Series, period) -> Optional[float]:
 trend_strength.name = "Trend sth."
 trend_strength.note = "Hyndman trend strength in [0, 1] based on STL decomposition."
 trend_strength.interpret = _interpret_trend_strength
+# Note: trend_strength is overridden later by meta_learning version with groups=['meta_learning', 'study']
 
 
 def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Optional[float]:
@@ -712,4 +781,425 @@ def weighted_permutation_entropy(y: pd.Series, period) -> Optional[float]:
         return None
 weighted_permutation_entropy.name = "W. P. Entropy"
 weighted_permutation_entropy.note = "0 = predictable, 1 = highly complex/random."
+weighted_permutation_entropy.groups = ['meta_learning', 'study']  # Both groups
 weighted_permutation_entropy.interpret = _interpret_wpe
+
+
+# MetaLearning Feature Priorities:
+
+# Priority 1
+# Trend Strength (Medium Complexity)
+@register
+def trend_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    try:
+        s = _as_clean_series(y)
+        period = infer_period(s)
+
+        # Use STL-based trend strength if possible
+        strength = calculate_trend_strength(s, period)
+        if strength is not None:
+            return strength
+
+        # Fallback: use linear regression R-squared for short series
+        if len(s) < 2:
+            return 0.0
+
+        try:
+            slope, _, r_value, _, _ = linregress(x=np.arange(len(s)), y=s.values)
+            r_squared = abs(r_value ** 2)
+            # Scale R-squared to be more comparable to STL-based strength
+            return min(1.0, r_squared * 1.5)  # R-squared tends to be conservative
+        except Exception:
+            return 0.0
+
+    except Exception:
+        return None
+
+
+trend_strength.name = "Trend Strength"
+trend_strength.note = "0 = no trend, 1 = strong trend."
+trend_strength.groups = ['meta_learning', 'study']  # Both groups
+trend_strength.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("No trend" if v < 0.1 else "Weak trend" if v < 0.4 else "Moderate trend" if v < 0.7 else "Strong trend")
+)
+
+
+# Seasonal Strength (Medium Complexity)
+@register
+def seasonal_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    try:
+        s = _as_clean_series(y)
+        period = infer_period(s)
+
+        # Use STL-based seasonal strength if possible
+        strength = calculate_seasonal_strength(s, period)
+        if strength is not None:
+            return strength
+
+        # Fallback: use ACF-based seasonal strength for short series
+        if len(s) < period * 2:
+            # For short series, use ACF at seasonal lag as proxy
+            try:
+                acf_vals = s.autocorr(lag=period)
+                if acf_vals is not None and not np.isnan(acf_vals):
+                    return float(abs(acf_vals))
+            except Exception:
+                pass
+
+        # Final fallback: return 0 for no detectable seasonality
+        return 0.0
+    except Exception:
+        return None
+
+
+seasonal_strength.name = "Seasonal Strength"
+seasonal_strength.note = "0 = no seasonality, 1 = strong seasonality."
+seasonal_strength.groups = ['meta_learning', 'study']  # Both groups
+seasonal_strength.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    (
+        "No seasonality" if v < 0.1 else "Weak seasonality" if v < 0.4 else "Moderate seasonality" if v < 0.7 else "Strong seasonality")
+)
+
+# ACF Lag 1 (Low Complexity)
+@register
+def acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Autocorrelation at lag 1."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 2:
+            return None
+        return s.autocorr(lag=1)
+    except Exception:
+        return None
+
+acf_lag1.name = "ACF Lag 1"
+acf_lag1.note = "Autocorrelation at lag 1."
+acf_lag1.group = 'meta_learning'
+acf_lag1.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Negative autocorrelation" if v < -0.5 else "Weak autocorrelation" if abs(v) < 0.3 else "Strong autocorrelation")
+)
+
+# Series Length (Very Low Complexity)
+@register
+def series_length(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Length of the time series."""
+    try:
+        s = _as_clean_series(y)
+        return float(len(s))
+    except Exception:
+        return None
+
+series_length.name = "Series Length"
+series_length.note = "Number of observations in the series."
+series_length.group = 'meta_learning'
+series_length.static = True  # Invariant across windows (computed on full series)
+series_length.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Very short" if v < 50 else "Short" if v < 100 else "Medium" if v < 200 else "Long")
+)
+
+
+# Full Series Mean (Static Feature)
+@register
+def full_series_mean(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Mean of the full series (static, computed once per series)."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) == 0:
+            return None
+        return float(s.mean())
+    except Exception:
+        return None
+
+full_series_mean.name = "Full Series Mean"
+full_series_mean.note = "Mean value of the entire series (static feature)."
+full_series_mean.group = 'meta_learning'
+full_series_mean.static = True
+
+
+# Full Series Std (Static Feature)
+@register
+def full_series_std(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Standard deviation of the full series (static, computed once per series)."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 2:
+            return None
+        return float(s.std())
+    except Exception:
+        return None
+
+full_series_std.name = "Full Series Std"
+full_series_std.note = "Standard deviation of the entire series (static feature)."
+full_series_std.group = 'meta_learning'
+full_series_std.static = True
+
+# Skewness (Very Low Complexity)
+@register
+def skewness(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Skewness of the time series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        return float(s.skew())
+    except Exception:
+        return None
+
+skewness.name = "Skewness"
+skewness.note = "Measure of asymmetry in the distribution."
+skewness.group = 'meta_learning'
+skewness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Left-skewed" if v < -0.5 else "Symmetric" if abs(v) < 0.5 else "Right-skewed")
+)
+
+# Kurtosis (Very Low Complexity)
+@register
+def kurtosis(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Kurtosis of the time series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 4:
+            return None
+        return float(s.kurtosis())
+    except Exception:
+        return None
+
+kurtosis.name = "Kurtosis"
+kurtosis.note = "Measure of tail heaviness."
+kurtosis.groups = ['meta_learning', 'study']  # Both groups
+kurtosis.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Light-tailed" if v < 0 else "Normal" if v < 3 else "Heavy-tailed")
+)
+
+# Differencing ACF1 (Low Complexity)
+@register
+def diff_acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """ACF at lag 1 of differenced series."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        diff_s = s.diff().dropna()
+        if len(diff_s) < 2:
+            return None
+        return diff_s.autocorr(lag=1)
+    except Exception:
+        return None
+
+diff_acf_lag1.name = "Diff ACF Lag 1"
+diff_acf_lag1.note = "ACF at lag 1 of first differences."
+diff_acf_lag1.group = 'meta_learning'
+diff_acf_lag1.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Negative" if v < -0.5 else "Weak" if abs(v) < 0.3 else "Strong")
+)
+
+# Stability (Low Complexity)
+@register
+def stability(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Stability measure based on rolling window variance."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
+
+        # Use rolling window to compute stability
+        window_size = min(10, len(s) // 4)
+        rolling_var = s.rolling(window=window_size, min_periods=window_size//2).var()
+
+        # Stability is inverse of coefficient of variation of rolling variances
+        valid_var = rolling_var.dropna()
+        if len(valid_var) < 2:
+            return None
+
+        cv = np.std(valid_var) / np.mean(valid_var)
+        return 1.0 / (1.0 + cv)  # Transform to [0,1] range
+    except Exception:
+        return None
+
+stability.name = "Stability"
+stability.note = "Measure of variance stability over time."
+stability.group = 'meta_learning'
+stability.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Unstable" if v < 0.3 else "Moderately stable" if v < 0.7 else "Very stable")
+)
+
+# Lumpiness (Low Complexity)
+@register
+def lumpiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Lumpiness measure based on variance of rolling means."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
+
+        # Use rolling window to compute lumpiness
+        window_size = min(10, len(s) // 4)
+        rolling_mean = s.rolling(window=window_size, min_periods=window_size//2).mean()
+
+        # Lumpiness is coefficient of variation of rolling means
+        valid_mean = rolling_mean.dropna()
+        if len(valid_mean) < 2:
+            return None
+
+        cv = np.std(valid_mean) / np.mean(valid_mean)
+        return cv
+    except Exception:
+        return None
+
+lumpiness.name = "Lumpiness"
+lumpiness.note = "Measure of mean changes over time."
+lumpiness.group = 'meta_learning'
+lumpiness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Smooth" if v < 0.1 else "Moderately lumpy" if v < 0.3 else "Very lumpy")
+)
+
+# ACF Lag 5 (Sum of Squares) (Low Complexity)
+@register
+def acf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Sum of squared ACF values up to lag 5."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 6:
+            return None
+
+        acf_sum = 0.0
+        for lag in range(1, 6):
+            acf_val = s.autocorr(lag=lag)
+            if acf_val is not None:
+                acf_sum += acf_val ** 2
+
+        return acf_sum
+    except Exception:
+        return None
+
+acf_lag5_squared.name = "ACF Lag 5 Squared"
+acf_lag5_squared.note = "Sum of squared ACF values from lag 1 to 5."
+acf_lag5_squared.group = 'meta_learning'
+acf_lag5_squared.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Weak autocorrelation" if v < 1.0 else "Moderate autocorrelation" if v < 2.0 else "Strong autocorrelation")
+)
+
+# PACF Lag 5 (Sum of Squares) (Low Complexity)
+@register
+def pacf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Sum of squared PACF values up to lag 5."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 6:
+            return None
+
+        from statsmodels.tsa.stattools import pacf
+        pacf_vals = pacf(s, nlags=5, method='ywm')
+
+        # Skip lag 0 (always 1.0)
+        pacf_sum = np.sum(pacf_vals[1:] ** 2)
+        return float(pacf_sum)
+    except Exception:
+        return None
+
+pacf_lag5_squared.name = "PACF Lag 5 Squared"
+pacf_lag5_squared.note = "Sum of squared PACF values from lag 1 to 5."
+pacf_lag5_squared.group = 'meta_learning'
+pacf_lag5_squared.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Weak partial autocorrelation" if v < 1.0 else "Moderate partial autocorrelation" if v < 2.0 else "Strong partial autocorrelation")
+)
+
+# Spikiness (Medium to High Complexity)
+@register
+def spikiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Spikiness measure based on extreme values."""
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 10:
+            return None
+
+        # Normalize the series
+        s_normalized = (s - s.mean()) / s.std()
+
+        # Count extreme values (beyond 2 standard deviations)
+        extreme_count = np.sum(np.abs(s_normalized) > 2.0)
+
+        # Spikiness as proportion of extreme values
+        spikiness_val = extreme_count / len(s)
+        return spikiness_val
+    except Exception:
+        return None
+
+spikiness.name = "Spikiness"
+spikiness.note = "Proportion of extreme values in the series."
+spikiness.group = 'meta_learning'
+spikiness.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Smooth" if v < 0.05 else "Moderately spiky" if v < 0.1 else "Very spiky")
+)
+
+# Linearity (R² of linear trend) - Quick Win from scientific research
+@register
+def linearity(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """R² of linear regression - measures how linear the trend is.
+    
+    Higher values indicate the series follows a straight-line trend.
+    Complements trend_strength by describing the SHAPE of the trend
+    (linear vs. curved) rather than just its strength.
+    """
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        slope, intercept, r_value, p_value, std_err = linregress(np.arange(len(s)), s.values)
+        return float(r_value ** 2)
+    except Exception:
+        return None
+
+linearity.name = "Linearity"
+linearity.note = "R² of linear regression; 0 = no linear trend, 1 = perfectly linear."
+linearity.group = 'meta_learning'
+linearity.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("No linear trend" if v < 0.1 else "Weak linear trend" if v < 0.4 else 
+     "Moderate linear trend" if v < 0.7 else "Strong linear trend")
+)
+
+# Crossing Points (median crossings) - Quick Win from scientific research
+@register
+def crossing_points(y: pd.Series, *args, **kwargs) -> Optional[float]:
+    """Fraction of times the series crosses its median.
+    
+    Measures oscillatory behavior / mean-reversion tendency.
+    - High value: frequent oscillation around median (stationary-like)
+    - Low value: persistent deviation (trending or mean-shifting)
+    
+    Complements autocorrelation features by capturing return-to-center behavior.
+    """
+    try:
+        s = _as_clean_series(y)
+        if len(s) < 3:
+            return None
+        median = s.median()
+        above_median = (s > median).astype(int)
+        # Count sign changes (crossings)
+        crossings = above_median.diff().abs().sum() / 2
+        # Normalize by possible crossings
+        return float(crossings / (len(s) - 1))
+    except Exception:
+        return None
+
+crossing_points.name = "Crossing Points"
+crossing_points.note = "Fraction of median crossings; 0 = never crosses, 0.5 = oscillates frequently."
+crossing_points.group = 'meta_learning'
+crossing_points.interpret = lambda v: (
+    "No result (insufficient data)" if v is None else
+    ("Very persistent" if v < 0.1 else "Persistent" if v < 0.3 else 
+     "Moderate oscillation" if v < 0.5 else "High oscillation")
+)

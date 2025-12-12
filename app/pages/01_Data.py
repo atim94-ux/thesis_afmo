@@ -17,10 +17,14 @@ st.session_state["_active_page"] = "Data"
 from pathlib import Path as _Path
 _examples_dir = _Path(__file__).resolve().parents[2] / "examples"
 
+# Define infer_freq checkbox early so it can be used by both loaders
+infer_freq = st.checkbox("Infer frequency automatically", value=True, key="data_infer_freq")
+
 with st.expander("📁 Quick access: AFMo/examples"):
     # Load from examples
     try:
-        example_files = sorted([p for p in _examples_dir.glob("*") if p.suffix.lower() in {".csv", ".json", ".parquet"}])
+        example_files = sorted(
+            [p for p in _examples_dir.glob("*") if p.suffix.lower() in {".csv", ".json", ".parquet"}])
     except Exception:
         example_files = []
     chosen = st.selectbox("Load example data", options=["-- select --"] + [p.name for p in example_files], key="ex_sel_data")
@@ -35,6 +39,13 @@ with st.expander("📁 Quick access: AFMo/examples"):
                     st.session_state.data = df
                     if df is not None and hasattr(df, "columns") and len(df.columns):
                         st.session_state.active_col = df.columns[0]
+                    # Infer frequency for quick-loaded data
+                    if infer_freq and df is not None and getattr(df, "index", None) is not None:
+                        try:
+                            freq = pd.infer_freq(df.index)
+                        except Exception:
+                            freq = 1
+                        st.session_state.freq = freq if freq else 1
                     st.success(f"Loaded example: {p.name}")
                 except Exception as e:
                     st.error(f"Failed to load example: {e}")
@@ -64,7 +75,6 @@ left, right = st.columns([1, 2], gap="large")
 
 with left:
     file = st.file_uploader("Upload CSV/Excel", type=["csv", "xlsx", "xls"])
-    infer_freq = st.checkbox("Infer frequency automatically", value=True)
 
     # Toggle + horizon (h) are ALWAYS visible
     tm_col1, tm_col2 = st.columns([1, 1])

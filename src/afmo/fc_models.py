@@ -1,10 +1,14 @@
 """Utilities for AFMo (src/afmo/models.py)"""
 from __future__ import annotations
+import logging
 import numpy as np
 import pandas as pd
 
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
+
+# Setup logger for debugging (logs to stderr, doesn't affect UI)
+logger = logging.getLogger(__name__)
 
 from afmo.helpers import make_df_fc_meanfill, choose_d_and_D
 
@@ -65,7 +69,8 @@ def compute_fcmodel(y: pd.Series, name, steps, **kwargs) -> dict:
         return {}
     try:
         return func(y, steps, **kwargs)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[FC] {name} failed for series '{getattr(y, 'name', '?')}': {type(e).__name__}: {e}")
         return {}
 
 def get_fc_result(y: pd.Series, name, steps, **kwargs) -> dict:
@@ -77,23 +82,84 @@ def get_fc_result(y: pd.Series, name, steps, **kwargs) -> dict:
     """
     try:
         return compute_fcmodel(y, name, steps, **kwargs)
-    except Exception:
-        # Very defensive fallback: empty dict on failure
+    except Exception as e:
+        logger.warning(f"[FC] get_fc_result failed for {name}: {type(e).__name__}: {e}")
         return {}
     
 from joblib import Parallel, delayed
+import threading
+import time as _time
+
+# Shared state for progress logging (thread-safe)
+_fc_progress_lock = threading.Lock()
+_fc_progress_state = {}
+
+def _log_fc_progress(current: int, total: int, model_name: str, start_time: float = None):
+    """Print progress line with optional ETA."""
+    pct = int(100 * current / total) if total > 0 else 0
+    
+    # Calculate ETA if start_time provided
+    eta_str = ""
+    if start_time and current > 0:
+        elapsed = _time.time() - start_time
+        rate = current / elapsed
+        remaining = (total - current) / rate if rate > 0 else 0
+        if remaining > 60:
+            eta_str = f" | ETA: {remaining/60:.1f}min"
+        else:
+            eta_str = f" | ETA: {remaining:.0f}s"
+    
+    print(f"[FC {model_name}] {current}/{total} ({pct}%){eta_str}")
     
 def compute_fcmodels(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
     func = FC_MODELS.get(name)
     if func is None:
         return {}
     try:
-        list_res = Parallel(n_jobs=-1)(delayed(func)(y=Y[col], steps=steps, **kwargs) for col in Y.columns)
+        n_series = len(Y.columns)
+        
+        # Only log for multiple series (skip single-series calls from meta-learning)
+        log_enabled = n_series > 1
+        
+        if log_enabled:
+            print(f"[FC {name}] Starting forecast for {n_series} series...")
+        
+        # Thread-safe progress tracking with timing
+        start_time = _time.time()
+        completed = [0]
+        lock = threading.Lock()
+        
+        # Log every 10% or at least every 10 series
+        log_interval = max(1, min(n_series // 10, 10))
+        
+        def _process_with_progress(col):
+            result = func(y=Y[col], steps=steps, **kwargs)
+            with lock:
+                completed[0] += 1
+                if log_enabled and (completed[0] % log_interval == 0 or completed[0] == n_series):
+                    _log_fc_progress(completed[0], n_series, name, start_time)
+            return result
+        
+        list_res = Parallel(n_jobs=-1, prefer="threads")(
+            delayed(_process_with_progress)(col) for col in Y.columns
+        )
+        
+        if log_enabled:
+            elapsed = _time.time() - start_time
+            print(f"[FC {name}] Completed {n_series} series in {elapsed:.1f}s ({elapsed/n_series:.2f}s/series)")
+        
         return {str(col): res for col, res in zip(Y.columns, list_res)}
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[FC] compute_fcmodels failed for {name}: {type(e).__name__}: {e}")
         return {}
 
 def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
+    # Filter out internal keys (__meta__, __user__) - extract user params if wrapped
+    if '__user__' in kwargs:
+        kwargs = kwargs.get('__user__', {})
+    else:
+        kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
+    
     try:
         # LightGBM requires whole data set for training, so catch that
         if name == 'LightGBM':
@@ -106,8 +172,8 @@ def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
             return {Y.columns[0]: compute_fcmodel(Y[Y.columns[0]], name, steps, **kwargs)}
         else:
             return compute_fcmodels(Y, name, steps, **kwargs)
-    except Exception:
-        # Very defensive fallback: empty dict on failure
+    except Exception as e:
+        logger.warning(f"[FC] get_fc_results failed for {name}: {type(e).__name__}: {e}")
         return {}
 
 @register
@@ -182,7 +248,7 @@ def AUTOARIMA(y: pd.Series,
                 return dict_res
 
     except Exception as e:
-        print('AUTOARIMA exception')
+        print(f'AUTOARIMA exception for series {y.name}: {type(e).__name__}: {e}')
         key = f"AUTOARIMA|{str(steps)}|{y.name}"
         dict_res = {"model_key": key, "forecast": make_df_fc_meanfill(y, steps), "model": None}
         return dict_res
@@ -259,8 +325,8 @@ def ARIMA(y: pd.Series,
 @register
 def SARIMA(y: pd.Series,
            steps,
-           order,
-           seasonal_order,
+           order=(1, 1, 1),
+           seasonal_order=(1, 1, 1, 12),
            enforce_stationarity=True) -> dict:
 
     # if m=1, use ARIMA without Seasonality
@@ -334,8 +400,8 @@ def SARIMA(y: pd.Series,
 @register
 def ETS(y: pd.Series,
           steps=12,
-            trend=False,
-            seasonal=False,
+            trend=None,
+            seasonal=None,
             m=52) -> dict:
     from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
@@ -343,16 +409,37 @@ def ETS(y: pd.Series,
     y = y.dropna()
     h = int(steps)
 
-    # Only provide seasonal_periods if seasonality is enabled
-    sp = int(m) if (seasonal is not None and m) else None
+    # Convert boolean to proper string values (backwards compatibility)
+    if trend is True:
+        trend = 'add'
+    elif trend is False:
+        trend = None
+    
+    if seasonal is True:
+        seasonal = 'add'
+    elif seasonal is False:
+        seasonal = None
+
+    # Only provide seasonal_periods if seasonality is enabled AND m >= 2
+    # (statsmodels requires seasonal_periods > 1)
+    if seasonal is not None and (m is None or int(m) < 2):
+        seasonal = None  # Can't do seasonality without valid period
+        sp = None
+    else:
+        sp = int(m) if (seasonal is not None and m) else None
+
+    # Reset index to RangeIndex to avoid statsmodels warning about unsupported index
+    # (happens when index is strings like 'M1', 'M2', ... or 'W1', 'W2', ...)
+    original_index = y.index
+    y_reset = y.reset_index(drop=True)
 
     # Fit ETS/Holt-Winters model on in-sample data
-    model = ExponentialSmoothing(y, trend=trend, seasonal=seasonal, seasonal_periods=sp)
+    model = ExponentialSmoothing(y_reset, trend=trend, seasonal=seasonal, seasonal_periods=sp)
     res = model.fit()
 
     # In-sample fitted values and residuals (used for bootstrap CIs)
     y_hat_in = res.fittedvalues
-    y_align  = y.loc[y_hat_in.index]
+    y_align  = y_reset.loc[y_hat_in.index]
     resid    = (y_align - y_hat_in).dropna()
     # Out-of-sample point forecast
     mean_fc = res.forecast(h)
@@ -372,40 +459,43 @@ def ETS(y: pd.Series,
         lower_fc = mean_fc.values - z * sigma
         upper_fc = mean_fc.values + z * sigma
 
-    # Build a unified index covering train (for "is") and future (for forecasts)
-    full_idx = y_hat_in.index.union(mean_fc.index)
+    # Build future index using original index type (not the reset RangeIndex)
+    future_idx = _make_future_index(original_index, h)
+    
+    # Full index = original training index + future index
+    full_idx = original_index.append(future_idx) if hasattr(original_index, 'append') else pd.Index(list(original_index) + list(future_idx))
 
     # Forecast columns (mean/lower/upper) only on the forecast horizon; NaN elsewhere
     mean_full  = pd.Series(np.nan, index=full_idx)
     lower_full = pd.Series(np.nan, index=full_idx)
     upper_full = pd.Series(np.nan, index=full_idx)
-    mean_full.loc[mean_fc.index]  = mean_fc.values
-    lower_full.loc[mean_fc.index] = lower_fc
-    upper_full.loc[mean_fc.index] = upper_fc
+    mean_full.loc[future_idx]  = mean_fc.values
+    lower_full.loc[future_idx] = lower_fc
+    upper_full.loc[future_idx] = upper_fc
 
     # In-sample fit ("is") only on the training part; NaN on the future
     is_full = pd.Series(np.nan, index=full_idx)
-    is_full.loc[y_hat_in.index] = y_hat_in.values
+    is_full.loc[original_index] = y_hat_in.values
 
     # In-sample 95% CIs for the fitted values
     if len(resid) >= 5:
         # Non-parametric: same residual distribution for each t (additive errors)
         q_lo = np.quantile(resid.values, 0.025)
         q_hi = np.quantile(resid.values, 0.975)
-        is_lower = (y_hat_in + q_lo).rename("is_lower")
-        is_upper = (y_hat_in + q_hi).rename("is_upper")
+        is_lower_vals = y_hat_in.values + q_lo
+        is_upper_vals = y_hat_in.values + q_hi
     else:
         # Fallback: normal approximation with constant variance
         z = 1.96
         sigma = float(resid.std(ddof=1)) if len(resid) else np.nan
-        is_lower = (y_hat_in - z * sigma).rename("is_lower")
-        is_upper = (y_hat_in + z * sigma).rename("is_upper")
+        is_lower_vals = y_hat_in.values - z * sigma
+        is_upper_vals = y_hat_in.values + z * sigma
 
     # (optional) align in-sample CIs to the unified index, NaN elsewhere
     is_lower_full = pd.Series(np.nan, index=full_idx, name="is_lower")
     is_upper_full = pd.Series(np.nan, index=full_idx, name="is_upper")
-    is_lower_full.loc[y_hat_in.index] = is_lower.values
-    is_upper_full.loc[y_hat_in.index] = is_upper.values
+    is_lower_full.loc[original_index] = is_lower_vals
+    is_upper_full.loc[original_index] = is_upper_vals
 
     # Final DataFrame with exactly the requested columns/order
     fc = pd.DataFrame({
@@ -441,6 +531,10 @@ def LightGBM(Y: pd.DataFrame,
         from lightgbm import LGBMRegressor
     except Exception as e:
         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+    
+    # Suppress LightGBM's early stopping warning (harmless in forecasting context)
+    import warnings
+    warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
     
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
     if pretrained is None:
@@ -710,8 +804,25 @@ def LightGBM(Y: pd.DataFrame,
         return None
 
     results = {}
-    for ts in Y.columns:
+    n_series = len(Y.columns)
+    
+    # Only log for multiple series (skip single-series calls from meta-learning)
+    log_enabled = n_series > 1
+    log_enabled = False # temporarily disable logging
+    
+    start_time = _time.time()
+    log_interval = max(1, min(n_series // 10, 10))
+    
+    if log_enabled:
+        print(f"[FC LightGBM] Starting forecast for {n_series} series...")
+    
+    for i, ts in enumerate(Y.columns):
         y = Y[ts].dropna()
+        
+        # Progress logging (only for multiple series)
+        if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
+            _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
+        
         if y.empty:
             results[ts] = {
                 "model_key": f"LightGBM|{str(steps)}|{ts}",
@@ -777,6 +888,10 @@ def LightGBM(Y: pd.DataFrame,
             "model": model_bundle
         }
 
+    if log_enabled:
+        elapsed = _time.time() - start_time
+        print(f"[FC LightGBM] Completed {n_series} series in {elapsed:.1f}s ({elapsed/n_series:.2f}s/series)")
+    
     return results
 
 

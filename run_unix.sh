@@ -12,13 +12,7 @@ source .venv/bin/activate
 
 python -m pip install --upgrade pip setuptools wheel
 
-LOCKFILE="requirements-locked/linux-py311.txt"
-UNAME="$(uname -s)"
-if [[ "$UNAME" == "Darwin" ]]; then
-  LOCKFILE="requirements-locked/macos-py311.txt"
-fi
-
-python -m pip install -r "$LOCKFILE"
+python -m pip install -r requirements.txt
 python -m pip install -e .[ui]
 
 python - <<'PY'
