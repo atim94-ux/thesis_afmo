@@ -28,14 +28,16 @@ warnings.filterwarnings('ignore', category=UserWarning, module='statsmodels.tsa'
 
 def _process_series_all_windows(col, y, n_windows, horizon, min_train_length, meta_feature_names, target_model_family="LightGBM", model_params=None):
     """
-    Process ALL windows for a single series with HYBRID feature computation.
+    Process all windows for a single series using a hybrid feature computation approach.
+
     Returns list of (features_dict, metrics_dict, series_id) tuples.
     
-    Performance optimization (hybrid approach):
-    - Static features (full_series_mean, full_series_std, series_length) computed ONCE
-    - Window-dependent features (trend, acf, entropy, etc.) computed PER WINDOW
-    - This ensures scientific correctness while still saving computation
-    
+    The feature computation distinguishes between:
+    - Static features (e.g., full_series_mean, full_series_std, series_length): computed once
+      on the full series to capture global characteristics.
+    - Dynamic features (e.g., trend, acf, entropy): computed per window to reflect
+      window-specific properties relevant to forecasting.
+
     Parameters
     ----------
     target_model_family : str
@@ -67,7 +69,7 @@ def _process_series_all_windows(col, y, n_windows, horizon, min_train_length, me
     except:
         freq = None
     
-    # HYBRID OPTIMIZATION:
+    # Static vs. dynamic feature separation:
     # 1. Get static feature names (computed once on full series)
     static_feature_names = get_feature_names_by_tag('meta_learning', static=True)
     # 2. Get window-dependent feature names (computed per window)
@@ -101,8 +103,8 @@ def _process_series_all_windows(col, y, n_windows, horizon, min_train_length, me
 
 def _process_single_window(col, y, window_idx, max_windows, horizon, min_train_length, static_features, dynamic_feature_names, freq, target_model_family, model_params=None):
     """
-    Process a single window with HYBRID feature computation.
-    
+    Process a single window, combining static features with window-specific dynamic features.
+
     Parameters
     ----------
     static_features : dict
@@ -129,7 +131,7 @@ def _process_single_window(col, y, window_idx, max_windows, horizon, min_train_l
     if len(y_train_window) < min_train_length or len(y_test_window) < horizon:
         return None
 
-    # HYBRID APPROACH:
+    # Combine static and dynamic features:
     # 1. Start with pre-computed static features
     features = static_features.copy()
     
@@ -270,7 +272,7 @@ def train_and_save_meta_model(
     print(f"Generating training data for {num_columns} series with horizon {horizon} (using {n_jobs} jobs)...")
     print(f"  Minimum series length required: {min_series_length} points (horizon * 3)")
 
-    # Step 1.1: Prepare series-level tasks (OPTIMIZED: series-wise instead of window-wise)
+    # Step 1.1: Prepare series-level tasks (series-wise instead of window-wise for efficiency)
     if progress_callback:
         progress_callback(0, 100, "Step 1/3: Preparing series tasks...")
     
@@ -308,7 +310,7 @@ def train_and_save_meta_model(
         
         # Warning if series are too short
         if len_max < min_series_length:
-            print(f"\n  ⚠️  WARNING: All series are too short for Meta-Learning!")
+            print(f"\n  WARNING: All series are too short for Meta-Learning!")
             print(f"      Your series have {len_max} points max, but horizon={horizon} requires {min_series_length} points minimum.")
             print(f"      Consider using a smaller horizon (e.g., horizon={len_max // 3}) or longer time series.")
             print(f"      Meta-Learning will be SKIPPED for this dataset.\n")
@@ -347,8 +349,8 @@ def train_and_save_meta_model(
     # Use joblib's verbose mode for console progress
     verbose_level = 10 if len(series_tasks) > 5 else 1
     
-    # OPTIMIZED: Parallelize on series level (not window level)
-    # This reduces overhead and allows pre-computed features per series
+    # Parallelize at series level (not window level) to reduce overhead
+    # and enable feature reuse within each series.
     # Use threading backend to avoid LightGBM/sklearn pickling issues
     series_results = Parallel(n_jobs=n_jobs, verbose=verbose_level, prefer="threads")(
         delayed(_process_series_all_windows)(*task) for task in series_tasks

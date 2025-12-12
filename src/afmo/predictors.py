@@ -1870,7 +1870,7 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     n_series = len(Y_to_pred.columns) if Y_to_pred is not None else 0
     print(f"[META-LEARNING] Using pre-trained model for inference on {n_series} series...")
 
-    # OPTIMIZED: Use LRU-cached model loading to avoid repeated disk I/O
+    # Use LRU-cached model loading to avoid repeated disk I/O
     try:
         models = _load_meta_model_cached(str(final_model_path))
     except FileNotFoundError:
@@ -1897,11 +1897,10 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
     
     info = {"model_path": str(final_model_path)}
     
-    # ============================================================
-    # OPTIMIZED: BATCH FEATURE COMPUTATION
-    # Compute all features for all series in parallel first
-    # ============================================================
-    
+    # ---------------------------------------------------------------
+    # Batch feature computation: compute all features for all series
+    # ---------------------------------------------------------------
+
     def _compute_features_for_series(y):
         """Compute features for a single series."""
         try:
@@ -1950,10 +1949,10 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
         except Exception as e:
             print(f"Warning: Failed to scale features: {e}")
     
-    # ============================================================
-    # OPTIMIZED: BATCH OOD DETECTION
-    # ============================================================
-    
+    # ---------------------------------------------------------------
+    # Out-of-distribution (OOD) detection
+    # ---------------------------------------------------------------
+
     ood_results = {}
     if feature_stats:
         for series_name in all_feats_df.index:
@@ -1968,11 +1967,10 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
                         ood_features.append(feat_name)
             ood_results[series_name] = ood_features
     
-    # ============================================================
-    # OPTIMIZED: VECTORIZED BATCH PREDICTIONS
-    # Predict all series at once for each metric
-    # ============================================================
-    
+    # ---------------------------------------------------------------
+    # Batch predictions: predict all series at once for each metric
+    # ---------------------------------------------------------------
+
     # Store all predictions: {metric_name: DataFrame with columns [mean, lower, upper], index=series}
     batch_predictions = {}
     
@@ -1982,13 +1980,13 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             continue
         
         try:
-            # VECTORIZED: Predict all series at once
+            # Predict all series at once
             mean_preds = pipeline_mean.predict(all_feats_df)
         except Exception as e:
             print(f"Warning: Failed to predict {metric_name}: {e}")
             continue
         
-        # Try quantile predictions (also vectorized)
+        # Try quantile predictions
         pipeline_q05 = models.get(f"{metric_name}__q05")
         pipeline_q95 = models.get(f"{metric_name}__q95")
         
@@ -2009,7 +2007,7 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
                 lower_preds = mean_preds * 0.8
                 upper_preds = mean_preds * 1.2
         
-        # Clip bounded metrics (vectorized)
+        # Clip bounded metrics to [0, 1]
         metric_func = FC_METRICS_PREDICTABILITY.get(metric_name) or FC_METRICS_EFFECTIVENESS.get(metric_name)
         if metric_func and getattr(metric_func, 'bounded_01', False):
             mean_preds = np.clip(mean_preds, 0, 1)
@@ -2022,10 +2020,10 @@ def meta_learning_regressor(Y_to_pred: pd.DataFrame, model_name: str, model_para
             'upper': upper_preds
         }, index=all_feats_df.index)
     
-    # ============================================================
-    # BUILD RESULTS PER SERIES
-    # ============================================================
-    
+    # ---------------------------------------------------------------
+    # Build results per series
+    # ---------------------------------------------------------------
+
     out = {}
     # Store OOD info in the info dict (not in results, which breaks table rendering)
     info['ood_warnings'] = {}
