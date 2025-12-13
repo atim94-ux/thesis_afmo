@@ -34,16 +34,19 @@ def _render_study_results(dict_res: dict) -> None:
         PlotKind.FEATURES_HIST,
         PlotKind.FC_EVAL_HIST,
         PlotKind.PRED_HIST,
-        PlotKind.VIOLIN_PRED,
         PlotKind.SCATTER_FEATURES,
         PlotKind.SCATTER_CLUSTER,
         PlotKind.HIST_CLUSTER,
         PlotKind.LINE_FEATURES,
+        PlotKind.VIOLIN_PRED,
+        PlotKind.VIOLIN_PRED_EVAL,
+        PlotKind.VIOLIN_PRED_EVAL_DETAIL,
         PlotKind.PRED_EVAL_HIST,
-        PlotKind.ASSOC_HEATMAPS,
         PlotKind.BEST_METHOD_DIST,
         PlotKind.BEST_METHOD_QUADRANT,
-        PlotKind.VIOLIN_PRED_EVAL,
+        PlotKind.BEST_METHOD_DELTA_VIOLIN,
+        PlotKind.BEST_METHOD_DELTA_VIOLIN_BY_FC,
+        PlotKind.ASSOC_HEATMAPS
     ]
 
     collector = build_all(dict_res, kinds=selected_kinds, splits=("train","val","test"))
@@ -65,12 +68,15 @@ def _render_study_results(dict_res: dict) -> None:
         PlotKind.SCATTER_CLUSTER: "Clustering assignment",
         PlotKind.HIST_CLUSTER: "Histogram of clusters",
         PlotKind.LINE_FEATURES: "Line plots of octant time series",
+        PlotKind.VIOLIN_PRED: "Prediction violins (mean/lower/upper)",
         PlotKind.PRED_EVAL_HIST: "Prediction-eval histograms",
-        PlotKind.ASSOC_HEATMAPS: "Association heatmaps (ρ in [-1, 1])",
+        PlotKind.VIOLIN_PRED_EVAL: "Prediction-eval violins",
+        PlotKind.VIOLIN_PRED_EVAL_DETAIL: "Prediction-eval detailed",
         PlotKind.BEST_METHOD_DIST: "Best method frequency",
         PlotKind.BEST_METHOD_QUADRANT: "Best-method evaluation",
-        PlotKind.VIOLIN_PRED_EVAL: "Prediction-eval violins",
-        PlotKind.VIOLIN_PRED: "Prediction violins (mean/lower/upper)",
+        PlotKind.BEST_METHOD_DELTA_VIOLIN: "Δ Prediction evaluation: best_method vs. predictor",
+        PlotKind.BEST_METHOD_DELTA_VIOLIN_BY_FC: "Δ Prediction evaluation: best_method vs. predictor per fc_eval metric",
+        PlotKind.ASSOC_HEATMAPS: "Association heatmaps (ρ in [-1, 1])",
     }
 
     # Render grouped by kind (consistent ordering) with one-time 3-column layout per section
@@ -144,7 +150,7 @@ def _page():
     if st.button("Perform evaluation study", key="btn_study", disabled=disabled_btn):
         # set splitting True to calculate only parts of study.
         splitting = False
-        model_name = "AUTOARIMA" # "AUTOARIMA" #, "LightGBM"
+        model_name = "LightGBM" # "AUTOARIMA" #, "LightGBM"
         seasonal = True
         m = freq_to_periods_per_year(st.session_state["freq"])
         if splitting:

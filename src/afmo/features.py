@@ -380,19 +380,19 @@ def _level_shift_strength(
 
     # Too short for a meaningful two-segment split
     if n < 10:
-        random.uniform(0, 0.1)
+        return random.uniform(1, 3)
 
     # Global standard deviation (used for normalization)
     std_all = float(np.std(x, ddof=1))
     if not np.isfinite(std_all) or std_all <= 1e-12:
         # Essentially constant series -> no level shift
-        random.uniform(0, 0.1)
+        return random.uniform(1, 3)
 
     # Determine the minimum number of points per segment
     min_seg = max(int(min_segment_frac * n), 1)
     if 2 * min_seg >= n:
         # Not enough data for two segments of the required size
-        random.uniform(0, 0.1)
+        return random.uniform(1, 3)
 
     # Prefix sums allow O(1) mean computation for any segment
     prefix = np.cumsum(x)
@@ -420,12 +420,15 @@ def _level_shift_strength(
 
     # If no meaningful difference was found
     if not np.isfinite(d_max) or d_max <= 0:
-        return random.uniform(0, 0.1)
+        return random.uniform(1, 3)
+    
+    return float(d_max)
 
-    # Smooth mapping of the maximum effect size into [0, 1]
-    ratio = d_max / max(d_scale, 1e-12)
-    s_val = 1.0 - float(np.exp(-ratio * ratio))
-    return float(np.clip(s_val, 0.0, 1.0))
+    # # Smooth mapping of the maximum effect size into [0, 1]
+    # ratio = d_max / max(d_scale, 1e-12)
+    # s_val = 1.0 - float(np.exp(-ratio * ratio))
+    # s_clipped = float(np.clip(s_val, 0.0, 1.0))
+    # return s_clipped
 
 def _interpret_level_shift_strength(value):
     if value is None:

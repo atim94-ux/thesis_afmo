@@ -65,7 +65,7 @@ def run_evaluation_section():
         return
 
     # Persist active tab via radio
-    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Similarity CV", "Cl_KMeans_CV", "Cl_Hier_CV", "Cl_Density_CV", "AUTO"]
+    tab_options = ["In-sample (fitted values)", "Backtest", "Rolling CV", "Past Scores", "Similarity CV", "Cl_KMeans_CV", "Cl_Hier_CV", "Cl_Density_CV", "AUTO"]
     active_tab = st.radio(
         "View",
         tab_options,
@@ -135,6 +135,24 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"RollingCV": dict_res})
         _render_eval_results(sel_models, "RollingCV")
 
+    # Past Scores
+    if active_tab == "Past Scores":
+        st.subheader("Forecast accuracy scores and metrics of past data set")
+        if st.button("Perform Calculation of past scores", key="btn_past_scores", disabled=False):
+            for model in sel_models:
+                h, series_name = _parse_model_key(model)
+                y = data[series_name]
+                dict_res, _ = get_pred_value(
+                    name='sim_cv_global_quantiles',
+                    Y=data,
+                    y=y,
+                    model_name=model_name_map.get(model, ""),
+                    model_params=model_params_map.get(model, {}),
+                    fc_horizon=int(h)
+                )
+                st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"PastScores": dict_res})
+        _render_eval_results(sel_models, "PastScores")
+
     # Simulated CV
     if active_tab == "Similarity CV":
         st.subheader("Feature-based Similarity CV based on cross-validated data set")
@@ -190,7 +208,7 @@ def run_evaluation_section():
                 st.session_state.setdefault("predictions", {}).setdefault(model, {}).update({"ClHierCV": dict_res})
         _render_eval_results(sel_models, "ClHierCV")
 
-        # Clustering KMeans CV
+    # Clustering KMeans CV
     if active_tab == "Cl_Density_CV":
         st.subheader("Feature-based Density Clustering based on cross-validated data set")
         if st.button("Perform Clustering Density CV", key="btn_cl_density_cv", disabled=False):

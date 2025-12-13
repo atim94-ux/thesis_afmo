@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from typing import Iterable
 from .base import PlotArtifact, Split
 
@@ -22,7 +23,7 @@ def _mk_fig(M, rows, cols, title: str, xlabel: str, ylabel: str):
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     cb = fig.colorbar(im, ax=ax)
-    cb.set_label("ρ")
+    cb.set_label("Spearman correlation ρ")
     fig.tight_layout()
     return fig
 
@@ -160,8 +161,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label}: Forecast accuracy vs. features ({fc_method})"
-        fig = _mk_fig_slim(M, feats, fc_metrics, title, xlabel="FC metric", ylabel="Feature", P=P)
+        title = f"Forecast accuracy vs. features ({fc_method})"
+        fig = _mk_fig_slim(M, feats, fc_metrics, title, xlabel="Forecast accuracy metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
                 id=f"hm_{label.lower().replace(' ', '_')}_fc_feat",
@@ -195,7 +196,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = res.get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label}: Forecast accuracy vs. features: {predictor} — {fc} ({fc_method})"
+                title = f"Forecast accuracy vs. features: {predictor} — {fc} ({fc_method})"
                 fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -220,8 +221,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label}: Prediction vs. forecast accuracy — {predictor} ({fc_method})"
-            fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
+            title = f"Prediction vs. forecast accuracy — {predictor} ({fc_method})"
+            fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="Forecast accuracy metric", ylabel="Prediction metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
                     id=f"hm_{label.lower().replace(' ', '_')}_pvfc_{predictor}".replace(" ", "_"),
@@ -264,7 +265,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         p = (res_map.get(fc) or {}).get("pvalue")
                         M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                         P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-                title = f"{label}: Estimator vs. features — {pm} - {fc} ({fc_method})"
+                title = f"{pm} - {fc} ({fc_method})" # {label}: Estimation accuracy vs. features — 
                 fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
                 if fig is not None:
                     arts.append(PlotArtifact(
@@ -298,8 +299,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label}: Estimator vs. forecast accuracy — {pm} ({fc_method})"
-            fig = _mk_fig_slim(M, fc_metrics, predictors, title, xlabel="Predictor", ylabel="FC metric", P=P)
+            title = f"Estimation vs. forecast accuracy — {pm} ({fc_method})" # {label}: 
+            fig = _mk_fig_slim(M, fc_metrics, predictors, title, xlabel="Predictor", ylabel="Forecast accuracy metric", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
                     id=f"hm_{label.lower().replace(' ', '_')}_predictor_fc_{pm}".replace(" ", "_"),
@@ -329,7 +330,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label}: Estimation accuracy vs. features — {predictor} ({fc_method})"
+            title = f"Estimation accuracy vs. features — {predictor} ({fc_method})" # {label}: 
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -366,7 +367,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     p = res.get("pvalue")
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-            title = f"{label}: Features vs estimation accuracy — {fc} ({fc_method})"
+            title = f"Features vs estimation accuracy — {fc} ({fc_method})" # {label}: 
             fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -399,7 +400,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label}: Features vs. estimation accuracy ({fc_method})"
+        title = f"Features vs. estimation accuracy ({fc_method})" # {label}: 
         fig = _mk_fig_slim(M, feats, pred_metrics, title, xlabel="Prediction metric", ylabel="Feature", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
@@ -425,8 +426,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 p = res.get("pvalue")
                 M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                 P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
-        title = f"{label}: estimation accuracy vs. forecast accuracy ({fc_method})"
-        fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="FC metric", ylabel="Prediction metric", P=P)
+        title = f"Estimation accuracy vs. forecast accuracy ({fc_method})" # {label}: 
+        fig = _mk_fig_slim(M, pred_metrics, fc_metrics, title, xlabel="Forecast accuracy metric", ylabel="Prediction metric", P=P)
         if fig is not None:
             arts.append(PlotArtifact(
                 id=f"hm_{label.lower().replace(' ', '_')}_pvfc_aggpred",
@@ -471,7 +472,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     M[i, j] = float(rho) if isinstance(rho, (int, float)) else np.nan
                     P[i, j] = float(p) if isinstance(p, (int, float)) else np.nan
 
-            title = f"{label}: Estimator vs. features — {pm} ({fc_method})"
+            title = f"Estimation accuracy vs. features — {pm} ({fc_method})" # {label}: 
             fig = _mk_fig_slim(M, feats, predictors, title, xlabel="Predictor", ylabel="Feature", P=P)
             if fig is not None:
                 arts.append(PlotArtifact(
@@ -516,12 +517,14 @@ def best_worst_feature_bars(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
 def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
     """
-    Build Seaborn/Matplotlib violin figures (only body + median line) for one split.
-    Aggregates across all fc metrics by taking the mean per time series, so there is
-    one figure per pred_eval metric only. Returns a list of (title, matplotlib_figure) tuples.
+    Build Matplotlib violin figures (only body + median line) for one split.
+
+    Aggregates across all forecast evaluation metrics by taking the mean per time
+    series, so there is one figure per predictor-evaluation metric only.
+    Returns a list of (title, matplotlib_figure) tuples.
     """
     try:
-        import seaborn as sns  # type: ignore
+        import seaborn as sns  # type: ignore  # noqa: F401
         import matplotlib.pyplot as plt  # type: ignore
         HAS_SNS = True
     except Exception:
@@ -534,31 +537,36 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
     pred_eval = (splits.get(split_name) or {}).get("pred_eval") or {}
     if not pred_eval:
         return []
+    
+    show_outliers = True
 
-    # Collect predictors and pred_metrics
+    # Collect predictors and predictor-evaluation metrics
     from afmo.core.registry import PREDICTORS
     predictors = list(PREDICTORS.keys())
-    predictors.remove('best_method')
-    #predictors = list(pred_eval.keys())
+    if "best_method" in predictors:
+        predictors.remove("best_method")
+
     pred_metrics = list({pm for p in predictors for pm in (pred_eval.get(p) or {}).keys()})
 
     figures = []
     for pm in pred_metrics:
+        
         rows = []
         order = []
+
         for pred in predictors:
             # fc_to_ts: mapping fc_metric -> {ts_id -> value}
             fc_to_ts = ((pred_eval.get(pred) or {}).get(pm)) or {}
             if not isinstance(fc_to_ts, dict) or not fc_to_ts:
                 continue
 
-            # Determine the union of all time series keys across fc metrics
+            # Determine the union of all time series keys across forecast metrics
             ts_keys = set()
             for _, ts_map in (fc_to_ts or {}).items():
                 if isinstance(ts_map, dict):
                     ts_keys.update(ts_map.keys())
 
-            # For each time series, compute the mean across all fc metrics (finite values only)
+            # For each time series, compute the mean across all forecast metrics (finite values only)
             vals = []
             for ts in ts_keys:
                 collected = []
@@ -583,16 +591,17 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
 
         df_long = pd.DataFrame(rows)
 
-        # Build the figure (one figure per pred_metric)
-        fig = plt.figure(figsize=(min(10, 4 + 0.4 * len(order)), 5), facecolor="white")
-        ax = fig.gca(); ax.set_facecolor("white")
+        # Build the figure (one figure per predictor metric)
+        fig = plt.figure(figsize=(min(10, 4 + 0.5 * len(order)), 5), facecolor="white")
+        ax = fig.gca()
+        ax.set_facecolor("white")
 
-        if HAS_SNS:
-            import seaborn as sns  # type: ignore
-            sns.violinplot(
+        if False and HAS_SNS:
+            # Seaborn option (kept for completeness, but disabled by default)
+            sns.violinplot(  # type: ignore[call-arg]
                 data=df_long,
-                x="predictor", y="value",
-                # order=order,
+                x="predictor",
+                y="value",
                 inner=None,
                 cut=0,
                 scale="width",
@@ -601,21 +610,36 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
                 ax=ax,
             )
         else:
-            # Fallback: use matplotlib violinplot
-            parts = ax.violinplot([df_long[df_long["predictor"] == p]["value"].values for p in order],
-                                  showmedians=False, showextrema=False)
-            for pc in parts["bodies"]:
-                pc.set_facecolor("#2196f3")
-                pc.set_edgecolor("#0d47a1")
-                pc.set_alpha(0.55)
+            # Use matplotlib violinplot with explicit positions and a single median line
+            positions = np.arange(1, len(order) + 1)
+            data = [
+                df_long[df_long["predictor"] == p]["value"].values
+                for p in order
+            ]
+            parts = ax.violinplot(
+                data,
+                positions=positions,
+                showmedians=True,
+                showextrema=show_outliers,
+            )
 
-        # Median lines per predictor
-        med = df_long.groupby("predictor")["value"].median()
-        for i, pred in enumerate(order):
-            y = med.get(pred, float("nan"))
-            if not (y == y):  # NaN check
-                continue
-            ax.plot([i - 0.22, i + 0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
+            # Optional y-axis constraints for specific metrics
+            if pm in ("Absolute Deviation", "abs_diff"):
+                ax.set_ylim(-0.02, 1.02)
+                ax.set_yticks(np.linspace(0, 1, 6))
+
+            # Style violin bodies
+            for pc in parts["bodies"]:
+                pc.set_edgecolor("#0d47a1")
+                pc.set_alpha(0.7)
+
+            # Style median lines (these are medians, not means)
+            parts["cmedians"].set_color("black")
+            parts["cmedians"].set_linewidth(2)
+
+            # Set x ticks and labels to predictor names
+            ax.set_xticks(positions)
+            ax.set_xticklabels(order, rotation=45, ha="right")
 
         ax.set_title(f"{pm} ({dict_res['config']['model_name']})")
         ax.set_xlabel("Predictor")
@@ -624,8 +648,9 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
             label.set_rotation(45)
             label.set_ha("right")
         ax.grid(False)
+
         try:
-            import seaborn as sns  # type: ignore
+            import seaborn as sns  # type: ignore  # noqa: F401
             sns.despine(ax=ax, top=True, right=True, left=False, bottom=False)
         except Exception:
             pass
@@ -637,16 +662,21 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
 
 def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
     """
-    Build Seaborn/Matplotlib violin figures (only body + median line) for one split.
+    Build Matplotlib violin figures (only body + median line) for one split.
+
+    Does not aggregate across forecast metrics: builds one figure per combination
+    of predictor-evaluation metric and forecast metric.
     Returns a list of (title, matplotlib_figure) tuples.
     """
     try:
-        import seaborn as sns  # type: ignore
+        import seaborn as sns  # type: ignore  # noqa: F401
         import matplotlib.pyplot as plt  # type: ignore
         HAS_SNS = True
     except Exception:
         import matplotlib.pyplot as plt  # type: ignore
         HAS_SNS = False
+    
+    show_outliers = True
 
     splits = (dict_res or {}).get("splits", {}) or {}
     if split_name not in splits:
@@ -655,19 +685,29 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
     if not pred_eval:
         return []
 
-    # Collect predictors, pred_metrics, and fc_metrics
+    # Collect predictors, predictor metrics, and forecast metrics
     from afmo.core.registry import PREDICTORS
     predictors = list(PREDICTORS.keys())
-    predictors.remove('best_method')
-    # predictors = sorted(pred_eval.keys())
+    if "best_method" in predictors:
+        predictors.remove("best_method")
+
     pred_metrics = sorted({pm for p in predictors for pm in (pred_eval.get(p) or {}).keys()})
-    fc_metrics = sorted({fc for p in predictors for pm, d1 in ((pred_eval.get(p) or {}).items()) for fc in (d1 or {}).keys()})
+    fc_metrics = sorted(
+        {
+            fc
+            for p in predictors
+            for pm, d1 in ((pred_eval.get(p) or {}).items())
+            for fc in (d1 or {}).keys()
+        }
+    )
 
     figures = []
     for pm in pred_metrics:
+        
         for fc in fc_metrics:
             rows = []
             order = []
+
             for pred in predictors:
                 ts_map = ((pred_eval.get(pred) or {}).get(pm) or {}).get(fc) or {}
                 vals = []
@@ -678,21 +718,28 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
                         continue
                     if np.isfinite(fv):
                         vals.append(fv)
+
                 if vals:
                     order.append(pred)
                     for v in vals:
                         rows.append({"predictor": pred, "value": v})
+
             if not rows or not order:
                 continue
+
             df_long = pd.DataFrame(rows)
+
             # Build the figure
-            fig = plt.figure(figsize=(min(10, 4 + 0.4*len(order)), 5), facecolor="white") # 2 instead of 4
-            ax = fig.gca(); ax.set_facecolor("white")
-            if HAS_SNS:
-                import seaborn as sns
-                sns.violinplot(
+            fig = plt.figure(figsize=(min(10, 4 + 0.5 * len(order)), 5), facecolor="white")
+            ax = fig.gca()
+            ax.set_facecolor("white")
+
+            if False and HAS_SNS:
+                # Seaborn option (kept for completeness, but disabled by default)
+                sns.violinplot(  # type: ignore[call-arg]
                     data=df_long,
-                    x="predictor", y="value",
+                    x="predictor",
+                    y="value",
                     inner=None,
                     cut=0,
                     scale="width",
@@ -701,33 +748,54 @@ def make_pred_eval_violins_for_split(dict_res: dict, split_name: str):
                     ax=ax,
                 )
             else:
-                # Fallback: use matplotlib violinplot
-                parts = ax.violinplot([df_long[df_long["predictor"]==p]["value"].values for p in order],
-                                      showmedians=False, showextrema=False)
+                # Use matplotlib violinplot with explicit positions and a single median line
+                positions = np.arange(1, len(order) + 1)
+                data = [
+                    df_long[df_long["predictor"] == p]["value"].values
+                    for p in order
+                ]
+                parts = ax.violinplot(
+                    data,
+                    positions=positions,
+                    showmedians=True,
+                    showextrema=show_outliers,
+                )
+
+                # Style violin bodies
                 for pc in parts["bodies"]:
-                    pc.set_facecolor("#2196f3")
                     pc.set_edgecolor("#0d47a1")
-                    pc.set_alpha(0.55)
-            # Median lines
-            med = df_long.groupby("predictor")["value"].median()
-            for i, pred in enumerate(order):
-                y = med.get(pred, float("nan"))
-                if not (y == y):  # NaN
-                    continue
-                ax.plot([i-0.22, i+0.22], [y, y], color="black", linewidth=2.2, solid_capstyle="butt")
-            ax.set_title(f"{pm} × {fc} ({dict_res['config']['model_name']})")
+                    pc.set_alpha(0.7)
+
+                # Style median lines (medians, not means)
+                parts["cmedians"].set_color("black")
+                parts["cmedians"].set_linewidth(2)
+
+                # Set x ticks and labels to predictor names
+                ax.set_xticks(positions)
+                ax.set_xticklabels(order, rotation=45, ha="right")
+
+            ax.set_title(f"{pm} of {fc} ({dict_res['config']['model_name']})", fontsize=14)
             ax.set_xlabel("Predictor")
             ax.set_ylabel("Value")
+
+            # Optional y-axis constraints for specific metrics
+            if pm in ("AbsoluteDifference", "abs_diff"):
+                ax.set_ylim(-0.02, 1.02)
+                ax.set_yticks(np.linspace(0, 1, 6))
+
             for label in ax.get_xticklabels():
                 label.set_rotation(45)
                 label.set_ha("right")
             ax.grid(False)
+
             try:
-                import seaborn as sns  # type: ignore
+                import seaborn as sns  # type: ignore  # noqa: F401
                 sns.despine(ax=ax, top=True, right=True, left=False, bottom=False)
             except Exception:
                 pass
+
             figures.append((f"{pm} × {fc}", fig))
+
     return figures
 
 
@@ -797,13 +865,19 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
     One figure per fc_metric; within each predictor draw 3 violins: mean, lower, upper.
     """
     arts: list[PlotArtifact] = []
+
     try:
         import matplotlib.pyplot as plt
+        import numpy as np
+
         HAS_SNS = False
 
         df_long = _collect_pred_long(out, split)
         if df_long.empty:
             return []
+
+        # Base font size for all text elements in these plots
+        BASE_FONTSIZE = 12 
 
         fc_metrics = [m for m in df_long["fc_metric"].unique().tolist() if isinstance(m, str)]
         for fc in fc_metrics:
@@ -811,121 +885,174 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
             if df_fc.empty:
                 continue
 
-            # reasonable width scaling based on number of predictors
+            # Reasonable width scaling based on number of predictors
             n_pred = int(df_fc["predictor"].nunique())
             width = min(12, 4 + 0.6 * n_pred)
 
-            fig = plt.figure(figsize=(width, 5), facecolor="white")
-            ax = fig.gca()
-            ax.set_facecolor("white")
+            # Use a local rc_context so that all text in this figure is larger
+            with plt.rc_context({
+                "font.size": BASE_FONTSIZE,
+                "axes.titlesize": BASE_FONTSIZE + 2,
+                "axes.labelsize": BASE_FONTSIZE,
+                "xtick.labelsize": BASE_FONTSIZE - 1,
+                "ytick.labelsize": BASE_FONTSIZE - 1,
+                "legend.fontsize": BASE_FONTSIZE - 1,
+            }):
+                fig = plt.figure(figsize=(width, 5), facecolor="white")
+                ax = fig.gca()
+                ax.set_facecolor("white")
 
-            if HAS_SNS:
-                import seaborn as sns
-                sns.violinplot(
-                    data=df_fc,
-                    x="predictor",
-                    y="value",
-                    hue="stat",
-                    hue_order=["mean","lower","upper"],
-                    dodge=True,
-                    cut=0,
-                    scale="width",
-                    inner=None,
-                    linewidth=0.8,
-                    ax=ax,
-                )
-                # Place legend outside to save space
-                ax.legend(title="", loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, frameon=False)
-            else:
-                # Fallback: draw three adjacent violins per predictor with matplotlib (grouped positions + legend)
-                # Build data per predictor and stat, then place at grouped positions with small offsets
-                from afmo.core.registry import PREDICTORS
-                predictors = list(PREDICTORS.keys())
-                predictors.remove('best_method')
-                preds = predictors
-                # preds = list(df_fc["predictor"].cat.categories if hasattr(df_fc["predictor"], "cat")
-                #             else sorted(df_fc["predictor"].unique(), key=str))
-                stat_order = ["mean", "lower", "upper"]
-
-                # Group centers: one center per predictor
-                centers = np.arange(len(preds), dtype=float)
-
-                # Horizontal spread occupied by the whole group (tune if needed)
-                group_spread = 0.7  # total width used by the 3 violins within a group
-                # Offsets for each stat inside the group (symmetric around center)
-                offsets = np.linspace(-group_spread/2, group_spread/2, len(stat_order))
-                # Individual violin width
-                violin_width = group_spread / (len(stat_order) + 0.5)
-
-                # Color palette for stats (reuses Matplotlib default cycle)
-                try:
-                    cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [])
-                except Exception:
-                    cycle = []
-                if len(cycle) < len(stat_order):
-                    cycle = cycle + ["C0", "C1", "C2"]  # simple fallback
-                stat_colors = {s: cycle[i % len(cycle)] for i, s in enumerate(stat_order)}
-
-                def _safe_vals(vals: np.ndarray) -> np.ndarray:
-                    """Ensure violinplot gets at least two finite numbers for KDE stability."""
-                    vals = np.asarray(vals, dtype=float)
-                    vals = vals[np.isfinite(vals)]
-                    if vals.size == 0:
-                        # give two NaNs; violinplot will simply skip drawing for that position
-                        return np.array([np.nan, np.nan])
-                    if vals.size == 1:
-                        # duplicate singletons so KDE doesn't crash or look degenerate
-                        return np.repeat(vals, 2)
-                    return vals
-
-                # Draw violins: one call per stat across all predictors, positioned with offsets
-                for j, s in enumerate(stat_order):
-                    data_s = []
-                    for p in preds:
-                        arr = df_fc[(df_fc["predictor"] == p) & (df_fc["stat"] == s)]["value"].values
-                        data_s.append(_safe_vals(arr))
-                    parts = ax.violinplot(
-                        data_s,
-                        positions=centers + offsets[j],
-                        widths=violin_width,
-                        showmedians=True,
-                        showextrema=True
+                if HAS_SNS:
+                    import seaborn as sns
+                    sns.violinplot(
+                        data=df_fc,
+                        x="predictor",
+                        y="value",
+                        hue="stat",
+                        hue_order=["mean", "lower", "upper"],
+                        dodge=True,
+                        cut=0,
+                        scale="width",
+                        inner=None,
+                        linewidth=0.8,
+                        ax=ax
                     )
-                    for body in parts.get("bodies", []):
-                        body.set_facecolor(stat_colors[s])
-                        body.set_edgecolor("black")
-                        body.set_alpha(0.7)
+                    # Place legend outside to save space
+                    ax.legend(
+                        handles=handles,
+                        loc="lower left",
+                        bbox_to_anchor=(0.0, 1.02, 1.0, 0.2),
+                        mode="expand",
+                        ncol=3,
+                        frameon=False,
+                    )
+                    fig.subplots_adjust(top=0.72)
+                    # sns.boxplot(
+                    #     data=df_fc,
+                    #     x="predictor",
+                    #     y="value",
+                    #     hue="stat",
+                    #     hue_order=["mean", "lower", "upper"],
+                    #     dodge=True,
+                    #     showcaps=False,
+                    #     boxprops={"facecolor": "none", "edgecolor": "none"},
+                    #     whiskerprops={"linewidth": 0},
+                    #     showfliers=True,
+                    #     ax=ax,
+                    #     legend=False
+                    # )
 
-                # One tick per predictor (group center), not per single violin
-                ax.set_xticks(centers)
-                ax.set_xticklabels([str(p) for p in preds], rotation=45, ha="right")
+                else:
+                    # Fallback: draw violins grouped by stat (mean/lower/upper)
+                    # and use predictors as legend entries.
 
-                # Build a legend for the three stats
-                from matplotlib.patches import Patch
-                handles = [Patch(facecolor=stat_colors[s], alpha=0.7, label=s) for s in stat_order]
-                ax.legend(handles=handles, title="", loc="upper left",
-                        bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, frameon=False)
+                    from afmo.core.registry import PREDICTORS
+                    predictors = list(PREDICTORS.keys())
+                    if "best_method" in predictors:
+                        predictors.remove("best_method")
 
-                # Optional: slightly tighten horizontal margins
-                ax.margins(x=0.05)
+                    # Only keep predictors that actually appear in df_fc
+                    preds = [p for p in predictors if (df_fc["predictor"] == p).any()]
+                    if not preds:
+                        # fallback to whatever is in df_fc if registry does not match
+                        preds = sorted(df_fc["predictor"].unique(), key=str)
 
-                # ensure y ticks are populated by a normal locator (in case something upstream changed it)
-                import matplotlib.ticker as mticker
-                ax.yaxis.set_major_locator(mticker.AutoLocator())
-                ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
+                    # Keep the original order of stats
+                    stat_order = ["mean", "lower", "upper"]
 
-            ax.set_title(f"{fc} ({out['config']['model_name']})")
-            ax.set_xlabel("Predictor")
-            ax.set_ylabel("Predicted score")
+                    # x-axis: one group per stat
+                    centers = np.arange(len(stat_order), dtype=float)
 
-            arts.append(PlotArtifact(
-                id=f"violin_pred_{fc}".replace(" ", "_"),
-                title=f"{fc}",
-                kind="violin/pred",
-                split=split,
-                fig=fig,
-                lib="mpl",
-            ))
+                    # Total horizontal span per group (all predictors within one stat)
+                    group_spread = 0.7
+                    offsets = np.linspace(-group_spread / 2, group_spread / 2, len(preds))
+                    violin_width = group_spread / (len(preds) + 0.5)
+
+                    # Colors for predictors (use Matplotlib default color cycle)
+                    try:
+                        cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [])
+                    except Exception:
+                        cycle = []
+                    if len(cycle) < len(preds):
+                        # Simple extension if there are more predictors than colors
+                        base_cycle = cycle or ["C0"]
+                        reps = int(np.ceil(len(preds) / len(base_cycle)))
+                        cycle = (base_cycle * reps)[:len(preds)]
+                    pred_colors = {p: cycle[i] for i, p in enumerate(preds)}
+
+                    def _safe_vals(vals: np.ndarray) -> np.ndarray:
+                        """Ensure violinplot gets at least two finite numbers for KDE stability."""
+                        vals = np.asarray(vals, dtype=float)
+                        vals = vals[np.isfinite(vals)]
+                        if vals.size == 0:
+                            # Give two NaNs; violinplot will skip drawing for that position
+                            return np.array([np.nan, np.nan])
+                        if vals.size == 1:
+                            # Duplicate singletons so KDE does not break or look degenerate
+                            return np.repeat(vals, 2)
+                        return vals
+
+                    # For each predictor, draw one violin per stat at shifted positions
+                    for j, p in enumerate(preds):
+                        data_p = []
+                        for s in stat_order:
+                            arr = df_fc[
+                                (df_fc["predictor"] == p) &
+                                (df_fc["stat"] == s)
+                            ]["value"].values
+                            data_p.append(_safe_vals(arr))
+
+                        parts = ax.violinplot(
+                            data_p,
+                            positions=centers + offsets[j],
+                            widths=violin_width,
+                            showmedians=True,
+                            showextrema=True,
+                        )
+                        ax.set_ylim(-0.02, 1.02)
+                        ax.set_yticks(np.linspace(0, 1, 6))
+                        for body in parts.get("bodies", []):
+                            body.set_facecolor(pred_colors[p])
+                            body.set_edgecolor("black")
+                            body.set_alpha(0.7)
+
+                    # x-axis now shows the stats
+                    ax.set_xticks(centers)
+                    ax.set_xticklabels(stat_order)
+
+                    # Legend now shows predictors, in the same order as used for colors
+                    from matplotlib.patches import Patch
+                    handles = [Patch(facecolor=pred_colors[p], alpha=0.7, label=p) for p in preds]
+                    ax.legend(
+                        handles=handles,
+                        title="Predictor",
+                        loc="upper left",
+                        bbox_to_anchor=(1.02, 1.0),
+                        borderaxespad=0.0,
+                        frameon=False,
+                    )
+
+                    # Slightly tighten horizontal margins
+                    ax.margins(x=0.05)
+
+                    # Ensure y ticks use a standard locator
+                    import matplotlib.ticker as mticker
+                    ax.yaxis.set_major_locator(mticker.AutoLocator())
+                    ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
+
+                # Labels and title (font sizes are controlled via rc_context above)
+                ax.set_title(f"{fc} ({out['config']['model_name']})")
+                ax.set_xlabel("Predicted level")
+                ax.set_ylabel(f"Predicted {fc}")
+
+                arts.append(PlotArtifact(
+                    id=f"violin_pred_{fc}".replace(" ", "_"),
+                    title=f"{fc}",
+                    kind="violin/pred",
+                    split=split,
+                    fig=fig,
+                    lib="mpl",
+                ))
     except Exception:
         pass
     return arts
@@ -939,7 +1066,7 @@ def pred_eval_violins(out: dict, split: Split) -> Iterable[PlotArtifact]:
         for title, fig in make_pred_eval_violins_for_split_agg(out, split):
             # Axis relabel: title pattern "<pred_metric> × <fc_metric>"
             try:
-                pm = str(title).split(" × ")[0] if " × " in str(title) else str(title)
+                pm = str(title).split(" for ")[0] if " for " in str(title) else str(title)
                 ax = fig.axes[0] if getattr(fig, "axes", None) else None
                 if ax is not None:
                     ax.set_xlabel("Predictor")
@@ -956,7 +1083,7 @@ def pred_eval_violins(out: dict, split: Split) -> Iterable[PlotArtifact]:
         for title, fig in make_pred_eval_violins_for_split(out, split):
             # Axis relabel: title pattern "<pred_metric> × <fc_metric>"
             try:
-                pm = str(title).split(" × ")[0] if " × " in str(title) else str(title)
+                pm = str(title).split(" for ")[0] if " for " in str(title) else str(title)
                 ax = fig.axes[0] if getattr(fig, "axes", None) else None
                 if ax is not None:
                     ax.set_xlabel("Predictor")
@@ -969,4 +1096,1067 @@ def pred_eval_violins(out: dict, split: Split) -> Iterable[PlotArtifact]:
             ))
     except Exception:
         pass
+    return arts
+
+def pred_interval_quality(out: dict, split: Split) -> Iterable[PlotArtifact]:
+    """Build additional plots relating predictions (pred) to realized evaluation (fc_eval).
+
+    For each split, this function uses the per-series forecast evaluation values
+    (``fc_eval``) together with the prediction summaries (``pred``) to derive,
+    for every forecast-evaluation metric separately:
+
+      1. Deviation of predicted mean vs. realized value
+         (violin plot, X-axis = predictor), including Cliff's delta and
+         Wilcoxon signed-rank tests against zero for each predictor.
+      2. Width of the predicted interval (upper − lower)
+         (violin plot, X-axis = predictor).
+      3. Coverage of the predicted interval
+         (bar chart, bars show positive coverage rate such as 0.75 = 75%).
+
+    The input and output follow the same pattern as the other plot builders:
+    ``out`` is the full study result dictionary, ``split`` selects the data
+    block, and the function returns a list of ``PlotArtifact`` objects.
+    """
+    arts: list[PlotArtifact] = []
+
+    try:
+        # Safely grab the relevant pieces from the study output
+        splits = (out or {}).get("splits", {}) or {}
+        block = splits.get(split, {}) or {}
+        pred = block.get("pred") or {}
+        fc_eval = block.get("fc_eval") or {}
+
+        if (
+            not isinstance(pred, dict) or not pred
+            or not isinstance(fc_eval, dict) or not fc_eval
+        ):
+            return []
+
+        # Determine predictor order (registry order, without best_method)
+        try:
+            from afmo.core.registry import PREDICTORS
+            predictors_all = list(PREDICTORS.keys())
+            if "best_method" in predictors_all:
+                predictors_all.remove("best_method")
+            predictors = [p for p in predictors_all if p in pred]
+        except Exception:
+            predictors = sorted(pred.keys(), key=str)
+
+        if not predictors:
+            return []
+
+        fc_metrics = [str(m) for m in fc_eval.keys()]
+
+        def _triplet(band) -> tuple[float, float, float]:
+            """Extract (mean, lower, upper) from an arbitrary prediction band object."""
+            if band is None:
+                return (np.nan, np.nan, np.nan)
+            try:
+                if isinstance(band, pd.DataFrame) and not band.empty:
+                    r = band.iloc[0]
+                    return (
+                        float(r.get("mean", np.nan)),
+                        float(r.get("lower", np.nan)),
+                        float(r.get("upper", np.nan)),
+                    )
+                if isinstance(band, pd.Series):
+                    return (
+                        float(band.get("mean", np.nan)),
+                        float(band.get("lower", np.nan)),
+                        float(band.get("upper", np.nan)),
+                    )
+                if isinstance(band, dict):
+                    return (
+                        float(band.get("mean", np.nan)),
+                        float(band.get("lower", np.nan)),
+                        float(band.get("upper", np.nan)),
+                    )
+            except Exception:
+                return (np.nan, np.nan, np.nan)
+            return (np.nan, np.nan, np.nan)
+
+        rows: list[dict] = []
+
+        # Collect one row per (time series, predictor, fc_metric)
+        for predictor in predictors:
+            ts_map = pred.get(predictor) or {}
+            if not isinstance(ts_map, dict):
+                continue
+            for ts_key, obj in ts_map.items():
+                if not isinstance(obj, dict):
+                    continue
+                ts_str = str(ts_key)
+
+                for fc_metric in fc_metrics:
+                    band = (obj or {}).get(fc_metric)
+                    if band is None:
+                        continue
+
+                    actual = (fc_eval.get(fc_metric) or {}).get(ts_key)
+                    if actual is None:
+                        actual = (fc_eval.get(fc_metric) or {}).get(ts_str)
+                    try:
+                        actual_f = float(actual)
+                    except Exception:
+                        continue
+                    if not np.isfinite(actual_f):
+                        continue
+
+                    mean, lower, upper = _triplet(band)
+                    if not (np.isfinite(mean) and np.isfinite(lower) and np.isfinite(upper)):
+                        continue
+
+                    lo = min(lower, upper)
+                    hi = max(lower, upper)
+                    if not (np.isfinite(lo) and np.isfinite(hi)):
+                        continue
+
+                    dev = float(mean - actual_f)
+                    width = float(abs(hi - lo))
+                    covered = float(lo <= actual_f <= hi)
+
+                    rows.append(
+                        {
+                            "ts": ts_str,
+                            "predictor": str(predictor),
+                            "fc_metric": str(fc_metric),
+                            "dev": dev,
+                            "width": width,
+                            "covered": covered,
+                        }
+                    )
+
+        if not rows:
+            return []
+
+        df = pd.DataFrame(rows)
+
+        # Preserve predictor order for plotting
+        preds_order = [str(p) for p in predictors]
+        df["predictor"] = pd.Categorical(df["predictor"], categories=preds_order, ordered=False)
+
+        # Optional seaborn import (for styling if needed)
+        try:
+            import seaborn as sns  # type: ignore
+            HAS_SNS = True
+        except Exception:
+            HAS_SNS = False
+
+        # Optional Wilcoxon test import (for deviation plots only)
+        try:
+            from scipy.stats import wilcoxon as _wilcoxon  # type: ignore
+        except Exception:
+            _wilcoxon = None  # type: ignore[assignment]
+
+        def _fig_width(n_pred: int) -> float:
+            """Compute a reasonable figure width from the number of predictors."""
+            return float(min(12.0, 4.0 + 0.4 * max(1, n_pred)))
+
+        def _sanitize_id_part(s: str) -> str:
+            """Sanitize a string so that it can be safely used in plot IDs."""
+            return re.sub(r"[^0-9A-Za-z]+", "_", str(s)).strip("_") or "metric"
+
+        def _cliffs_delta_against_zero(values: np.ndarray) -> float:
+            """Compute Cliff's delta treating the reference distribution as constant zero."""
+            vals = np.asarray(values, dtype=float)
+            vals = vals[np.isfinite(vals)]
+            if vals.size == 0:
+                return np.nan
+            n_pos = np.sum(vals > 0.0)
+            n_neg = np.sum(vals < 0.0)
+            n = vals.size
+            if n == 0:
+                return np.nan
+            return float((n_pos - n_neg) / n)
+
+        def _pvalue_wilcoxon_against_zero(values: np.ndarray) -> float:
+            """Compute two-sided Wilcoxon signed-rank test p-value against zero, if available."""
+            if _wilcoxon is None:
+                return np.nan
+            vals = np.asarray(values, dtype=float)
+            vals = vals[np.isfinite(vals)]
+            if vals.size == 0:
+                return np.nan
+            try:
+                stat, pval = _wilcoxon(vals, alternative="two-sided")  # type: ignore[misc]
+                return float(pval)
+            except Exception:
+                return np.nan
+
+        def _format_stars(p: float) -> str:
+            """Map p-value to significance stars."""
+            if not np.isfinite(p):
+                return ""
+            if p < 0.001:
+                return "***"
+            if p < 0.01:
+                return "**"
+            if p < 0.05:
+                return "*"
+            return ""
+
+        # Now create plots per forecast evaluation metric
+        for fc_metric in fc_metrics:
+            df_m = df.loc[df["fc_metric"] == fc_metric].copy()
+            if df_m.empty:
+                continue
+
+            # Only keep predictors that actually appear for this metric
+            preds_used = [p for p in preds_order if p in df_m["predictor"].astype(str).unique()]
+            if not preds_used:
+                continue
+
+            df_m["predictor"] = pd.Categorical(df_m["predictor"], categories=preds_used, ordered=False)
+
+            metric_label = str(fc_metric)
+            metric_id = _sanitize_id_part(metric_label)
+
+            # Deviation of predicted mean vs. realized value (violin)
+            try:
+                dev_vals = df_m["dev"].to_numpy()
+                if np.isfinite(dev_vals).any():
+                    fig1, ax1 = plt.subplots(
+                        figsize=(_fig_width(len(preds_used)), 5.0),
+                        facecolor="white",
+                    )
+                    ax1.set_facecolor("white")
+
+                    if False:  # HAS_SNS
+                        sns.violinplot(  # type: ignore[call-arg]
+                            data=df_m,
+                            x="predictor",
+                            y="dev",
+                            cut=0,
+                            inner="box",
+                            ax=ax1,
+                        )
+                    else:
+                        # Use explicit x positions starting at 1 for each predictor
+                        positions = np.arange(1, len(preds_used) + 1)
+                        data_dev = [
+                            df_m.loc[df_m["predictor"] == p, "dev"].dropna().to_numpy()
+                            for p in preds_used
+                        ]
+                        parts = ax1.violinplot(
+                            data_dev,
+                            positions=positions,
+                            showmedians=True,
+                            showextrema=True,
+                        )
+                        for pc in parts["bodies"]:
+                            #pc.set_facecolor("#2196f3")
+                            pc.set_edgecolor("#0d47a1")
+                            pc.set_alpha(0.7)
+                        parts["cmedians"].set_color("black")
+                        parts["cmedians"].set_linewidth(2)
+
+                        ax1.set_xticks(positions)
+                        ax1.set_xticklabels(preds_used, rotation=45, ha="right")
+
+                    # Reference line at 0 (perfect calibration)
+                    ax1.axhline(0.0, color="black", linewidth=1.0, linestyle="--")
+
+                    ax1.set_xlabel("Predictor")
+                    ax1.set_ylabel(f"Predicted mean - actual {metric_label}")
+                    ax1.set_title(f"Deviation of predicted mean vs. actual {metric_label}")
+
+                    for label in ax1.get_xticklabels():
+                        label.set_rotation(45)
+                        label.set_ha("right")
+                    ax1.grid(False)
+
+                    # Compute Cliff's delta and Wilcoxon p-values per predictor (Deviation plot only)
+                    deltas: list[float] = []
+                    pvals: list[float] = []
+                    for p in preds_used:
+                        vals_p = df_m.loc[df_m["predictor"] == p, "dev"].dropna().to_numpy()
+                        deltas.append(_cliffs_delta_against_zero(vals_p))
+                        pvals.append(_pvalue_wilcoxon_against_zero(vals_p))
+
+                    # Expand y-limits to create space for annotation near the top
+                    ymin, ymax = ax1.get_ylim()
+                    pad = 0.05 * (ymax - ymin if ymax > ymin else 1.0)
+                    ax1.set_ylim(ymin, ymax + pad)
+                    ymin, ymax = ax1.get_ylim()
+                    y_text = ymax - 0.5 * pad
+
+                    # Place effect size + significance text at the horizontal position of each predictor
+                    positions = np.arange(1, len(preds_used) + 1)
+                    for j, p in enumerate(preds_used):
+                        delta = deltas[j]
+                        pval = pvals[j]
+                        if not np.isfinite(delta):
+                            continue
+                        label = f"{delta:.2f}{_format_stars(pval)}"
+                        x = float(positions[j])
+                        ax1.text(
+                            x,
+                            y_text,
+                            label,
+                            ha="center",
+                            va="top",
+                            fontsize=12,
+                            fontweight="bold",
+                        )
+
+                    fig1.tight_layout()
+
+                    arts.append(
+                        PlotArtifact(
+                            id=f"viol_pred_interval_mean_deviation_{metric_id}_{split}",
+                            title=f"Prediction intervals: deviation of predicted mean vs. realized value ({metric_label})",
+                            kind="violin/pred_eval_detail",
+                            split=split,
+                            fig=fig1,
+                            lib="mpl",
+                        )
+                    )
+            except Exception:
+                pass
+
+            # Interval width (upper − lower) (violin)
+            try:
+                width_vals = df_m["width"].to_numpy()
+                if np.isfinite(width_vals).any():
+                    fig2, ax2 = plt.subplots(
+                        figsize=(_fig_width(len(preds_used)), 5.0),
+                        facecolor="white",
+                    )
+                    ax2.set_facecolor("white")
+
+                    if False:  # HAS_SNS
+                        sns.violinplot(  # type: ignore[call-arg]
+                            data=df_m,
+                            x="predictor",
+                            y="width",
+                            cut=0,
+                            inner="box",
+                            ax=ax2,
+                        )
+                    else:
+                        positions = np.arange(1, len(preds_used) + 1)
+                        data_width = [
+                            df_m.loc[df_m["predictor"] == p, "width"].dropna().to_numpy()
+                            for p in preds_used
+                        ]
+                        parts = ax2.violinplot(
+                            data_width,
+                            positions=positions,
+                            showmedians=True,
+                            showextrema=True,
+                        )
+                        for pc in parts["bodies"]:
+                            #pc.set_facecolor("#2196f3")
+                            pc.set_edgecolor("#0d47a1")
+                            pc.set_alpha(0.7)
+                        parts["cmedians"].set_color("black")
+                        parts["cmedians"].set_linewidth(2)
+
+                        ax2.set_xticks(positions)
+                        ax2.set_xticklabels(preds_used, rotation=45, ha="right")
+
+                    ax2.set_xlabel("Predictor")
+                    ax2.set_ylabel("Predicted interval width")
+                    ax2.set_title(f"Width of predicted 95% interval of {metric_label}")
+
+                    for label in ax2.get_xticklabels():
+                        label.set_rotation(45)
+                        label.set_ha("right")
+                    ax2.grid(False)
+                    fig2.tight_layout()
+
+                    arts.append(
+                        PlotArtifact(
+                            id=f"viol_pred_interval_width_{metric_id}_{split}",
+                            title=f"Prediction intervals: width of predicted intervals ({metric_label})",
+                            kind="violin/pred_eval_detail",
+                            split=split,
+                            fig=fig2,
+                            lib="mpl",
+                        )
+                    )
+            except Exception:
+                pass
+
+            # Coverage of predicted intervals (bar chart)
+            try:
+                if df_m["covered"].notna().any():
+                    coverage = (
+                        df_m.groupby("predictor", observed=True)["covered"]
+                        .mean()
+                        .reindex(preds_used)
+                    )
+                    cov_vals = coverage.to_numpy()
+                    if np.isfinite(cov_vals).any():
+                        fig3, ax3 = plt.subplots(
+                            figsize=(_fig_width(len(preds_used)), 5.0),
+                            facecolor="white",
+                        )
+                        ax3.set_facecolor("white")
+
+                        if False:  # HAS_SNS
+                            sns.barplot(  # type: ignore[call-arg]
+                                x=coverage.index.to_list(),
+                                y=cov_vals,
+                                ax=ax3,
+                            )
+                        else:
+                            positions = np.arange(1, len(preds_used) + 1)
+                            ax3.bar(positions, cov_vals)
+                            ax3.set_xticks(positions)
+                            ax3.set_xticklabels(preds_used, rotation=45, ha="right")
+
+                        ax3.set_ylim(0.0, 1.0)
+                        ax3.set_yticks(np.linspace(0.0, 1.0, 6))
+                        ax3.set_ylabel("Coverage rate")
+                        ax3.set_xlabel("Predictor")
+                        ax3.set_title(f"Coverage of predicted 95% interval of {metric_label}")
+                        ax3.grid(False)
+                        fig3.tight_layout()
+
+                        arts.append(
+                            PlotArtifact(
+                                id=f"bar_pred_interval_coverage_{metric_id}_{split}",
+                                title=f"Prediction intervals: coverage of realized values ({metric_label})",
+                                kind="violin/pred_eval_detail",
+                                split=split,
+                                fig=fig3,
+                                lib="mpl",
+                            )
+                        )
+            except Exception:
+                pass
+
+        return arts
+    except Exception:
+        # Be maximally robust: on any failure, simply return an empty list
+        return []
+    
+def _set_symmetric_ylim_from_series(
+    ax,
+    series: pd.Series,
+    pad_fraction: float = 0.05,
+    min_half_range: float = 0.1,
+) -> None:
+    """
+    Set a symmetric y-axis around 0 based on the values in `series`.
+
+    - pad_fraction: extra margin (e.g. 0.05 = 5%) so that values at the
+      extremes do not look clipped at the border.
+    - min_half_range: fallback half-range if all deltas are 0 or NaN.
+    """
+    data = series.to_numpy()
+    if data.size == 0:
+        return
+
+    max_abs = np.nanmax(np.abs(data))
+    if not np.isfinite(max_abs) or max_abs <= 0:
+        max_abs = min_half_range
+
+    half_range = max_abs * (1.0 + pad_fraction)
+    ax.set_ylim(-half_range, half_range)
+
+
+def best_method_pred_eval_delta_violins_by_fc(out: dict, split: Split) -> Iterable[PlotArtifact]:
+    """
+    For the test split, build violin plots of the distribution of
+        Δ = pred_eval(best_method) - pred_eval(predictor)
+    WITHOUT aggregating across forecast metrics.
+
+    This variant produces one figure per (pred_metric, fc_metric) pair:
+      - X-axis: predictors
+      - Y-axis: Δ for this specific pred_metric and fc_metric
+
+    For error-type metrics, values < 0 mean that the best_method
+    strategy achieves lower (better) error than always using the
+    fixed predictor.
+    """
+    # Only meaningful on the test split
+    if split != "test":
+        return []
+
+    arts: list[PlotArtifact] = []
+
+    # Safely grab the relevant pieces from the study output
+    splits = (out or {}).get("splits", {}) or {}
+    block = splits.get("test") or {}
+    pred_eval = block.get("pred_eval") or {}
+    best_method = block.get("best_method") or {}
+
+    # If we do not have predictions or a best_method mapping, nothing to plot
+    if (
+        not isinstance(pred_eval, dict)
+        or not pred_eval
+        or not isinstance(best_method, dict)
+        or not best_method
+    ):
+        return []
+
+    try:
+        import seaborn as sns  # type: ignore
+        HAS_SNS = True
+    except Exception:
+        HAS_SNS = False
+
+    try:
+        from scipy.stats import mannwhitneyu  # type: ignore
+        HAS_SCIPY = True
+    except Exception:
+        HAS_SCIPY = False
+
+    # Use the registered predictors to get a stable and consistent ordering,
+    # and drop the synthetic "best_method" predictor if it exists there.
+    from afmo.core.registry import PREDICTORS
+    predictors_all = list(PREDICTORS.keys())
+    if "best_method" in predictors_all:
+        predictors_all.remove("best_method")
+
+    # Only keep predictors that actually appear in pred_eval
+    predictors = [p for p in predictors_all if p in pred_eval]
+    if not predictors:
+        return []
+
+    # Collect all pred_metric names across the available predictors
+    pred_metrics_all = sorted(
+        {
+            pm
+            for p in predictors
+            for pm in (pred_eval.get(p) or {}).keys()
+        },
+        key=str,
+    )
+
+    def _norm_name(name: str) -> str:
+        """Normalize metric names to be robust against case and separators."""
+        return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+    # Use all available prediction metrics (skip internal/helper keys)
+    pred_metrics = [
+        pm for pm in pred_metrics_all
+        if not str(pm).startswith("__")
+    ]
+
+    if not pred_metrics:
+        # Nothing to plot if no usable pred_eval metrics are available
+        return []
+
+    rows = []
+
+    # Build a long-form DataFrame with one row per
+    # (ts, predictor, pred_metric, fc_metric) containing
+    # the delta between "best_method" and the fixed predictor
+    # PLUS best_val / pred_val for Mann-Whitney & effect size.
+    for pm in pred_metrics:
+        # For this pred_metric, collect all fc_metrics and values:
+        #   fc_map_all[fc_metric][predictor][ts] = value
+        fc_map_all: dict[str, dict[str, dict[str, float]]] = {}
+
+        for predictor in predictors:
+            pm_block = ((pred_eval.get(predictor) or {}).get(pm)) or {}
+            if not isinstance(pm_block, dict) or not pm_block:
+                continue
+
+            for fc_metric, ts_map in pm_block.items():
+                # Skip special/internal keys
+                if str(fc_metric).startswith("__"):
+                    continue
+                if not isinstance(ts_map, dict):
+                    continue
+
+                fc_str = str(fc_metric)
+                pred_map = fc_map_all.setdefault(fc_str, {}).setdefault(predictor, {})
+
+                for ts_key, val in ts_map.items():
+                    ts_str = str(ts_key)
+                    try:
+                        fv = float(val)
+                    except Exception:
+                        continue
+                    if not np.isfinite(fv):
+                        continue
+                    pred_map[ts_str] = fv
+
+        # Now compute deltas per (fc_metric, ts): best_method(ts) vs. each predictor
+        for fc_metric, pred_map in fc_map_all.items():
+            for ts_key, best_pred in (best_method or {}).items():
+                ts_str = str(ts_key)
+                best_val = (pred_map.get(best_pred) or {}).get(ts_str)
+                if best_val is None or not np.isfinite(best_val):
+                    # If the best predictor does not have a value for this series / metric, skip it
+                    continue
+
+                for predictor in predictors:
+                    pred_val = (pred_map.get(predictor) or {}).get(ts_str)
+                    if pred_val is None or not np.isfinite(pred_val):
+                        continue
+
+                    # Δ < 0 means "best_method" has lower error (better) than this predictor.
+                    delta = float(best_val - pred_val)
+
+                    rows.append(
+                        {
+                            "ts": ts_str,
+                            "predictor": predictor,
+                            "pred_metric": pm,
+                            "fc_metric": fc_metric,
+                            "delta": delta,
+                            "best_val": float(best_val),
+                            "pred_val": float(pred_val),
+                        }
+                    )
+
+    if not rows:
+        return []
+
+    df = pd.DataFrame(rows)
+
+    # Create violin plots per (pred_metric, fc_metric)
+    for pm in sorted(df["pred_metric"].unique(), key=str):
+        df_pm = df[df["pred_metric"] == pm]
+        if df_pm.empty:
+            continue
+
+        fc_metrics = sorted(df_pm["fc_metric"].unique(), key=str)
+        for fc in fc_metrics:
+            df_pm_fc = df_pm[df_pm["fc_metric"] == fc].copy()
+            if df_pm_fc.empty:
+                continue
+
+            # Predictor order: respect registry order and drop predictors that did not
+            # contribute any rows for this metric.
+            preds_order = [p for p in predictors if (df_pm_fc["predictor"] == p).any()]
+            if not preds_order:
+                continue
+
+            # Mann-Whitney-U-Tests: pred_eval(best) vs. pred_eval(predictor)
+            pvals_by_pred: dict[str, float] = {}
+            effects_by_pred: dict[str, float] = {}
+
+            if HAS_SCIPY:
+                for pred in preds_order:
+                    sub = df_pm_fc[df_pm_fc["predictor"] == pred]
+                    best_vals = sub["best_val"].to_numpy()
+                    pred_vals = sub["pred_val"].to_numpy()
+
+                    if len(best_vals) > 0 and len(pred_vals) > 0:
+                        try:
+                            stat, p_val = mannwhitneyu(
+                                best_vals,
+                                pred_vals,
+                                alternative="two-sided",
+                            )
+                            n1 = float(len(best_vals))
+                            n2 = float(len(pred_vals))
+                            # Cliff's Delta / rank-biserial:
+                            effect = (2.0 * float(stat) / (n1 * n2)) - 1.0
+                        except Exception:
+                            p_val = np.nan
+                            effect = np.nan
+                    else:
+                        p_val = np.nan
+                        effect = np.nan
+
+                    pvals_by_pred[pred] = p_val
+                    effects_by_pred[pred] = effect
+            else:
+                # SciPy not available -> no p-values / effect sizes computed
+                pvals_by_pred = {pred: np.nan for pred in preds_order}
+                effects_by_pred = {pred: np.nan for pred in preds_order}
+
+            # Choose a reasonable figure width based on the number of predictors.
+            fig, ax = plt.subplots(
+                figsize=(min(10, 4 + 0.5 * len(preds_order)), 5),
+                facecolor="white",
+            )
+            ax.set_facecolor("white")
+
+            if False:  # HAS_SNS
+                # Seaborn-based violin plot: one violin per predictor
+                sns.violinplot(  # type: ignore
+                    data=df_pm_fc,
+                    x="predictor",
+                    y="delta",
+                    order=preds_order,
+                    inner=None,
+                    cut=0,
+                    scale="width",
+                    width=0.8,
+                    linewidth=0.8,
+                    ax=ax,
+                )
+                # Enforce symmetric y-axis around 0 with a small margin
+                _set_symmetric_ylim_from_series(ax, df_pm_fc["delta"])
+            else:
+                # Fallback: vanilla Matplotlib violin plot.
+                data = [
+                    df_pm_fc[df_pm_fc["predictor"] == p]["delta"].to_numpy()
+                    for p in preds_order
+                ]
+                parts = ax.violinplot(
+                    data,
+                    showmedians=True,
+                    showextrema=True,
+                )
+                for pc in parts["bodies"]:
+                    #pc.set_facecolor("#2196f3")
+                    pc.set_edgecolor("#0d47a1")
+                    pc.set_alpha(0.7)
+                parts["cmedians"].set_color("black")
+                parts["cmedians"].set_linewidth(2)
+
+                ax.set_xticks(range(1, len(preds_order) + 1))
+                ax.set_xticklabels(preds_order, rotation=45, ha="right")
+
+                # Enforce symmetric y-axis around 0 with a small margin
+                _set_symmetric_ylim_from_series(ax, df_pm_fc["delta"])
+
+            # Add a horizontal reference line at 0 ("no difference").
+            ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--")
+
+            # Titles and axis labels
+            ax.set_title(f"Δ {pm} for {fc} (Best selected predictor - predictor)")
+            ax.set_xlabel("Predictor")
+            ax.set_ylabel(f"Δ {pm} ({fc})")
+
+            # Make x tick labels readable
+            for label in ax.get_xticklabels():
+                label.set_rotation(45)
+                label.set_ha("right")
+
+            # Effect size + significance stars directly below the top frame line
+            if HAS_SCIPY:
+                transform = ax.get_xaxis_transform()  # x in data coords, y in [0,1]
+                for xi, pred in enumerate(preds_order, start=1):
+                    p_val = pvals_by_pred.get(pred, np.nan)
+                    eff = effects_by_pred.get(pred, np.nan)
+
+                    # Stars based on p-value
+                    if not np.isfinite(p_val):
+                        star = ""
+                    elif p_val < 0.001:
+                        star = "***"
+                    elif p_val < 0.01:
+                        star = "**"
+                    elif p_val < 0.05:
+                        star = "*"
+                    else:
+                        star = ""
+
+                    if np.isfinite(eff):
+                        text = f"{eff:.2f}{star}"
+                    elif star:
+                        text = star
+                    else:
+                        continue  # nothing to annotate
+
+                    ax.text(
+                        xi,
+                        0.98,
+                        text,
+                        transform=transform,
+                        ha="center",
+                        va="top",
+                        fontsize=12,
+                        fontweight="bold",
+                    )
+
+            # Light cleanup of axes (if seaborn is available)
+            try:
+                import seaborn as sns  # type: ignore
+                sns.despine(ax=ax, top=True, right=True, left=False, bottom=False)
+            except Exception:
+                pass
+
+            fig.tight_layout()
+
+            arts.append(
+                PlotArtifact(
+                    id=f"viol_best_method_delta_fc_{_norm_name(pm)}_{_norm_name(fc)}",
+                    title=f"{pm} @ {fc} (Δ best_method − predictor)",
+                    kind="violin/best_method_delta_by_fc",
+                    split=split,
+                    fig=fig,
+                    lib="mpl",
+                )
+            )
+
+    return arts
+
+
+def best_method_pred_eval_delta_violins(out: dict, split: Split) -> Iterable[PlotArtifact]:
+    """
+    For the test split, build violin plots of the distribution of
+        Δ = pred_eval(best_method) - pred_eval(predictor),
+    aggregated across all forecast metrics for each prediction metric.
+
+      - X-axis: predictors
+      - Y-axis: Δ for this specific pred_metric (all fc_metrics pooled)
+    """
+    if split != "test":
+        return []
+
+    arts: list[PlotArtifact] = []
+
+    splits = (out or {}).get("splits", {}) or {}
+    block = splits.get("test") or {}
+    pred_eval = block.get("pred_eval") or {}
+    best_method = block.get("best_method") or {}
+
+    if (
+        not isinstance(pred_eval, dict)
+        or not pred_eval
+        or not isinstance(best_method, dict)
+        or not best_method
+    ):
+        return []
+
+    try:
+        import seaborn as sns  # type: ignore
+        HAS_SNS = True
+    except Exception:
+        HAS_SNS = False
+
+    try:
+        from scipy.stats import mannwhitneyu  # type: ignore
+        HAS_SCIPY = True
+    except Exception:
+        HAS_SCIPY = False
+
+    from afmo.core.registry import PREDICTORS
+    predictors_all = list(PREDICTORS.keys())
+    if "best_method" in predictors_all:
+        predictors_all.remove("best_method")
+
+    predictors = [p for p in predictors_all if p in pred_eval]
+    if not predictors:
+        return []
+
+    pred_metrics_all = sorted(
+        {
+            pm
+            for p in predictors
+            for pm in (pred_eval.get(p) or {}).keys()
+        },
+        key=str,
+    )
+
+    def _norm_name(name: str) -> str:
+        return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+    pred_metrics = [pm for pm in pred_metrics_all if not str(pm).startswith("__")]
+    if not pred_metrics:
+        return []
+
+    rows = []
+
+    # Same structure as in best_method_pred_eval_delta_violins_by_fc,
+    # except we do not facet by fc_metric later.
+    for pm in pred_metrics:
+        fc_map_all: dict[str, dict[str, dict[str, float]]] = {}
+
+        for predictor in predictors:
+            pm_block = ((pred_eval.get(predictor) or {}).get(pm)) or {}
+            if not isinstance(pm_block, dict) or not pm_block:
+                continue
+
+            for fc_metric, ts_map in pm_block.items():
+                if str(fc_metric).startswith("__"):
+                    continue
+                if not isinstance(ts_map, dict):
+                    continue
+
+                fc_str = str(fc_metric)
+                pred_map = fc_map_all.setdefault(fc_str, {}).setdefault(predictor, {})
+
+                for ts_key, val in ts_map.items():
+                    ts_str = str(ts_key)
+                    try:
+                        fv = float(val)
+                    except Exception:
+                        continue
+                    if not np.isfinite(fv):
+                        continue
+                    pred_map[ts_str] = fv
+
+        for fc_metric, pred_map in fc_map_all.items():
+            for ts_key, best_pred in (best_method or {}).items():
+                ts_str = str(ts_key)
+                best_val = (pred_map.get(best_pred) or {}).get(ts_str)
+                if best_val is None or not np.isfinite(best_val):
+                    continue
+
+                for predictor in predictors:
+                    pred_val = (pred_map.get(predictor) or {}).get(ts_str)
+                    if pred_val is None or not np.isfinite(pred_val):
+                        continue
+
+                    delta = float(best_val - pred_val)
+
+                    rows.append(
+                        {
+                            "ts": ts_str,
+                            "predictor": predictor,
+                            "pred_metric": pm,
+                            "fc_metric": fc_metric,
+                            "delta": delta,
+                            "best_val": float(best_val),
+                            "pred_val": float(pred_val),
+                        }
+                    )
+
+    if not rows:
+        return []
+
+    df = pd.DataFrame(rows)
+
+    for pm in sorted(df["pred_metric"].unique(), key=str):
+        df_pm = df[df["pred_metric"] == pm].copy()
+        if df_pm.empty:
+            continue
+
+        preds_order = [p for p in predictors if (df_pm["predictor"] == p).any()]
+        if not preds_order:
+            continue
+
+        # Mann-Whitney per predictor (over all fc_metrics & time series)
+        pvals_by_pred: dict[str, float] = {}
+        effects_by_pred: dict[str, float] = {}
+
+        if HAS_SCIPY:
+            for pred in preds_order:
+                sub = df_pm[df_pm["predictor"] == pred]
+                best_vals = sub["best_val"].to_numpy()
+                pred_vals = sub["pred_val"].to_numpy()
+                if len(best_vals) > 0 and len(pred_vals) > 0:
+                    try:
+                        stat, p_val = mannwhitneyu(
+                            best_vals,
+                            pred_vals,
+                            alternative="two-sided",
+                        )
+                        n1 = float(len(best_vals))
+                        n2 = float(len(pred_vals))
+                        effect = (2.0 * float(stat) / (n1 * n2)) - 1.0
+                    except Exception:
+                        p_val = np.nan
+                        effect = np.nan
+                else:
+                    p_val = np.nan
+                    effect = np.nan
+
+                pvals_by_pred[pred] = p_val
+                effects_by_pred[pred] = effect
+        else:
+            # SciPy not available -> no p-values / effect sizes computed
+            pvals_by_pred = {pred: np.nan for pred in preds_order}
+            effects_by_pred = {pred: np.nan for pred in preds_order}
+
+        fig, ax = plt.subplots(
+            figsize=(min(10, 4 + 0.5 * len(preds_order)), 5),
+            facecolor="white",
+        )
+        ax.set_facecolor("white")
+
+        if False:  # HAS_SNS
+            sns.violinplot(  # type: ignore
+                data=df_pm,
+                x="predictor",
+                y="delta",
+                order=preds_order,
+                inner=None,
+                cut=0,
+                scale="width",
+                width=0.8,
+                linewidth=0.8,
+                ax=ax,
+            )
+            # Enforce symmetric y-axis around 0 with a small margin
+            _set_symmetric_ylim_from_series(ax, df_pm["delta"])
+        else:
+            data = [
+                df_pm[df_pm["predictor"] == p]["delta"].to_numpy()
+                for p in preds_order
+            ]
+            parts = ax.violinplot(
+                data,
+                showmedians=True,
+                showextrema=True,
+            )
+            for pc in parts["bodies"]:
+                #pc.set_facecolor("#2196f3")
+                pc.set_edgecolor("#0d47a1")
+                pc.set_alpha(0.7)
+            parts["cmedians"].set_color("black")
+            parts["cmedians"].set_linewidth(2)
+
+            ax.set_xticks(range(1, len(preds_order) + 1))
+            ax.set_xticklabels(preds_order, rotation=45, ha="right")
+
+            # Enforce symmetric y-axis around 0 with a small margin
+            _set_symmetric_ylim_from_series(ax, df_pm["delta"])
+
+        ax.axhline(0.0, color="black", linewidth=1.0, linestyle="--")
+
+        ax.set_title(f"Δ {pm} (Best selected predictor - predictor)")
+        ax.set_xlabel("Predictor")
+        ax.set_ylabel(f"Δ {pm}")
+
+        for label in ax.get_xticklabels():
+            label.set_rotation(45)
+            label.set_ha("right")
+
+        if HAS_SCIPY:
+            transform = ax.get_xaxis_transform()
+            for xi, pred in enumerate(preds_order, start=1):
+                p_val = pvals_by_pred.get(pred, np.nan)
+                eff = effects_by_pred.get(pred, np.nan)
+
+                if not np.isfinite(p_val):
+                    star = ""
+                elif p_val < 0.001:
+                    star = "***"
+                elif p_val < 0.01:
+                    star = "**"
+                elif p_val < 0.05:
+                    star = "*"
+                else:
+                    star = ""
+
+                if np.isfinite(eff):
+                    text = f"{eff:.2f}{star}"
+                elif star:
+                    text = star
+                else:
+                    continue
+
+                ax.text(
+                    xi,
+                    0.98,
+                    text,
+                    transform=transform,
+                    ha="center",
+                    va="top",
+                    fontsize=12,
+                    fontweight="bold",
+                )
+
+        try:
+            import seaborn as sns  # type: ignore
+            sns.despine(ax=ax, top=True, right=True, left=False, bottom=False)
+        except Exception:
+            pass
+
+        fig.tight_layout()
+
+        arts.append(
+            PlotArtifact(
+                id=f"viol_best_method_delta_{_norm_name(pm)}",
+                title=f"{pm} (Δ best_method − predictor)",
+                kind="violin/best_method_delta",
+                split=split,
+                fig=fig,
+                lib="mpl",
+            )
+        )
+
     return arts

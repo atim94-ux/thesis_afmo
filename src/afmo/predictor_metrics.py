@@ -31,7 +31,7 @@ def abs_diff(x_true, x_pred, x_scale: tuple = (0, 1), **kwargs) -> dict:
     else:
         b = x_pred
     return np.abs(a - b)
-abs_diff.name = "AbsoluteDifference"
+abs_diff.name = "Absolute Deviation"
 
 @register
 def mis(x_true: float,
@@ -83,4 +83,4 @@ def mis(x_true: float,
     }
 
     return dict_res["normalized_score"]
-mis.name = "MeanIntervalScore"
+mis.name = "Mean Interval Score"

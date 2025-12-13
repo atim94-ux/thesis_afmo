@@ -35,12 +35,22 @@ def scatter_features(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
         fig = plt.figure()
         ax = fig.add_subplot(111, projection="3d")
-        ax.scatter(x, y, z, s=20)
+        ax.scatter(x, y, z, s=15)
 
         ax.set_xlabel("Feature 1")
         ax.set_ylabel("Feature 2")
-        ax.set_zlabel("Feature 3")
+        #ax.set_zlabel("Feature 3", labelpad=-5)
         ax.set_title("Features of training data")
+        ax.set_zlabel("")  # no default zlabel
+        ax.text2D(
+            1.03, 0.5,              # x,y in axes coordinates (0..1)
+            "Feature 3",
+            transform=ax.transAxes,
+            rotation=90,
+            va="center",
+            ha="left",
+        )
+        fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
         arts.append(PlotArtifact(
             id=f"{split}_scatter_features".replace(" ", "_"),
@@ -151,12 +161,22 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
             fig = plt.figure()
             ax = fig.add_subplot(111, projection="3d")
-            ax.scatter(x_, y_, z_, c=colors, s=20)
+            ax.scatter(x_, y_, z_, c=colors, s=15)
 
-            ax.set_xlabel("Feature 1")
-            ax.set_ylabel("Feature 2")
-            ax.set_zlabel("Feature 3")
-            ax.set_title(f"Cluster Assignment train for {predictor}")
+            ax.set_xlabel("Principal Comp. 1")
+            ax.set_ylabel("Principal Comp. 2")
+            #ax.set_zlabel("Principal Comp. 3", labelpad=-5)
+            ax.set_title(f"Cluster Assignment for {predictor} ({split})")
+            ax.set_zlabel("")  # no default zlabel
+            ax.text2D(
+                1.03, 0.5,              # x,y in axes coordinates (0..1)
+                "Principal Comp. 3",
+                transform=ax.transAxes,
+                rotation=90,
+                va="center",
+                ha="left",
+            )
+            fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
             # fixed axis limits
             ax.set_xlim(0, 1)
@@ -205,12 +225,22 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
             fig = plt.figure()
             ax = fig.add_subplot(111, projection="3d")
-            ax.scatter(x_, y_, z_, c=colors, s=20)
+            ax.scatter(x_, y_, z_, c=colors, s=15)
 
-            ax.set_xlabel("Feature 1")
-            ax.set_ylabel("Feature 2")
-            ax.set_zlabel("Feature 3")
-            ax.set_title(f"Cluster Assignment target for {predictor}")
+            ax.set_xlabel("Principal Comp. 1")
+            ax.set_ylabel("Principal Comp. 2")
+            #ax.set_zlabel("Principal Comp. 3", labelpad=-5)
+            ax.set_title(f"Cluster Assignment for {predictor} ({split})")
+            ax.set_zlabel("")  # no default zlabel
+            ax.text2D(
+                1.03, 0.5,              # x,y in axes coordinates (0..1)
+                "Principal Comp. 3",
+                transform=ax.transAxes,
+                rotation=90,
+                va="center",
+                ha="left",
+            )
+            fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
@@ -251,14 +281,28 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             counts = labels.value_counts().sort_index()
 
             fig, ax = plt.subplots()
-            ax.bar(range(len(counts)), counts.values)
+            ys_perc = counts.values / counts.values.sum() * 100
+            n_categories = len(counts)
 
-            ax.set_xticks(range(len(counts)))
-            ax.set_xticklabels([str(x) for x in counts.index], rotation=45, ha="right")
+            # x positions for bars
+            x_positions = range(n_categories)
+            ax.bar(x_positions, ys_perc)
+
+            # decide which x tick labels to show
+            if n_categories > 20:
+                # show only every second category
+                tick_positions = list(range(0, n_categories, 2))
+                tick_labels = [str(counts.index[i]) for i in tick_positions]
+            else:
+                tick_positions = list(range(n_categories))
+                tick_labels = [str(x) for x in counts.index]
+
+            ax.set_xticks(tick_positions)
+            ax.set_xticklabels(tick_labels, rotation=90, ha="right")
 
             ax.set_xlabel("Cluster label")
             ax.set_ylabel("Count")
-            ax.set_title(f"Histogram cluster assignment train for {predictor}")
+            ax.set_title(f"Cluster assignment for {predictor} (Train)")
 
             arts.append(PlotArtifact(
                 id=f"{split}_hist_cluster_train_{predictor}".replace(" ", "_"),
@@ -291,14 +335,28 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             # else: keep target_counts as is
 
             fig, ax = plt.subplots()
-            ax.bar(range(len(target_counts)), target_counts.values)
+            ys_perc = target_counts.values / target_counts.values.sum() * 100
+            n_categories = len(target_counts)
 
-            ax.set_xticks(range(len(target_counts)))
-            ax.set_xticklabels([str(x) for x in target_counts.index], rotation=45, ha="right")
+            # x positions for bars
+            x_positions = range(n_categories)
+            ax.bar(x_positions, ys_perc)
+
+            # decide which x tick labels to show
+            if n_categories > 20:
+                # show only every second category
+                tick_positions = list(range(0, n_categories, 2))
+                tick_labels = [str(target_counts.index[i]) for i in tick_positions]
+            else:
+                tick_positions = list(range(n_categories))
+                tick_labels = [str(x) for x in target_counts.index]
+
+            ax.set_xticks(tick_positions)
+            ax.set_xticklabels(tick_labels, rotation=90, ha="right")
 
             ax.set_xlabel("Cluster label")
             ax.set_ylabel("Count")
-            ax.set_title(f"Histogram cluster assignment target for {predictor}")
+            ax.set_title(f"Cluster assignment for {predictor} (Test)")
 
             arts.append(PlotArtifact(
                 id=f"{split}_hist_cluster_target_{predictor}".replace(" ", "_"),

@@ -269,14 +269,10 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
         dict_fc = get_fc_results(name=model_name, Y=cut_last_non_na(Y_to_pred, fc_horizon), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])
 
     def get_pred_y(y):
-        print('DEBUGA ', fc_horizon, y)
         dict_res = {}
         # do forecast for backtest
         y_to_fc = y.iloc[:-fc_horizon].copy()
         y_true = y.iloc[-fc_horizon:].copy()
-        print('DEBUGB ', y_to_fc)
-        print('DEBUGC ', y_true)
-
 
         # if fc_train is not None:
         #     df_fc = get_fc_results(name=model_name, Y=y_to_fc.to_frame(), steps=fc_horizon, **model_params, pretrained=fc_train[list(fc_train.keys())[0]]['model'])[y.name]["forecast"]
@@ -289,14 +285,6 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
         y_pred = df_fc.get("mean", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
         y_low = df_fc.get("lower", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
         y_high = df_fc.get("upper", pd.Series(index=y_true.index, dtype=float)).reindex(y_true.index)
-
-        print('DEBUGD ', df_fc['mean'])
-        print('DEBUGE ', df_fc['lower'])
-        print('DEBUGF ', df_fc['upper'])
-
-        print('DEBUG INDICE ', y.index[0], y.index[-1])
-        print('DEBUG INDICE past true', y_to_fc.index[0], y_to_fc.index[-1], y_true.index[0], y_true.index[-1])
-        print('DEBUG INDICE fc ', df_fc['mean'].dropna().index[0], df_fc['mean'].dropna().index[-1])
 
         # drop positions where y_pred is NA and align y_true / bounds accordingly
         common_idx = y_true.index.intersection(y_pred.dropna().index)
@@ -328,12 +316,6 @@ def backtest_k(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
 
         for name in names_fc_metric_scores:
             # point estimate on full aligned data (y_past=y_to_fc kept as in original)
-
-            print('DEBUG y_true ', y_true)
-            print('DEBUG y_pred ', y_pred)
-            print('DEBUG y_past ', y_to_fc)
-            print('DEBUG y_low ', y_high) # nur past ist da
-            print('DEBUG y_high ', y_high)
 
             dict_val = get_metric_value(
                 name,
@@ -500,6 +482,244 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
 
     return out, {}
 rolling_cv.name = "RollingCV"
+
+@register
+def sim_cv_global_quantiles(
+    Y: pd.DataFrame,
+    Y_to_pred: pd.DataFrame,
+    model_name: str,
+    model_params: dict,
+    fc_horizon: int,
+    *,
+    Y_train=None,
+    X_raw_train=None,
+    X_reduced_train=None,
+    pca_pipe_train=None,
+    meta=None,
+    X_train=None,
+    X_target=None,
+    fc_train=None,
+    **kwargs,
+):
+    """SimCV-based baseline using global metric distribution over all training series."""
+
+    n = 10
+
+    # Split model_params into meta (payload, etc.) and user (real hyperparameters)
+    meta = (model_params or {}).get("__meta__", {})
+    user = (model_params or {}).get("__user__", model_params or {})
+
+    # Load side-channel payload, if present (same pattern as in sim_cv)
+    import os
+    payload_path = meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    if payload_path and os.path.exists(payload_path):
+        import pickle
+
+        with open(payload_path, "rb") as f:
+            bundle = pickle.load(f)
+
+        if isinstance(bundle, dict):
+            if X_train is None and "X_train" in bundle:
+                X_train = bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if meta is None and "meta" in bundle:
+                meta = bundle["meta"]
+            if X_target is None and "X_target" in bundle:
+                X_target = bundle["X_target"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
+                elif "list_fc" in bundle:
+                    fc_train = bundle["list_fc"]
+
+    # Accept synonyms forwarded via kwargs (no boolean "or" on DataFrames!)
+    if X_train is None:
+        v = kwargs.get("X_train")
+        if v is None:
+            v = kwargs.get("x_train")
+        if v is None:
+            v = kwargs.get("features")
+        X_train = v
+    if X_raw_train is None:
+        v = kwargs.get("X_raw_train")
+        if v is None:
+            v = kwargs.get("x_raw_train")
+        X_raw_train = v
+    if X_reduced_train is None:
+        v = kwargs.get("X_reduced_train")
+        if v is None:
+            v = kwargs.get("x_reduced_train")
+        X_reduced_train = v
+    if pca_pipe_train is None:
+        v = kwargs.get("pca_pipe_train")
+        if v is None:
+            v = kwargs.get("pca_pipe_train")
+        pca_pipe_train = v
+    if meta is None:
+        v = kwargs.get("meta")
+        if v is None:
+            v = kwargs.get("meta")
+        meta = v
+    if X_target is None:
+        v = kwargs.get("X_target")
+        X_target = v
+    if fc_train is None:
+        v = kwargs.get("fc_train")
+        if v is None:
+            v = kwargs.get("list_fc")
+        fc_train = v
+
+    # Use only user parameters from here on, consistent with other predictors
+    if "__user__" in model_params:
+        model_params = (model_params or {}).get("__user__", model_params or {})
+
+    # Construct Y_train in the same way as sim_cv if not provided
+    if Y_train is None:
+        Y_train = split_windows(
+            Y,
+            n,
+            int(model_params["m"] * 2 + 2 * fc_horizon * (fc_horizon / model_params["m"])),
+            sep="_feat_",
+        )
+
+    # Prepare features if needed (keeps interface identical to sim_cv)
+    if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+        from .helpers import prep_X
+
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(
+            cut_last_non_na(Y_train, fc_horizon)
+        )
+    if X_target is None:
+        from .helpers import prep_x
+
+        X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
+
+    # Compute (or reuse) forecasts for all training windows
+    if fc_train is None:
+        dict_df_fc = {}
+        for window in range(n):
+            cols_win = Y_train.columns.str.contains(f"_feat_{window}")
+            Y_win = Y_train.loc[:, cols_win]
+            if Y_win.empty:
+                continue
+            Y_win_cut = cut_last_non_na(Y_win, fc_horizon)
+            dict_df_fc.update(
+                get_fc_results(
+                    Y=Y_win_cut,
+                    name=model_name,
+                    steps=int(fc_horizon),
+                    **model_params,
+                )
+            )
+    else:
+        # Use a pretrained model from the bundle if available
+        Y_train_cut = cut_last_non_na(Y_train, fc_horizon)
+        dict_df_fc = get_fc_results(
+            name=model_name,
+            Y=Y_train_cut,
+            steps=fc_horizon,
+            **model_params,
+            pretrained=fc_train[list(fc_train.keys())[0]]["model"],
+        )
+
+    # Aggregate metric values over all training time series
+    names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
+    # submetric_name -> list of values over all training series
+    agg_values = {}
+
+    for ts in Y_train.columns:
+        s = Y_train[ts].dropna()
+        if len(s) <= fc_horizon:
+            continue
+
+        y_train_ts = s.iloc[:-fc_horizon]
+        y_true = s.iloc[-fc_horizon:]
+
+        # Retrieve forecast for this training series
+        try:
+            df_fc = dict_df_fc[ts]["forecast"]
+        except Exception:
+            from .helpers import make_df_fc_meanfill
+
+            df_fc = make_df_fc_meanfill(y_train_ts, fc_horizon)["forecast"]
+
+        y_pred = df_fc["mean"].dropna()
+        y_low = df_fc["lower"].dropna()
+        y_high = df_fc["upper"].dropna()
+
+        if len(y_pred) != fc_horizon:
+            continue
+
+        # Evaluate all forecast metrics for this series
+        for name in names_fc_metric_scores:
+            dict_val = get_metric_value(
+                name,
+                y_true=y_true,
+                y_pred=y_pred,
+                y_past=y_train_ts,
+                y_low=y_low,
+                y_high=y_high,
+            )
+            for subname, v in dict_val.items():
+                agg_values.setdefault(subname, []).append(float(v))
+
+    # Turn aggregated values into mean / 2.5% / 97.5% quantiles
+    dict_res_global = {}
+    global_stats = {}
+
+    for subname, vals in agg_values.items():
+        arr = np.asarray(vals, dtype=float)
+        arr = arr[~np.isnan(arr)]
+        if arr.size == 0:
+            df_val = pd.DataFrame(
+                [[np.nan, np.nan, np.nan]],
+                columns=["mean", "lower", "upper"],
+            )
+            stats = {"mean": np.nan, "lower": np.nan, "upper": np.nan}
+        else:
+            mean_val = float(np.nanmean(arr))
+            q_low, q_up = np.quantile(arr, [0.025, 0.975])
+            df_val = pd.DataFrame(
+                [[mean_val, q_low, q_up]],
+                columns=["mean", "lower", "upper"],
+            )
+            stats = {"mean": mean_val, "lower": float(q_low), "upper": float(q_up)}
+        dict_res_global[subname] = np.around(df_val, 4)
+        global_stats[subname] = stats
+
+    # Very defensive fallback if no metrics could be computed at all
+    if not dict_res_global:
+        df_val = pd.DataFrame(
+            [[np.nan, np.nan, np.nan]],
+            columns=["mean", "lower", "upper"],
+        )
+        dict_res_global = {"dummy": np.around(df_val, 4)}
+        global_stats = {"dummy": {"mean": np.nan, "lower": np.nan, "upper": np.nan}}
+
+    # For every target series, return the same global metric distribution
+    out = {y_name: dict_res_global for y_name in Y_to_pred.columns}
+
+    # Info dictionary, compatible with sim_cv structure
+    dict_info = {
+        "X_train": X_train,
+        "X_target": X_target,
+        "n_train_ts": len(Y_train.columns),
+        "train_ts": list(Y_train.columns),
+        "global_stats": global_stats,
+    }
+    dict_info["per_ts"] = {
+        y_name: {"used_train_ts": list(Y_train.columns)}
+        for y_name in Y_to_pred.columns
+    }
+
+    return out, dict_info
+sim_cv_global_quantiles.name = "Past Scores"
+
 
 @register
 def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, **kwargs):
@@ -835,11 +1055,9 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
 
     if '__user__' in model_params:
         model_params = (model_params or {}).get("__user__", model_params or {})
-
     # get Y_train
     if Y_train is None:
         Y_train = split_windows(Y, n, int(model_params['m']*2+2*fc_horizon*(fc_horizon/model_params['m'])), sep='_feat_')
-        
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
@@ -870,11 +1088,11 @@ def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mode
                 # build the research using parameters
                 model = TimeSeriesKMeans(n_clusters=n_clusters, metric='euclidean', random_state=42)
                 # fit research with the train data
-                model.fit(X_train)
+                model.fit(X_nonan)
                 # predict labels of new input time series data
-                labels_train = model.predict(X_train)
+                labels_train = model.predict(X_nonan)
                 # put into df
-                df_cluster_train = pd.DataFrame(index=X_train.index, data=labels_train, columns=["label"])
+                df_cluster_train = pd.DataFrame(index=X_nonan.index, data=labels_train, columns=["label"])
                 list_res.append(df_cluster_train)
         k, df_cluster_train = select_best_k(X_train, list_res)
     if X_target is None:
