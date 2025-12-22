@@ -58,6 +58,15 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
     fc_metrics = [fc_scores[0]] + fc_metric_pred + [fc_scores[1]] + fc_metric_eff
     fc_method = out['config']['model_name']
 
+    from afmo.core.registry import PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+    fc_scores = list(FC_METRICS_SCORES.keys())
+    fc_metric_pred = list(FC_METRICS_PREDICTABILITY.keys())
+    fc_metric_eff = list(FC_METRICS_EFFECTIVENESS)
+    fc_metrics = [fc_scores[0]] + fc_metric_pred + [fc_scores[1]] + fc_metric_eff
+    fc_method = out['config']['model_name']
+
     # Soft caps for heatmap raster size to avoid OOM during PNG render
     MAX_ROWS, MAX_COLS = 400, 300
     # Soft cap for text annotations to avoid thousands of Text artists on huge matrices
@@ -145,6 +154,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         if not fc_block:
             return
         # fc_metrics = sorted(fc_block.keys(), key=str)
+        # fc_metrics = sorted(fc_block.keys(), key=str)
         feats = sorted(
             {feat for fc in fc_metrics for feat in (((fc_block.get(fc) or {}).get("features")) or {}).keys()},
             key=str,
@@ -174,6 +184,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         feats_known = _known_features(block)
         predictor_keys = [k for k in (pvf or {}).keys()
                           if not str(k).startswith("__") and k not in feats_known]
+        for predictor in predictors: # sorted(predictor_keys, key=str)
         for predictor in predictors: # sorted(predictor_keys, key=str)
             feat_map = pvf.get(predictor) or {}
             feats = sorted((feat_map or {}).keys(), key=str)
@@ -207,8 +218,10 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
     def pred_vs_fc(block, label: str):
         pvfc = (block or {}).get("pred_eval_vs_fc_eval") or {}
         for predictor in predictors: # sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str):
+        for predictor in predictors: # sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str):
             pm_map = pvfc.get(predictor) or {}
             pred_metrics = sorted((pm_map or {}).keys(), key=str)
+            #fc_metrics = sorted({fc for pm in pred_metrics for fc in ((pm_map.get(pm) or {}).keys())}, key=str)
             #fc_metrics = sorted({fc for pm in pred_metrics for fc in ((pm_map.get(pm) or {}).keys())}, key=str)
             if not pred_metrics or not fc_metrics:
                 continue
@@ -237,6 +250,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         feats_known = _known_features(block)
         # predictors = sorted([k for k in (pvf or {}).keys()
         #                      if not str(k).startswith("__") and k not in feats_known], key=str)
+        # predictors = sorted([k for k in (pvf or {}).keys()
+        #                      if not str(k).startswith("__") and k not in feats_known], key=str)
         if not predictors:
             return
         feats = sorted({feat for pred in predictors for feat in ((pvf.get(pred) or {}).keys())}, key=str)
@@ -246,6 +261,12 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             for pm in (pm_map or {}).keys()
         }, key=str)
         for pm in pred_metrics_all:
+            # fc_metrics = sorted({
+            #     fc for pred in predictors
+            #     for feat, pm_map in ((pvf.get(pred) or {}).items())
+            #     for fc in (((pm_map.get(pm) or {}) or {}).keys())
+            #     if not str(fc).startswith("__")
+            # }, key=str)
             # fc_metrics = sorted({
             #     fc for pred in predictors
             #     for feat, pm_map in ((pvf.get(pred) or {}).items())
@@ -278,11 +299,16 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         if not pvfc:
             return
         #predictors = sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str)
+        #predictors = sorted([k for k in (pvfc or {}).keys() if not str(k).startswith("__")], key=str)
         pred_metrics_all = sorted({
             pm for pred in predictors
             for pm in ((pvfc.get(pred) or {}).keys())
         }, key=str)
         for pm in pred_metrics_all:
+            # fc_metrics = sorted({
+            #     fc for pred in predictors
+            #     for fc in (((pvfc.get(pred) or {}).get(pm) or {}).keys())
+            # }, key=str)
             # fc_metrics = sorted({
             #     fc for pred in predictors
             #     for fc in (((pvfc.get(pred) or {}).get(pm) or {}).keys())
@@ -315,6 +341,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
         feats_known = _known_features(block)
         predictor_keys = [k for k in (pvf or {}).keys()
                           if not str(k).startswith("__") and k not in feats_known]
+        for predictor in predictors: # sorted(predictor_keys, key=str):
         for predictor in predictors: # sorted(predictor_keys, key=str):
             feat_map = pvf.get(predictor) or {}
             feats = sorted((feat_map or {}).keys(), key=str)
@@ -351,6 +378,11 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             for pm in ((pvf.get(feat) or {}).keys())
             if "__agg_pred__" in ((pvf.get(feat) or {}).get(pm) or {})
         }, key=str)
+        # fc_metrics = sorted({
+        #     fc for feat in feats
+        #     for pm in pred_metrics
+        #     for fc in ((((pvf.get(feat) or {}).get(pm) or {}).get("__agg_pred__") or {}).keys())
+        # }, key=str)
         # fc_metrics = sorted({
         #     fc for feat in feats
         #     for pm in pred_metrics
@@ -441,6 +473,7 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
             return
 
         feats_known = _known_features(block)
+        # predictors = sorted([k for k in pvf.keys() if not str(k).startswith("__") and k not in feats_known], key=str)
         # predictors = sorted([k for k in pvf.keys() if not str(k).startswith("__") and k not in feats_known], key=str)
         if not predictors:
             return
@@ -642,8 +675,12 @@ def make_pred_eval_violins_for_split_agg(dict_res: dict, split_name: str):
             ax.set_xticklabels(order, rotation=45, ha="right")
 
         ax.set_title(f"{pm} ({dict_res['config']['model_name']})")
+        ax.set_title(f"{pm} ({dict_res['config']['model_name']})")
         ax.set_xlabel("Predictor")
         ax.set_ylabel("Value")
+        for label in ax.get_xticklabels():
+            label.set_rotation(45)
+            label.set_ha("right")
         for label in ax.get_xticklabels():
             label.set_rotation(45)
             label.set_ha("right")
@@ -811,6 +848,13 @@ def _collect_pred_long(out: dict, split: Split) -> pd.DataFrame:
     if not isinstance(pred, dict) or not pred:
         return pd.DataFrame(columns=["predictor","fc_metric","stat","value"])
 
+    from afmo.core.registry import PREDICTORS
+    predictors = list(PREDICTORS.keys())
+    predictors.remove('best_method')
+
+    for predictor in predictors:
+        ts_map = pred[predictor]
+    #for predictor, ts_map in pred.items():
     from afmo.core.registry import PREDICTORS
     predictors = list(PREDICTORS.keys())
     predictors.remove('best_method')

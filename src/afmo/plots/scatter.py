@@ -5,56 +5,76 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
+from .style import get_plot_style
+
+
+def _mpl_bar_style_kwargs() -> Dict[str, Any]:
+    """Return Matplotlib kwargs for bar styling from the global plot style."""
+    style = get_plot_style()
+    kw: Dict[str, Any] = {}
+    if style.face_color is not None:
+        kw["color"] = style.face_color
+    if style.edge_color is not None:
+        kw["edgecolor"] = style.edge_color
+    return kw
+
 def scatter_features(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
     Create 3D scatter plots of the clustering features and cluster assignments.
     First figure shows only the 3D feature space.
-    Second figure colors by df_cluster_train.
-    Third figure colors by df_cluster_target.
     """
 
     arts: list[PlotArtifact] = []
 
     try:
-        # feature matrix used for clustering (columns are 3 features, indices are time series labels)
+        import numpy as np
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+        # Make the figure a bit wider and less tall
+        FIGSIZE_WIDE = (7.8, 4.2)
+
+        # Feature matrix used for clustering (columns are 3 features, indices are time series labels)
         X_train = out["splits"][split]["X_train"]
 
-        # convert to DataFrame-like access if needed
-        # ensure we have 3 columns
+        # Convert to DataFrame-like access if needed; ensure we have 3 columns
         if hasattr(X_train, "iloc"):
             x = X_train.iloc[:, 0].values
             y = X_train.iloc[:, 1].values
             z = X_train.iloc[:, 2].values
             idx = X_train.index
         else:
-            # assume numpy-like
+            # Assume numpy-like
             x = np.asarray(X_train)[:, 0]
             y = np.asarray(X_train)[:, 1]
             z = np.asarray(X_train)[:, 2]
             idx = None
 
-        fig = plt.figure()
+        fig = plt.figure(figsize=FIGSIZE_WIDE, facecolor="white")
         ax = fig.add_subplot(111, projection="3d")
         ax.scatter(x, y, z, s=15)
 
         ax.set_xlabel("Feature 1")
         ax.set_ylabel("Feature 2")
-        #ax.set_zlabel("Feature 3", labelpad=-5)
         ax.set_title("Features of training data")
-        ax.set_zlabel("")  # no default zlabel
+
+        # No default zlabel; use a 2D label on the right side
+        ax.set_zlabel("")
         ax.text2D(
-            1.03, 0.5,              # x,y in axes coordinates (0..1)
+            1.03, 0.5,  # x,y in axes coordinates (0..1)
             "Feature 3",
             transform=ax.transAxes,
             rotation=90,
             va="center",
             ha="left",
         )
+
+        # Keep extra room on the right for the rotated z label
         fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
         arts.append(PlotArtifact(
             id=f"{split}_scatter_features".replace(" ", "_"),
-            title=f"Features of training data",
+            title="Features of training data",
             kind="scatter/features",
             split=split,
             fig=fig,
@@ -65,6 +85,7 @@ def scatter_features(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
     return arts
 
+
 def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
     3D scatter plots of clustering with fixed, reproducible colors.
@@ -74,15 +95,23 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     All colors are RGBA.
     Axes are fixed to [0, 1] on x, y, z.
     """
-    import matplotlib.colors as mcolors
-    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    try:
+        import numpy as np
+        import matplotlib.pyplot as plt
+        import matplotlib.colors as mcolors
+        from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    except Exception:
+        return []
 
     arts: list[PlotArtifact] = []
+
+    # Make the figures a bit wider and less tall
+    FIGSIZE_WIDE = (5.5, 4.8)
 
     LABEL_MIN = -1
     LABEL_MAX = 200
 
-    # build categorical colors for 0..50
+    # Build categorical colors for 0..50
     tab10 = list(plt.cm.get_cmap("tab10").colors)
     tab20 = list(plt.cm.get_cmap("tab20").colors)
     categorical = tab10 + tab20
@@ -90,7 +119,7 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
         categorical += tab20
     categorical = categorical[:51]
 
-    # fixed mapping label -> RGBA
+    # Fixed mapping label -> RGBA
     label_to_color: dict[int, tuple] = {}
     label_to_color[-1] = mcolors.to_rgba((0.0, 0.0, 0.0))  # noise
 
@@ -107,24 +136,25 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     df_cluster_train_dict = out["splits"][split].get("df_cluster_train", {}) or {}
     df_cluster_target_dict = out["splits"][split].get("df_cluster_target", {}) or {}
 
-    def get_xyz(out, split):
-        if split == "train":
-            X = out["splits"][split]["X_train"]
+    def get_xyz(out_, split_):
+        # Select the correct feature matrix depending on split name
+        if split_ == "train":
+            X = out_["splits"][split_]["X_train"]
         else:
-            X = out["splits"][split]["X_target"]
+            X = out_["splits"][split_]["X_target"]
 
         if hasattr(X, "iloc"):
-            x = X.iloc[:, 0].to_numpy()
-            y = X.iloc[:, 1].to_numpy()
-            z = X.iloc[:, 2].to_numpy()
-            feature_index = X.index
+            x_ = X.iloc[:, 0].to_numpy()
+            y_ = X.iloc[:, 1].to_numpy()
+            z_ = X.iloc[:, 2].to_numpy()
+            feature_index_ = X.index
         else:
             X = np.asarray(X)
-            x = X[:, 0]
-            y = X[:, 1]
-            z = X[:, 2]
-            feature_index = None
-        return x, y, z, feature_index
+            x_ = X[:, 0]
+            y_ = X[:, 1]
+            z_ = X[:, 2]
+            feature_index_ = None
+        return x_, y_, z_, feature_index_
 
     def label_to_rgba(lab):
         try:
@@ -137,15 +167,15 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
     x, y, z, feature_index = get_xyz(out, split)
 
-    # train
+    # Train plots
     for predictor, df_cluster_train in df_cluster_train_dict.items():
         try:
             if hasattr(df_cluster_train, "reindex") and feature_index is not None:
                 labels = (
                     df_cluster_train["label"]
-                    .reindex(feature_index)   # align to X
-                    .fillna(-1)               # missing -> noise
-                    .astype(int)              # make sure we have ints
+                    .reindex(feature_index)  # align to X
+                    .fillna(-1)              # missing -> noise
+                    .astype(int)
                     .to_numpy()
                 )
             else:
@@ -159,49 +189,51 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
             colors = [label_to_rgba(lab) for lab in labels]
 
-            fig = plt.figure()
+            fig = plt.figure(figsize=FIGSIZE_WIDE, facecolor="white")
             ax = fig.add_subplot(111, projection="3d")
             ax.scatter(x_, y_, z_, c=colors, s=15)
 
             ax.set_xlabel("Principal Comp. 1")
             ax.set_ylabel("Principal Comp. 2")
-            #ax.set_zlabel("Principal Comp. 3", labelpad=-5)
             ax.set_title(f"Cluster Assignment for {predictor} ({split})")
-            ax.set_zlabel("")  # no default zlabel
+
+            # No default zlabel; use a 2D label on the right side
+            ax.set_zlabel("")
             ax.text2D(
-                1.03, 0.5,              # x,y in axes coordinates (0..1)
+                1.03, 0.5,
                 "Principal Comp. 3",
                 transform=ax.transAxes,
                 rotation=90,
                 va="center",
                 ha="left",
             )
+
             fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
-            # fixed axis limits
+            # Fixed axis limits
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
             ax.set_zlim(0, 1)
             ax.auto_scale_xyz([0, 1], [0, 1], [0, 1])
+
+            # Keep a cubic 3D box; the overall figure is still wider
             try:
                 ax.set_box_aspect((1, 1, 1))
             except Exception:
                 pass
 
-            arts.append(
-                PlotArtifact(
-                    id=f"scatter_train_{predictor}".replace(" ", "_"),
-                    title=f"Cluster Assignment train for {predictor}",
-                    kind="scatter/cluster",
-                    split=split,
-                    fig=fig,
-                    lib="mpl",
-                )
-            )
+            arts.append(PlotArtifact(
+                id=f"scatter_train_{predictor}".replace(" ", "_"),
+                title=f"Cluster Assignment train for {predictor}",
+                kind="scatter/cluster",
+                split=split,
+                fig=fig,
+                lib="mpl",
+            ))
         except Exception:
             pass
 
-    # target
+    # Target plots
     for predictor, df_cluster_target in df_cluster_target_dict.items():
         try:
             if hasattr(df_cluster_target, "reindex") and feature_index is not None:
@@ -223,44 +255,44 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
             colors = [label_to_rgba(lab) for lab in labels]
 
-            fig = plt.figure()
+            fig = plt.figure(figsize=FIGSIZE_WIDE, facecolor="white")
             ax = fig.add_subplot(111, projection="3d")
             ax.scatter(x_, y_, z_, c=colors, s=15)
 
             ax.set_xlabel("Principal Comp. 1")
             ax.set_ylabel("Principal Comp. 2")
-            #ax.set_zlabel("Principal Comp. 3", labelpad=-5)
             ax.set_title(f"Cluster Assignment for {predictor} ({split})")
-            ax.set_zlabel("")  # no default zlabel
+
+            ax.set_zlabel("")
             ax.text2D(
-                1.03, 0.5,              # x,y in axes coordinates (0..1)
+                1.03, 0.5,
                 "Principal Comp. 3",
                 transform=ax.transAxes,
                 rotation=90,
                 va="center",
                 ha="left",
             )
+
             fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
 
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
             ax.set_zlim(0, 1)
             ax.auto_scale_xyz([0, 1], [0, 1], [0, 1])
+
             try:
                 ax.set_box_aspect((1, 1, 1))
             except Exception:
                 pass
 
-            arts.append(
-                PlotArtifact(
-                    id=f"scatter_target_{predictor}".replace(" ", "_"),
-                    title=f"Cluster Assignment target for {predictor}",
-                    kind="scatter/cluster",
-                    split=split,
-                    fig=fig,
-                    lib="mpl",
-                )
-            )
+            arts.append(PlotArtifact(
+                id=f"scatter_target_{predictor}".replace(" ", "_"),
+                title=f"Cluster Assignment target for {predictor}",
+                kind="scatter/cluster",
+                split=split,
+                fig=fig,
+                lib="mpl",
+            ))
         except Exception:
             pass
 
@@ -280,13 +312,14 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             labels = df_cluster_train["label"]
             counts = labels.value_counts().sort_index()
 
-            fig, ax = plt.subplots()
+            scale = 0.9
+            fig, ax = plt.subplots(figsize=(scale*6.4, scale*4.8))
             ys_perc = counts.values / counts.values.sum() * 100
             n_categories = len(counts)
 
             # x positions for bars
             x_positions = range(n_categories)
-            ax.bar(x_positions, ys_perc)
+            ax.bar(x_positions, ys_perc, **_mpl_bar_style_kwargs())
 
             # decide which x tick labels to show
             if n_categories > 20:
@@ -340,7 +373,7 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
             # x positions for bars
             x_positions = range(n_categories)
-            ax.bar(x_positions, ys_perc)
+            ax.bar(x_positions, ys_perc, **_mpl_bar_style_kwargs())
 
             # decide which x tick labels to show
             if n_categories > 20:

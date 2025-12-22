@@ -1,5 +1,6 @@
 """Utilities for AFMo (src/afmo/models.py)"""
 from __future__ import annotations
+import logging
 import numpy as np
 import pandas as pd
 try:
@@ -12,27 +13,8 @@ except:
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
-import logging
-
-# Silence the 'missing ScriptRunContext' warnings
-logging.getLogger(
-    "streamlit.runtime.scriptrunner_utils.script_run_context"
-).setLevel(logging.ERROR)
-
-import warnings
-
-# Very specific filters
-warnings.filterwarnings(
-    "ignore",
-    message=".*possible convergence problem: minimize gave code 2.*",
-    category=UserWarning,
-)
-
-warnings.filterwarnings(
-    "ignore",
-    message=".*Stepwise search was stopped early due to reaching the model number limit: nmodels=10.*",
-    category=UserWarning,
-)
+# Setup logger for debugging (logs to stderr, doesn't affect UI)
+logger = logging.getLogger(__name__)
 
 from afmo.helpers import make_df_fc_meanfill, choose_d_and_D
 
@@ -93,7 +75,8 @@ def compute_fcmodel(y: pd.Series, name, steps, **kwargs) -> dict:
         return {}
     try:
         return func(y, steps, **kwargs)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[FC] {name} failed for series '{getattr(y, 'name', '?')}': {type(e).__name__}: {e}")
         return {}
 
 def get_fc_result(y: pd.Series, name, steps, **kwargs) -> dict:
@@ -105,23 +88,84 @@ def get_fc_result(y: pd.Series, name, steps, **kwargs) -> dict:
     """
     try:
         return compute_fcmodel(y, name, steps, **kwargs)
-    except Exception:
-        # Very defensive fallback: empty dict on failure
+    except Exception as e:
+        logger.warning(f"[FC] get_fc_result failed for {name}: {type(e).__name__}: {e}")
         return {}
     
 from joblib import Parallel, delayed
+import threading
+import time as _time
+
+# Shared state for progress logging (thread-safe)
+_fc_progress_lock = threading.Lock()
+_fc_progress_state = {}
+
+def _log_fc_progress(current: int, total: int, model_name: str, start_time: float = None):
+    """Print progress line with optional ETA."""
+    pct = int(100 * current / total) if total > 0 else 0
+    
+    # Calculate ETA if start_time provided
+    eta_str = ""
+    if start_time and current > 0:
+        elapsed = _time.time() - start_time
+        rate = current / elapsed
+        remaining = (total - current) / rate if rate > 0 else 0
+        if remaining > 60:
+            eta_str = f" | ETA: {remaining/60:.1f}min"
+        else:
+            eta_str = f" | ETA: {remaining:.0f}s"
+    
+    print(f"[FC {model_name}] {current}/{total} ({pct}%){eta_str}")
     
 def compute_fcmodels(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
     func = FC_MODELS.get(name)
     if func is None:
         return {}
     try:
-        list_res = Parallel(n_jobs=-1)(delayed(func)(y=Y[col], steps=steps, **kwargs) for col in Y.columns)
+        n_series = len(Y.columns)
+        
+        # Only log for multiple series (skip single-series calls from meta-learning)
+        log_enabled = n_series > 1
+        
+        if log_enabled:
+            print(f"[FC {name}] Starting forecast for {n_series} series...")
+        
+        # Thread-safe progress tracking with timing
+        start_time = _time.time()
+        completed = [0]
+        lock = threading.Lock()
+        
+        # Log every 10% or at least every 10 series
+        log_interval = max(1, min(n_series // 10, 10))
+        
+        def _process_with_progress(col):
+            result = func(y=Y[col], steps=steps, **kwargs)
+            with lock:
+                completed[0] += 1
+                if log_enabled and (completed[0] % log_interval == 0 or completed[0] == n_series):
+                    _log_fc_progress(completed[0], n_series, name, start_time)
+            return result
+        
+        list_res = Parallel(n_jobs=-1, prefer="threads")(
+            delayed(_process_with_progress)(col) for col in Y.columns
+        )
+        
+        if log_enabled:
+            elapsed = _time.time() - start_time
+            print(f"[FC {name}] Completed {n_series} series in {elapsed:.1f}s ({elapsed/n_series:.2f}s/series)")
+        
         return {str(col): res for col, res in zip(Y.columns, list_res)}
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[FC] compute_fcmodels failed for {name}: {type(e).__name__}: {e}")
         return {}
 
 def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
+    # Filter out internal keys (__meta__, __user__) - extract user params if wrapped
+    if '__user__' in kwargs:
+        kwargs = kwargs.get('__user__', {})
+    else:
+        kwargs = {k: v for k, v in kwargs.items() if not k.startswith('_')}
+    
     try:
         # LightGBM requires whole data set for training, so catch that
         if name == 'LightGBM':
@@ -140,8 +184,8 @@ def get_fc_results(Y: pd.DataFrame, name, steps, **kwargs) -> dict:
             return {Y.columns[0]: compute_fcmodel(Y[Y.columns[0]], name, steps, **kwargs)}
         else:
             return compute_fcmodels(Y, name, steps, **kwargs)
-    except Exception:
-        # Very defensive fallback: empty dict on failure
+    except Exception as e:
+        logger.warning(f"[FC] get_fc_results failed for {name}: {type(e).__name__}: {e}")
         return {}
 
 
@@ -237,7 +281,7 @@ def AUTOARIMA_single(y: pd.Series,
                 return dict_res
 
     except Exception as e:
-        print('AUTOARIMA exception')
+        print(f'AUTOARIMA exception for series {y.name}: {type(e).__name__}: {e}')
         key = f"AUTOARIMA|{str(steps)}|{y.name}"
         dict_res = {"model_key": key, "forecast": make_df_fc_meanfill(y, steps), "model": None}
         return dict_res
@@ -1146,8 +1190,8 @@ def ARIMA(y: pd.Series,
 @register
 def SARIMA(y: pd.Series,
            steps,
-           order,
-           seasonal_order,
+           order=(1, 1, 1),
+           seasonal_order=(1, 1, 1, 12),
            enforce_stationarity=True) -> dict:
 
     # if m=1, use ARIMA without Seasonality
@@ -1221,8 +1265,8 @@ def SARIMA(y: pd.Series,
 @register
 def ETS(y: pd.Series,
           steps=12,
-            trend=False,
-            seasonal=False,
+            trend=None,
+            seasonal=None,
             m=52) -> dict:
     from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
@@ -1230,16 +1274,37 @@ def ETS(y: pd.Series,
     y = y.dropna()
     h = int(steps)
 
-    # Only provide seasonal_periods if seasonality is enabled
-    sp = int(m) if (seasonal is not None and m) else None
+    # Convert boolean to proper string values (backwards compatibility)
+    if trend is True:
+        trend = 'add'
+    elif trend is False:
+        trend = None
+    
+    if seasonal is True:
+        seasonal = 'add'
+    elif seasonal is False:
+        seasonal = None
+
+    # Only provide seasonal_periods if seasonality is enabled AND m >= 2
+    # (statsmodels requires seasonal_periods > 1)
+    if seasonal is not None and (m is None or int(m) < 2):
+        seasonal = None  # Can't do seasonality without valid period
+        sp = None
+    else:
+        sp = int(m) if (seasonal is not None and m) else None
+
+    # Reset index to RangeIndex to avoid statsmodels warning about unsupported index
+    # (happens when index is strings like 'M1', 'M2', ... or 'W1', 'W2', ...)
+    original_index = y.index
+    y_reset = y.reset_index(drop=True)
 
     # Fit ETS/Holt-Winters model on in-sample data
-    model = ExponentialSmoothing(y, trend=trend, seasonal=seasonal, seasonal_periods=sp)
+    model = ExponentialSmoothing(y_reset, trend=trend, seasonal=seasonal, seasonal_periods=sp)
     res = model.fit()
 
     # In-sample fitted values and residuals (used for bootstrap CIs)
     y_hat_in = res.fittedvalues
-    y_align  = y.loc[y_hat_in.index]
+    y_align  = y_reset.loc[y_hat_in.index]
     resid    = (y_align - y_hat_in).dropna()
     # Out-of-sample point forecast
     mean_fc = res.forecast(h)
@@ -1259,40 +1324,43 @@ def ETS(y: pd.Series,
         lower_fc = mean_fc.values - z * sigma
         upper_fc = mean_fc.values + z * sigma
 
-    # Build a unified index covering train (for "is") and future (for forecasts)
-    full_idx = y_hat_in.index.union(mean_fc.index)
+    # Build future index using original index type (not the reset RangeIndex)
+    future_idx = _make_future_index(original_index, h)
+    
+    # Full index = original training index + future index
+    full_idx = original_index.append(future_idx) if hasattr(original_index, 'append') else pd.Index(list(original_index) + list(future_idx))
 
     # Forecast columns (mean/lower/upper) only on the forecast horizon; NaN elsewhere
     mean_full  = pd.Series(np.nan, index=full_idx)
     lower_full = pd.Series(np.nan, index=full_idx)
     upper_full = pd.Series(np.nan, index=full_idx)
-    mean_full.loc[mean_fc.index]  = mean_fc.values
-    lower_full.loc[mean_fc.index] = lower_fc
-    upper_full.loc[mean_fc.index] = upper_fc
+    mean_full.loc[future_idx]  = mean_fc.values
+    lower_full.loc[future_idx] = lower_fc
+    upper_full.loc[future_idx] = upper_fc
 
     # In-sample fit ("is") only on the training part; NaN on the future
     is_full = pd.Series(np.nan, index=full_idx)
-    is_full.loc[y_hat_in.index] = y_hat_in.values
+    is_full.loc[original_index] = y_hat_in.values
 
     # In-sample 95% CIs for the fitted values
     if len(resid) >= 5:
         # Non-parametric: same residual distribution for each t (additive errors)
         q_lo = np.quantile(resid.values, 0.025)
         q_hi = np.quantile(resid.values, 0.975)
-        is_lower = (y_hat_in + q_lo).rename("is_lower")
-        is_upper = (y_hat_in + q_hi).rename("is_upper")
+        is_lower_vals = y_hat_in.values + q_lo
+        is_upper_vals = y_hat_in.values + q_hi
     else:
         # Fallback: normal approximation with constant variance
         z = 1.96
         sigma = float(resid.std(ddof=1)) if len(resid) else np.nan
-        is_lower = (y_hat_in - z * sigma).rename("is_lower")
-        is_upper = (y_hat_in + z * sigma).rename("is_upper")
+        is_lower_vals = y_hat_in.values - z * sigma
+        is_upper_vals = y_hat_in.values + z * sigma
 
     # (optional) align in-sample CIs to the unified index, NaN elsewhere
     is_lower_full = pd.Series(np.nan, index=full_idx, name="is_lower")
     is_upper_full = pd.Series(np.nan, index=full_idx, name="is_upper")
-    is_lower_full.loc[y_hat_in.index] = is_lower.values
-    is_upper_full.loc[y_hat_in.index] = is_upper.values
+    is_lower_full.loc[original_index] = is_lower_vals
+    is_upper_full.loc[original_index] = is_upper_vals
 
     # Final DataFrame with exactly the requested columns/order
     fc = pd.DataFrame({
@@ -1328,6 +1396,10 @@ def LightGBM(Y: pd.DataFrame,
         from lightgbm import LGBMRegressor
     except Exception as e:
         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+    
+    # Suppress LightGBM's early stopping warning (harmless in forecasting context)
+    import warnings
+    warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
     
     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
     if pretrained is None:
@@ -1597,8 +1669,25 @@ def LightGBM(Y: pd.DataFrame,
         return None
 
     results = {}
-    for ts in Y.columns:
+    n_series = len(Y.columns)
+    
+    # Only log for multiple series (skip single-series calls from meta-learning)
+    log_enabled = n_series > 1
+    log_enabled = False # temporarily disable logging
+    
+    start_time = _time.time()
+    log_interval = max(1, min(n_series // 10, 10))
+    
+    if log_enabled:
+        print(f"[FC LightGBM] Starting forecast for {n_series} series...")
+    
+    for i, ts in enumerate(Y.columns):
         y = Y[ts].dropna()
+        
+        # Progress logging (only for multiple series)
+        if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
+            _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
+        
         if y.empty:
             results[ts] = {
                 "model_key": f"LightGBM|{str(steps)}|{ts}",
@@ -1664,4 +1753,367 @@ def LightGBM(Y: pd.DataFrame,
             "model": model_bundle
         }
 
+    if log_enabled:
+        elapsed = _time.time() - start_time
+        print(f"[FC LightGBM] Completed {n_series} series in {elapsed:.1f}s ({elapsed/n_series:.2f}s/series)")
+    
     return results
+
+
+# def LightGBM(Y: pd.DataFrame,
+#              steps,
+#              seasonal: bool = True,
+#              m: int = 52,
+#              pretrained=None,
+#              **kwargs) -> dict:
+#     try:
+#         import lightgbm as lgb
+#         from lightgbm import LGBMRegressor
+#     except Exception as e:
+#         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+    
+#     # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
+#     if pretrained is None:
+#         try:
+#             v = kwargs.get("pretrained")
+#             pretrained = v
+#         except:
+#             pass
+
+#     from .helpers import prep_X
+
+#     if isinstance(Y, pd.Series):
+#         Y = Y.to_frame()
+
+#     steps = int(steps)
+#     X_all = prep_X(Y)[3]
+#     if not isinstance(X_all, pd.DataFrame):
+#         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+#     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
+#         if steps <= 0:
+#             return idx[:0]
+#         if isinstance(idx, pd.DatetimeIndex):
+#             freq = pd.infer_freq(idx)
+#             if freq is not None:
+#                 start = idx[-1] + pd.tseries.frequencies.to_offset(freq)
+#                 return pd.date_range(start=start, periods=steps, freq=freq)
+#             if len(idx) >= 2:
+#                 delta = idx[-1] - idx[-2]
+#                 if not isinstance(delta, pd.Timedelta) or delta <= pd.Timedelta(0):
+#                     delta = pd.Timedelta(days=1)
+#                 return pd.date_range(start=idx[-1] + delta, periods=steps, freq=delta)
+#             return pd.date_range(start=idx[-1] + pd.Timedelta(days=1), periods=steps, freq="D")
+#         if np.issubdtype(np.array(idx[-1]).dtype, np.number):
+#             start = int(idx[-1]) + 1
+#             return pd.Index(range(start, start + steps))
+#         return pd.RangeIndex(start=0, stop=steps, step=1)
+
+#     def build_design(y: pd.Series, xrow: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
+#         df = pd.DataFrame(index=y.index)
+
+#         base_lags = [1, 2, 3, 7, 14, 28]
+#         if seasonal and m is not None and m > 1:
+#             base_lags += [m]
+#             if 2 * m < len(y):
+#                 base_lags += [2 * m]
+#         lags = sorted({lag for lag in base_lags if lag < len(y)})
+#         for lag in lags:
+#             df[f"lag{lag}"] = y.shift(lag)
+
+#         roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y)]
+#         s = y.shift(1)
+#         for w in roll_windows:
+#             df[f"roll_mean_{w}"] = s.rolling(w).mean()
+#             df[f"roll_std_{w}"] = s.rolling(w).std()
+
+#         if isinstance(y.index, pd.DatetimeIndex):
+#             di = y.index
+#             df["dow"] = di.weekday
+#             df["month"] = di.month
+#             df["dow_sin"] = np.sin(2 * np.pi * (df["dow"] / 7))
+#             df["dow_cos"] = np.cos(2 * np.pi * (df["dow"] / 7))
+#             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
+#             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
+
+#         if isinstance(xrow, pd.Series):
+#             for c, v in xrow.items():
+#                 df[f"xf_{c}"] = v
+
+#         df = df.dropna()
+#         y_aligned = y.reindex(df.index)
+#         return df, y_aligned
+
+#     def time_split(X: pd.DataFrame, y: pd.Series, val_frac: float = 0.2):
+#         n = len(X)
+#         v = max(1, int(np.floor(n * val_frac)))
+#         if n - v < 1:
+#             v = 1
+#         X_tr, y_tr = X.iloc[: n - v], y.iloc[: n - v]
+#         X_va, y_va = X.iloc[n - v :], y.iloc[n - v :]
+#         return X_tr, y_tr, X_va, y_va
+
+#     def random_params(rng: np.random.Generator):
+#         return dict(
+#             num_leaves=int(rng.choice([31, 63, 127])),
+#             min_data_in_leaf=int(rng.choice([20, 50, 100, 200])),
+#             feature_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_freq=int(rng.choice([0, 1])),
+#             lambda_l1=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             lambda_l2=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             learning_rate=float(rng.choice([0.05, 0.1])),
+#         )
+
+#     def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+#         rng = np.random.default_rng(seed)
+#         best = dict(score=np.inf, params=None, best_iteration=None, model=None)
+#         use_train_as_valid = len(X_va) < 5
+
+#         for _ in range(n_iter):
+#             params = random_params(rng)
+#             base = dict(objective="regression", metric="rmse", verbose=-1, **params)
+#             mdl = LGBMRegressor(**base, n_estimators=5000, random_state=seed)
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             mdl.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 eval_metric="rmse",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             score_key = "training" if use_train_as_valid else "valid_0"
+#             score = mdl.best_score_[score_key]["rmse"]
+#             if score < best["score"]:
+#                 best = dict(score=score, params=params,
+#                             best_iteration=mdl.best_iteration_, model=mdl)
+
+#         q_models = {}
+#         for q, key in [(0.05, "q05"), (0.95, "q95")]:
+#             qm = LGBMRegressor(objective="quantile", alpha=q, metric="quantile",
+#                                n_estimators=5000, random_state=seed, **best["params"])
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             qm.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             q_models[key] = dict(model=qm, best_iteration=qm.best_iteration_)
+
+#         return dict(
+#             point=best["model"],
+#             q05=q_models["q05"]["model"],
+#             q95=q_models["q95"]["model"],
+#             params=best["params"],
+#             best_iterations=dict(point=best["best_iteration"],
+#                                  q05=q_models["q05"]["best_iteration"],
+#                                  q95=q_models["q95"]["best_iteration"]),
+#             val_rmse=float(best["score"]),
+#         )
+
+#     def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+#         is_idx = X_hist.index
+#         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_lo   = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_up   = pd.Series(np.nan, index=y_index, dtype=float)
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         pred_mean.loc[is_idx] = models["point"].predict(X_hist, num_iteration=it_point)
+#         if "q05" in models and models["q05"] is not None:
+#             pred_lo.loc[is_idx] = models["q05"].predict(X_hist, num_iteration=it_q05)
+#         if "q95" in models and models["q95"] is not None:
+#             pred_up.loc[is_idx] = models["q95"].predict(X_hist, num_iteration=it_q95)
+#         return pred_mean, pred_lo, pred_up
+
+#     def predict_recursive_future(models,
+#                                  y_hist: pd.Series,
+#                                  X_row: pd.Series,
+#                                  steps: int,
+#                                  seasonal: bool,
+#                                  m: int):
+#         fut_idx = infer_future_index(y_hist.index, steps)
+#         y_ext = y_hist.copy()
+
+#         # best-iteration lookup stays unchanged
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         # capture the exact training columns to force alignment later
+#         features_used = models.get("features_used")
+#         if features_used is None and hasattr(models["point"], "feature_name_"):
+#             # fallback to model’s stored feature names if available
+#             features_used = list(models["point"].feature_name_)
+
+#         mean_list, lo_list, up_list = [], [], []
+
+#         for t in range(len(fut_idx)):
+#             df_t = pd.DataFrame(index=[fut_idx[t]])
+
+#             # use the same seasonal/lag rules as in build_design (strictly <, not <=)
+#             base_lags = [1, 2, 3, 7, 14, 28]
+#             if seasonal and m is not None and m > 1:
+#                 base_lags += [m]
+#                 if 2 * m < len(y_ext):  # mirror training condition
+#                     base_lags += [2 * m]
+#             lags = sorted({lag for lag in base_lags if lag < len(y_ext)})  # strictly <
+#             for lag in lags:
+#                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
+
+#             # mirror rolling-window rules from training (strictly <, not <=)
+#             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
+#             for w in roll_windows:
+#                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
+#                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
+
+#             # calendar features are deterministic from the target index
+#             if isinstance(y_ext.index, pd.DatetimeIndex):
+#                 d = fut_idx[t]
+#                 dow, month = d.weekday(), d.month
+#                 df_t["dow"] = dow
+#                 df_t["month"] = month
+#                 df_t["dow_sin"] = np.sin(2 * np.pi * (dow / 7))
+#                 df_t["dow_cos"] = np.cos(2 * np.pi * (dow / 7))
+#                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
+#                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
+
+#             # exogenous features get the same constant row as in training
+#             if isinstance(X_row, pd.Series):
+#                 for c, v in X_row.items():
+#                     df_t[f"xf_{c}"] = v
+
+#             # force the exact same columns and order as training; fill missing with zeros
+#             if features_used is not None:
+#                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
+
+#             # handle the degenerate case where all features are NaN (shouldn’t happen after reindex)
+#             if df_t.isna().all(axis=1).item():
+#                 mean_list.append(np.nan)
+#                 lo_list.append(np.nan)
+#                 up_list.append(np.nan)
+#                 continue
+
+#             # predict with the same iterations that were early-stopped on
+#             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
+#             mean_list.append(mean_hat)
+
+#             lo_hat = models["q05"].predict(df_t, num_iteration=it_q05)[0] if "q05" in models and models["q05"] is not None else np.nan
+#             up_hat = models["q95"].predict(df_t, num_iteration=it_q95)[0] if "q95" in models and models["q95"] is not None else np.nan
+#             lo_list.append(lo_hat)
+#             up_list.append(up_hat)
+
+#             # recursive update for next-step features
+#             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
+
+#         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
+
+#     def assemble_df(y_index, fut_index, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up):
+#         full_index = y_index.append(fut_index)
+#         df = pd.DataFrame(index=full_index,
+#                           columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                           dtype=object)
+#         df.loc[y_index, 'is'] = is_mean.reindex(y_index).astype(float).values
+#         if isinstance(is_lo, pd.Series):
+#             df.loc[y_index, 'is_lower'] = is_lo.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_lower'] = np.nan
+#         if isinstance(is_up, pd.Series):
+#             df.loc[y_index, 'is_upper'] = is_up.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_upper'] = np.nan
+#         df.loc[y_index, ['mean', 'lower', 'upper']] = np.nan
+
+#         to_scalar = lambda v: None if pd.isna(v) else float(v)
+#         df.loc[fut_index, 'mean'] = list(map(to_scalar, fc_mean))
+#         df.loc[fut_index, 'lower'] = list(map(to_scalar, fc_lo))
+#         df.loc[fut_index, 'upper'] = list(map(to_scalar, fc_up))
+#         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
+#         return df
+
+#     def resolve_pretrained_for_series(ts_name: str):
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if ts_name in pretrained:
+#                 return pretrained[ts_name]
+#         return None
+
+#     results = {}
+#     for ts in Y.columns:
+#         y = Y[ts].dropna()
+#         if y.empty:
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": pd.DataFrame(columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper']),
+#                 "model": None
+#             }
+#             continue
+
+#         xrow = X_all.loc[ts] if ts in X_all.index else pd.Series(dtype=float)
+#         X_hist, y_hist = build_design(y, xrow)
+
+#         if len(X_hist) < 5:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         pretrained_bundle = resolve_pretrained_for_series(ts)
+#         if pretrained_bundle is None or "point" not in pretrained_bundle:
+#             X_tr, y_tr, X_va, y_va = time_split(X_hist, y_hist, val_frac=0.2)
+#             models = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+#         else:
+#             models = {
+#                 "point": pretrained_bundle["point"],
+#                 "q05": pretrained_bundle.get("q05"),
+#                 "q95": pretrained_bundle.get("q95"),
+#                 "params": getattr(pretrained_bundle.get("point"), "get_params", lambda: {})(),
+#                 "best_iterations": {
+#                     "point": getattr(pretrained_bundle["point"], "best_iteration_", None),
+#                     "q05": getattr(pretrained_bundle.get("q05", None), "best_iteration_", None)
+#                            if pretrained_bundle.get("q05") is not None else None,
+#                     "q95": getattr(pretrained_bundle.get("q95", None), "best_iteration_", None)
+#                            if pretrained_bundle.get("q95") is not None else None,
+#                 },
+#                 "val_rmse": np.nan,
+#             }
+
+#         is_mean, is_lo, is_up = predict_insample(models, X_hist, y.index)
+#         fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+#         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
+
+#         model_bundle = {
+#             "point": models["point"],
+#             "q05": models.get("q05"),
+#             "q95": models.get("q95"),
+#             "params": models.get("params"),
+#             "best_iterations": models.get("best_iterations"),
+#             "val_rmse": models.get("val_rmse"),
+#             "features_used": list(X_hist.columns),
+#         }
+
+#         results[ts] = {
+#             "model_key": f"LightGBM|{str(steps)}|{ts}",
+#             "forecast": df_fc,
+#             "model": model_bundle
+#         }
+
+#     return results

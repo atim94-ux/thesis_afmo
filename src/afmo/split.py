@@ -46,6 +46,7 @@ def split_windows(
     window_length: int = 104,
     sep: str = "_",
     trim_edge_nans: bool = True,
+    trim_edge_nans: bool = True,
 ) -> pd.DataFrame:
     """
     Split each time series (each column) into n overlapping windows of fixed length."""

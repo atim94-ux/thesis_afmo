@@ -46,6 +46,7 @@ def bds(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
         return 1
 bds.greater_is_better = True
 bds.name = 'BDS'
+bds.bounded_01 = True  # p-value bounded to [0, 1]
 
 @register
 def ljb(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
@@ -70,6 +71,7 @@ def ljb(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
         return 1
 ljb.greater_is_better = True
 ljb.name = 'LJB'
+ljb.bounded_01 = True  # p-value bounded to [0, 1]
     
 from math import erf, sqrt
 @register
@@ -135,6 +137,7 @@ def runs(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     return float(np.around(pval, 4))
 runs.greater_is_better = True
 runs.name = 'Runs'
+runs.bounded_01 = True  # p-value bounded to [0, 1]
 
 def compute_metrics(y_true, y_pred, metrics: Optional[Iterable[str]] = None, **kwargs) -> Dict[str, Optional[float]]:
     """Compute selected (or all) registered metrics for a forecast.

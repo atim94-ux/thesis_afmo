@@ -50,6 +50,7 @@ smape.name = 'sMAPE'
 
 @register
 def rpa(y_true: pd.Series,
+def rpa(y_true: pd.Series,
         y_pred: pd.Series,
         y_past: pd.Series,
         *,
@@ -199,6 +200,7 @@ rqa.greater_is_better = True
 rqa.name = 'RQA'
 
 @register
+def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
 def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     """
     Mean Interval Error (MIE): average fraction of targets that fall outside [y_low, y_high].

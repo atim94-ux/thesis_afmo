@@ -18,8 +18,9 @@ def run_forecast_section():
     ensure_state()
     
     # transform string frequencies such as W-MON to integer frequencies
-    freq = st.session_state.get("freq")          
-    y_idx = st.session_state.get("data", pd.DataFrame()).index if "data" in st.session_state else None
+    freq = st.session_state.get("freq")
+    _data = st.session_state.get("data")
+    y_idx = _data.index if isinstance(_data, pd.DataFrame) else None
     m_default = infer_m_from_freq(freq, y_index=y_idx, default=1)
 
     st.title("Forecast")
