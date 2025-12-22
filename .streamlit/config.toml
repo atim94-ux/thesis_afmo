@@ -1,5 +1,5 @@
 [server]
-maxUploadSize = 700  # in MB, e.g. 1024 = 1 GB
+maxUploadSize = 6000  # in MB, e.g. 1024 = 1 GB
 
 [global]
 # unterdrückt die "use streamlit run"-Warnung bei direkter Ausführung

@@ -1,6 +1,7 @@
 """Utilities for AFMo (src/afmo/models.py)"""
 from __future__ import annotations
 import logging
+logger = logging.getLogger(__name__)
 import numpy as np
 import pandas as pd
 try:
@@ -13,10 +14,7 @@ except:
 import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
-# Setup logger for debugging (logs to stderr, doesn't affect UI)
-logger = logging.getLogger(__name__)
-
-from afmo.helpers import make_df_fc_meanfill, choose_d_and_D
+from afmo.helpers import make_df_fc_meanfill, choose_d_and_D, select_best_k
 
 def _make_future_index(idx, steps: int):
     """Build a future index of length `steps` matching the type/frequency of `idx`.
@@ -1303,9 +1301,10 @@ def ETS(y: pd.Series,
     res = model.fit()
 
     # In-sample fitted values and residuals (used for bootstrap CIs)
-    y_hat_in = res.fittedvalues
-    y_align  = y_reset.loc[y_hat_in.index]
-    resid    = (y_align - y_hat_in).dropna()
+    y_hat_in = res.fittedvalues                 # same (trimmed) index as y after model init
+    y_align  = y.loc[y_hat_in.index]            # align to fitted index
+    resid    = (y_align - y_hat_in).dropna()    # residuals for bootstrap
+
     # Out-of-sample point forecast
     mean_fc = res.forecast(h)
 
@@ -1382,31 +1381,33 @@ def ETS(y: pd.Series,
 
     return dict_res
 
-import pandas as pd
-
 @register
 def LightGBM(Y: pd.DataFrame,
              steps,
              seasonal: bool = True,
              m: int = 52,
              pretrained=None,
+             *,
+             Y_train: pd.DataFrame = None,
              **kwargs) -> dict:
     try:
         import lightgbm as lgb
         from lightgbm import LGBMRegressor
     except Exception as e:
         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
-    
-    # Suppress LightGBM's early stopping warning (harmless in forecasting context)
+
+    import time as _time
     import warnings
+    import re
+    import numpy as np
+
     warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
-    
-    # Also accept synonyms forwarded via kwargs (no boolean 'or' on DataFrames!)
+
+    # Also accept synonyms forwarded via kwargs
     if pretrained is None:
         try:
-            v = kwargs.get("pretrained")
-            pretrained = v
-        except:
+            pretrained = kwargs.get("pretrained")
+        except Exception:
             pass
 
     from .helpers import prep_X
@@ -1416,11 +1417,33 @@ def LightGBM(Y: pd.DataFrame,
 
     steps = int(steps)
 
-    X_all = prep_X(Y)[3]
+    # Ignore Y_train completely; always use Y for fitting and prediction
+    Y_to_pred = Y
+    Y_fit = Y_to_pred
 
-    if not isinstance(X_all, pd.DataFrame):
-        raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+    # Split Y into sub-dataframes by substring "_split{n}" in column names
+    def _extract_split_id(name: str):
+        m_ = re.search(r"_split(\d+)", str(name))
+        return int(m_.group(1)) if m_ else None
 
+    split_to_cols: dict[int, list[str]] = {}
+    unsplit_cols: list[str] = []
+
+    for col in Y_fit.columns:
+        sid = _extract_split_id(col)
+        if sid is None:
+            unsplit_cols.append(col)
+        else:
+            split_to_cols.setdefault(sid, []).append(col)
+
+    # Fallback: if no split tags exist, treat the whole dataset as a single group
+    if len(split_to_cols) == 0:
+        split_to_cols = {None: list(Y_fit.columns)}
+        unsplit_cols = []
+
+    # ----------------------------
+    # Helpers
+    # ----------------------------
     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
         if steps <= 0:
             return idx[:0]
@@ -1467,6 +1490,7 @@ def LightGBM(Y: pd.DataFrame,
             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
 
+        # Static features (PCA + optional cluster)
         if isinstance(xrow, pd.Series):
             for c, v in xrow.items():
                 df[f"xf_{c}"] = v
@@ -1474,15 +1498,6 @@ def LightGBM(Y: pd.DataFrame,
         df = df.dropna()
         y_aligned = y.reindex(df.index)
         return df, y_aligned
-
-    def time_split(X: pd.DataFrame, y: pd.Series, val_frac: float = 0.2):
-        n = len(X)
-        v = max(1, int(np.floor(n * val_frac)))
-        if n - v < 1:
-            v = 1
-        X_tr, y_tr = X.iloc[: n - v], y.iloc[: n - v]
-        X_va, y_va = X.iloc[n - v :], y.iloc[n - v :]
-        return X_tr, y_tr, X_va, y_va
 
     def random_params(rng: np.random.Generator):
         return dict(
@@ -1496,10 +1511,27 @@ def LightGBM(Y: pd.DataFrame,
             learning_rate=float(rng.choice([0.05, 0.1])),
         )
 
-    def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+    def _cast_cluster_category(df: pd.DataFrame, use_cluster: bool, cluster_categories):
+        # Ensure consistent categorical type for cluster feature if it exists
+        if use_cluster and "xf_cluster" in df.columns and cluster_categories is not None:
+            s = df["xf_cluster"]
+            try:
+                s = s.astype("Int64")
+            except Exception:
+                pass
+            df["xf_cluster"] = pd.Categorical(s, categories=cluster_categories)
+
+    def fit_models(X_tr, y_tr, X_va, y_va, use_cluster: bool, cluster_categories, n_iter=20, seed=42):
         rng = np.random.default_rng(seed)
         best = dict(score=np.inf, params=None, best_iteration=None, model=None)
         use_train_as_valid = len(X_va) < 5
+
+        _cast_cluster_category(X_tr, use_cluster, cluster_categories)
+        _cast_cluster_category(X_va, use_cluster, cluster_categories)
+
+        cat_cols = []
+        if use_cluster and "xf_cluster" in X_tr.columns:
+            cat_cols = ["xf_cluster"]
 
         for _ in range(n_iter):
             params = random_params(rng)
@@ -1510,6 +1542,7 @@ def LightGBM(Y: pd.DataFrame,
                 X_tr, y_tr,
                 eval_set=eval_set,
                 eval_metric="rmse",
+                categorical_feature=cat_cols if len(cat_cols) else "auto",
                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
                            lgb.log_evaluation(period=0)]
             )
@@ -1527,6 +1560,7 @@ def LightGBM(Y: pd.DataFrame,
             qm.fit(
                 X_tr, y_tr,
                 eval_set=eval_set,
+                categorical_feature=cat_cols if len(cat_cols) else "auto",
                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
                            lgb.log_evaluation(period=0)]
             )
@@ -1543,11 +1577,13 @@ def LightGBM(Y: pd.DataFrame,
             val_rmse=float(best["score"]),
         )
 
-    def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+    def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index, use_cluster: bool, cluster_categories):
         is_idx = X_hist.index
         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
         pred_lo   = pd.Series(np.nan, index=y_index, dtype=float)
         pred_up   = pd.Series(np.nan, index=y_index, dtype=float)
+
+        _cast_cluster_category(X_hist, use_cluster, cluster_categories)
 
         m_iter = models.get("best_iterations", {})
         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
@@ -1562,11 +1598,13 @@ def LightGBM(Y: pd.DataFrame,
         return pred_mean, pred_lo, pred_up
 
     def predict_recursive_future(models,
-                                 y_hist: pd.Series,
-                                 X_row: pd.Series,
-                                 steps: int,
-                                 seasonal: bool,
-                                 m: int):
+                                y_hist: pd.Series,
+                                X_row: pd.Series,
+                                steps: int,
+                                seasonal: bool,
+                                m: int,
+                                use_cluster: bool,
+                                cluster_categories):
         fut_idx = infer_future_index(y_hist.index, steps)
         y_ext = y_hist.copy()
 
@@ -1615,6 +1653,8 @@ def LightGBM(Y: pd.DataFrame,
             if features_used is not None:
                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
 
+            _cast_cluster_category(df_t, use_cluster, cluster_categories)
+
             if df_t.isna().all(axis=1).item():
                 mean_list.append(np.nan)
                 lo_list.append(np.nan)
@@ -1656,6 +1696,21 @@ def LightGBM(Y: pd.DataFrame,
         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
         return df
 
+    def resolve_pretrained_global():
+        if pretrained is None:
+            return None
+        if hasattr(pretrained, "predict"):
+            return {"point": pretrained}
+        if isinstance(pretrained, dict):
+            if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+                return pretrained
+            if "global" in pretrained and isinstance(pretrained["global"], dict):
+                return pretrained["global"]
+            if "models_by_split" in pretrained and isinstance(pretrained["models_by_split"], dict):
+                # Caller may have stored split models under a top-level bundle
+                return None
+        return None
+
     def resolve_pretrained_for_series(ts_name: str):
         if pretrained is None:
             return None
@@ -1668,26 +1723,286 @@ def LightGBM(Y: pd.DataFrame,
                 return pretrained[ts_name]
         return None
 
+    def resolve_pretrained_for_split(split_id):
+        if pretrained is None:
+            return None
+        if isinstance(pretrained, dict):
+            if "models_by_split" in pretrained and isinstance(pretrained["models_by_split"], dict):
+                return pretrained["models_by_split"].get(split_id)
+            return pretrained.get(split_id)
+        return None
+
+    def models_from_pretrained_bundle(bundle: dict):
+        return {
+            "point": bundle.get("point"),
+            "q05": bundle.get("q05"),
+            "q95": bundle.get("q95"),
+            "params": bundle.get("params", getattr(bundle.get("point"), "get_params", lambda: {})()),
+            "best_iterations": bundle.get("best_iterations", {
+                "point": getattr(bundle.get("point", None), "best_iteration_", None),
+                "q05": getattr(bundle.get("q05", None), "best_iteration_", None) if bundle.get("q05") is not None else None,
+                "q95": getattr(bundle.get("q95", None), "best_iteration_", None) if bundle.get("q95") is not None else None,
+            }),
+            "val_rmse": bundle.get("val_rmse", np.nan),
+            "features_used": bundle.get("features_used", None),
+        }
+
+    # ----------------------------
+    # Train per split: PCA, clustering, pooled LightGBM models
+    # ----------------------------
+    split_ctx = {}
+    models_by_split_bundle = {}
+
+    for sid, cols in split_to_cols.items():
+        Y_grp = Y_fit[cols]
+
+        X_all = prep_X(Y_grp)[3]
+        if not isinstance(X_all, pd.DataFrame):
+            raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+        use_cluster = True
+        kmeans_model = None
+        cluster_categories = None
+
+        if use_cluster:
+            try:
+                from sklearn.cluster import KMeans
+                X_train = X_all.copy()
+
+                n_ser = len(X_train.index)
+                list_df_cluster_train = []
+
+                if n_ser >= 3:
+                    if n_ser < 30:
+                        range_cluster = np.arange(2, n_ser - 1)
+                    else:
+                        range_cluster = np.arange(max(2, int(np.ceil(n_ser / 100))),
+                                                  int(np.ceil(n_ser / 10)))
+
+                    for k in range_cluster:
+                        k = int(k)
+                        if k < 2 or k >= n_ser:
+                            continue
+                        km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+                        labels = km.fit_predict(X_train.values)
+                        df_cluster_k = pd.DataFrame(index=X_train.index, data={"cluster": labels})
+                        list_df_cluster_train.append(df_cluster_k)
+
+                    if len(list_df_cluster_train) > 0:
+                        df_cluster_train, k_best = select_best_k(X_train, list_df_cluster_train)
+                        k_best = int(k_best)
+
+                        kmeans_model = KMeans(n_clusters=k_best, random_state=42, n_init="auto")
+                        kmeans_model.fit(X_train.values)
+                        cluster_categories = list(range(k_best))
+
+                        X_all = X_all.copy()
+                        X_all["cluster"] = pd.Series(kmeans_model.labels_, index=X_all.index)
+                    else:
+                        use_cluster = False
+                else:
+                    use_cluster = False
+            except Exception:
+                use_cluster = False
+                kmeans_model = None
+                cluster_categories = None
+
+        pretrained_split = resolve_pretrained_for_split(sid)
+        if pretrained_split is not None and isinstance(pretrained_split, dict) and pretrained_split.get("point", None) is not None:
+            models = models_from_pretrained_bundle(pretrained_split)
+        else:
+            X_tr_list, y_tr_list = [], []
+            X_va_list, y_va_list = [], []
+            val_frac = 0.2
+
+            for ts in Y_grp.columns:
+                y_fit_ts = Y_grp[ts].dropna()
+                if y_fit_ts.empty:
+                    continue
+
+                if ts in X_all.index:
+                    xrow_fit = X_all.loc[ts]
+                else:
+                    xrow_fit = pd.Series(dtype=float)
+
+                X_hist_fit, y_hist_fit = build_design(y_fit_ts, xrow_fit)
+                if len(X_hist_fit) < 5:
+                    continue
+
+                n = len(X_hist_fit)
+                v = max(1, int(np.floor(n * val_frac)))
+                if n - v < 1:
+                    v = 1
+                cut = n - v
+
+                X_tr_list.append(X_hist_fit.iloc[:cut].reset_index(drop=True))
+                y_tr_list.append(y_hist_fit.iloc[:cut].reset_index(drop=True))
+                X_va_list.append(X_hist_fit.iloc[cut:].reset_index(drop=True))
+                y_va_list.append(y_hist_fit.iloc[cut:].reset_index(drop=True))
+
+            if len(X_tr_list) > 0:
+                X_tr = pd.concat(X_tr_list, axis=0, ignore_index=True)
+                y_tr = pd.concat(y_tr_list, axis=0, ignore_index=True)
+                X_va = pd.concat(X_va_list, axis=0, ignore_index=True) if len(X_va_list) else X_tr.iloc[:0].copy()
+                y_va = pd.concat(y_va_list, axis=0, ignore_index=True) if len(y_va_list) else y_tr.iloc[:0].copy()
+
+                if len(X_tr) >= 5:
+                    models = fit_models(X_tr, y_tr, X_va, y_va, use_cluster=use_cluster, cluster_categories=cluster_categories, n_iter=20, seed=42)
+                    models["features_used"] = list(X_tr.columns)
+                else:
+                    models = None
+            else:
+                models = None
+
+        split_ctx[sid] = dict(
+            Y_cols=cols,
+            X_all=X_all,
+            use_cluster=use_cluster,
+            cluster_categories=cluster_categories,
+            models=models,
+        )
+
+        if models is not None and models.get("point", None) is not None:
+            models_by_split_bundle[sid] = {
+                "point": models.get("point"),
+                "q05": models.get("q05"),
+                "q95": models.get("q95"),
+                "params": models.get("params"),
+                "best_iterations": models.get("best_iterations"),
+                "val_rmse": models.get("val_rmse"),
+                "features_used": models.get("features_used"),
+            }
+
+    # If there are unsplit columns and split tags exist, train a fallback model on unsplit columns only
+    # This keeps behavior safe without mixing split-tagged and unsplit-tagged groups unexpectedly
+    if len(unsplit_cols) > 0 and None not in split_to_cols:
+        Y_unsplit = Y_fit[unsplit_cols]
+        X_all_u = prep_X(Y_unsplit)[3]
+        if not isinstance(X_all_u, pd.DataFrame):
+            raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+        use_cluster_u = True
+        kmeans_model_u = None
+        cluster_categories_u = None
+
+        if use_cluster_u:
+            try:
+                from sklearn.cluster import KMeans
+                X_train = X_all_u.copy()
+
+                n_ser = len(X_train.index)
+                list_df_cluster_train = []
+
+                if n_ser >= 3:
+                    if n_ser < 30:
+                        range_cluster = np.arange(2, n_ser - 1)
+                    else:
+                        range_cluster = np.arange(max(2, int(np.ceil(n_ser / 100))),
+                                                  int(np.ceil(n_ser / 10)))
+
+                    for k in range_cluster:
+                        k = int(k)
+                        if k < 2 or k >= n_ser:
+                            continue
+                        km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+                        labels = km.fit_predict(X_train.values)
+                        df_cluster_k = pd.DataFrame(index=X_train.index, data={"cluster": labels})
+                        list_df_cluster_train.append(df_cluster_k)
+
+                    if len(list_df_cluster_train) > 0:
+                        df_cluster_train, k_best = select_best_k(X_train, list_df_cluster_train)
+                        k_best = int(k_best)
+
+                        kmeans_model_u = KMeans(n_clusters=k_best, random_state=42, n_init="auto")
+                        kmeans_model_u.fit(X_train.values)
+                        cluster_categories_u = list(range(k_best))
+
+                        X_all_u = X_all_u.copy()
+                        X_all_u["cluster"] = pd.Series(kmeans_model_u.labels_, index=X_all_u.index)
+                    else:
+                        use_cluster_u = False
+                else:
+                    use_cluster_u = False
+            except Exception:
+                use_cluster_u = False
+                kmeans_model_u = None
+                cluster_categories_u = None
+
+        X_tr_list, y_tr_list = [], []
+        X_va_list, y_va_list = [], []
+        val_frac = 0.2
+
+        for ts in Y_unsplit.columns:
+            y_fit_ts = Y_unsplit[ts].dropna()
+            if y_fit_ts.empty:
+                continue
+
+            if ts in X_all_u.index:
+                xrow_fit = X_all_u.loc[ts]
+            else:
+                xrow_fit = pd.Series(dtype=float)
+
+            X_hist_fit, y_hist_fit = build_design(y_fit_ts, xrow_fit)
+            if len(X_hist_fit) < 5:
+                continue
+
+            n = len(X_hist_fit)
+            v = max(1, int(np.floor(n * val_frac)))
+            if n - v < 1:
+                v = 1
+            cut = n - v
+
+            X_tr_list.append(X_hist_fit.iloc[:cut].reset_index(drop=True))
+            y_tr_list.append(y_hist_fit.iloc[:cut].reset_index(drop=True))
+            X_va_list.append(X_hist_fit.iloc[cut:].reset_index(drop=True))
+            y_va_list.append(y_hist_fit.iloc[cut:].reset_index(drop=True))
+
+        models_u = None
+        if len(X_tr_list) > 0:
+            X_tr = pd.concat(X_tr_list, axis=0, ignore_index=True)
+            y_tr = pd.concat(y_tr_list, axis=0, ignore_index=True)
+            X_va = pd.concat(X_va_list, axis=0, ignore_index=True) if len(X_va_list) else X_tr.iloc[:0].copy()
+            y_va = pd.concat(y_va_list, axis=0, ignore_index=True) if len(y_va_list) else y_tr.iloc[:0].copy()
+
+            if len(X_tr) >= 5:
+                models_u = fit_models(X_tr, y_tr, X_va, y_va, use_cluster=use_cluster_u, cluster_categories=cluster_categories_u, n_iter=20, seed=42)
+                models_u["features_used"] = list(X_tr.columns)
+
+        split_ctx["global"] = dict(
+            Y_cols=unsplit_cols,
+            X_all=X_all_u,
+            use_cluster=use_cluster_u,
+            cluster_categories=cluster_categories_u,
+            models=models_u,
+        )
+
+        if models_u is not None and models_u.get("point", None) is not None:
+            models_by_split_bundle["global"] = {
+                "point": models_u.get("point"),
+                "q05": models_u.get("q05"),
+                "q95": models_u.get("q95"),
+                "params": models_u.get("params"),
+                "best_iterations": models_u.get("best_iterations"),
+                "val_rmse": models_u.get("val_rmse"),
+                "features_used": models_u.get("features_used"),
+            }
+
+    # ----------------------------
+    # Forecast loop (same output format as before)
+    # ----------------------------
     results = {}
-    n_series = len(Y.columns)
-    
-    # Only log for multiple series (skip single-series calls from meta-learning)
-    log_enabled = n_series > 1
-    log_enabled = False # temporarily disable logging
-    
+    n_series = len(Y_to_pred.columns)
+
+    log_enabled = False
     start_time = _time.time()
     log_interval = max(1, min(n_series // 10, 10))
-    
-    if log_enabled:
-        print(f"[FC LightGBM] Starting forecast for {n_series} series...")
-    
-    for i, ts in enumerate(Y.columns):
-        y = Y[ts].dropna()
-        
-        # Progress logging (only for multiple series)
+
+    for i, ts in enumerate(Y_to_pred.columns):
+        y = Y_to_pred[ts].dropna()
+
         if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
             _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
-        
+
         if y.empty:
             results[ts] = {
                 "model_key": f"LightGBM|{str(steps)}|{ts}",
@@ -1696,7 +2011,38 @@ def LightGBM(Y: pd.DataFrame,
             }
             continue
 
-        xrow = X_all.loc[ts] if ts in X_all.index else pd.Series(dtype=float)
+        sid = _extract_split_id(ts)
+        if sid is None and (len(split_to_cols) > 0 and None not in split_to_cols):
+            sid = "global"
+
+        ctx = split_ctx.get(sid, None)
+        if ctx is None:
+            ctx = split_ctx.get(None, None)
+
+        if ctx is None:
+            fut_idx = infer_future_index(y.index, steps)
+            empty = pd.DataFrame(index=y.index.append(fut_idx),
+                                 columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+                                 dtype=object)
+            empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+            empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+            results[ts] = {
+                "model_key": f"LightGBM|{str(steps)}|{ts}",
+                "forecast": empty,
+                "model": None
+            }
+            continue
+
+        X_all = ctx["X_all"]
+        use_cluster = ctx["use_cluster"]
+        cluster_categories = ctx["cluster_categories"]
+        models = ctx["models"]
+
+        if ts in X_all.index:
+            xrow = X_all.loc[ts]
+        else:
+            xrow = pd.Series(dtype=float)
+
         X_hist, y_hist = build_design(y, xrow)
 
         if len(X_hist) < 5:
@@ -1713,39 +2059,51 @@ def LightGBM(Y: pd.DataFrame,
             }
             continue
 
+        # Prefer per-series pretrained if provided; otherwise use the split model
         pretrained_bundle = resolve_pretrained_for_series(ts)
-        if pretrained_bundle is None or "point" not in pretrained_bundle:
-            X_tr, y_tr, X_va, y_va = time_split(X_hist, y_hist, val_frac=0.2)
-            models = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+        if pretrained_bundle is not None and isinstance(pretrained_bundle, dict) and pretrained_bundle.get("point", None) is not None:
+            models_use = models_from_pretrained_bundle(pretrained_bundle)
         else:
-            models = {
-                "point": pretrained_bundle["point"],
-                "q05": pretrained_bundle.get("q05"),
-                "q95": pretrained_bundle.get("q95"),
-                "params": getattr(pretrained_bundle.get("point"), "get_params", lambda: {})(),
-                "best_iterations": {
-                    "point": getattr(pretrained_bundle["point"], "best_iteration_", None),
-                    "q05": getattr(pretrained_bundle.get("q05", None), "best_iteration_", None)
-                           if pretrained_bundle.get("q05") is not None else None,
-                    "q95": getattr(pretrained_bundle.get("q95", None), "best_iteration_", None)
-                           if pretrained_bundle.get("q95") is not None else None,
-                },
-                "val_rmse": np.nan,
-            }
+            models_use = models
 
-        is_mean, is_lo, is_up = predict_insample(models, X_hist, y.index)
-        fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+        if models_use is None or models_use.get("point", None) is None:
+            fut_idx = infer_future_index(y.index, steps)
+            empty = pd.DataFrame(index=y.index.append(fut_idx),
+                                 columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+                                 dtype=object)
+            empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+            empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+            results[ts] = {
+                "model_key": f"LightGBM|{str(steps)}|{ts}",
+                "forecast": empty,
+                "model": None
+            }
+            continue
+
+        X_hist2 = X_hist.copy()
+        features_used = models_use.get("features_used")
+        if features_used is not None:
+            X_hist2 = X_hist2.reindex(columns=features_used, fill_value=0.0)
+
+        _cast_cluster_category(X_hist2, use_cluster, cluster_categories)
+
+        is_mean, is_lo, is_up = predict_insample(models_use, X_hist2, y.index, use_cluster, cluster_categories)
+        fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models_use, y_hist, xrow, steps, seasonal, m, use_cluster, cluster_categories)
         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
 
         model_bundle = {
-            "point": models["point"],
-            "q05": models.get("q05"),
-            "q95": models.get("q95"),
-            "params": models.get("params"),
-            "best_iterations": models.get("best_iterations"),
-            "val_rmse": models.get("val_rmse"),
-            "features_used": list(X_hist.columns),
+            "point": models_use["point"],
+            "q05": models_use.get("q05"),
+            "q95": models_use.get("q95"),
+            "params": models_use.get("params"),
+            "best_iterations": models_use.get("best_iterations"),
+            "val_rmse": models_use.get("val_rmse"),
+            "features_used": models_use.get("features_used", list(X_hist2.columns)),
         }
+
+        # Store all split models in a new sub-dict keyed by split id
+        if len(models_by_split_bundle) > 0:
+            model_bundle["models_by_split"] = models_by_split_bundle
 
         results[ts] = {
             "model_key": f"LightGBM|{str(steps)}|{ts}",
@@ -1753,11 +2111,1876 @@ def LightGBM(Y: pd.DataFrame,
             "model": model_bundle
         }
 
-    if log_enabled:
-        elapsed = _time.time() - start_time
-        print(f"[FC LightGBM] Completed {n_series} series in {elapsed:.1f}s ({elapsed/n_series:.2f}s/series)")
-    
     return results
+
+
+# @register
+# def LightGBM(Y: pd.DataFrame,
+#              steps,
+#              seasonal: bool = True,
+#              m: int = 52,
+#              pretrained=None,
+#              *,
+#              Y_train: pd.DataFrame = None,
+#              **kwargs) -> dict:
+#     try:
+#         import lightgbm as lgb
+#         from lightgbm import LGBMRegressor
+#     except Exception as e:
+#         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+
+#     import time as _time
+#     import warnings
+
+#     warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
+
+#     # Also accept synonyms forwarded via kwargs
+#     if pretrained is None:
+#         try:
+#             pretrained = kwargs.get("pretrained")
+#         except Exception:
+#             pass
+#     if Y_train is None:
+#         try:
+#             Y_train = kwargs.get("Y_train")
+#         except Exception:
+#             pass
+
+#     from .helpers import prep_X
+
+#     if isinstance(Y, pd.Series):
+#         Y = Y.to_frame()
+
+#     steps = int(steps)
+
+#     # Choose training target: prefer Y_train if provided, else use Y
+#     Y_to_pred = Y
+#     Y_fit = Y_train if Y_train is not None else Y_to_pred
+
+#     X_all_fit = prep_X(Y_fit)[3]
+#     if not isinstance(X_all_fit, pd.DataFrame):
+#         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+#     X_all_pred = X_all_fit
+#     if Y_train is not None:
+#         try:
+#             X_all_pred = prep_X(Y_to_pred)[3]
+#         except Exception:
+#             X_all_pred = X_all_fit
+
+#     # Align PCA columns train/pred (robustness)
+#     try:
+#         X_all_pred = X_all_pred.reindex(columns=X_all_fit.columns)
+#     except Exception:
+#         pass
+
+#     use_cluster = Y_train is not None
+#     kmeans_model = None
+#     cluster_categories = None  # for consistent categorical dtype
+
+#     if use_cluster:
+#         try:
+#             from sklearn.cluster import KMeans
+#             X_train = X_all_fit.copy()
+
+#             n_ser = len(X_train.index)
+#             list_df_cluster_train = []
+
+#             if n_ser >= 3:
+#                 if n_ser < 30:
+#                     range_cluster = np.arange(2, n_ser - 1)
+#                 else:
+#                     range_cluster = np.arange(max(2, int(np.ceil(n_ser / 100))),
+#                                               int(np.ceil(n_ser / 10)))
+
+#                 # build list of clusterings
+#                 for k in range_cluster:
+#                     k = int(k)
+#                     if k < 2 or k >= n_ser:
+#                         continue
+#                     km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+#                     labels = km.fit_predict(X_train.values)
+#                     df_cluster_k = pd.DataFrame(index=X_train.index, data={"cluster": labels})
+#                     list_df_cluster_train.append(df_cluster_k)
+
+#                 if len(list_df_cluster_train) > 0:
+#                     # user-provided function
+#                     df_cluster_train, k_best = select_best_k(X_train, list_df_cluster_train)
+#                     k_best = int(k_best)
+
+#                     kmeans_model = KMeans(n_clusters=k_best, random_state=42, n_init="auto")
+#                     kmeans_model.fit(X_train.values)
+#                     cluster_categories = list(range(k_best))
+
+#                     # attach cluster to static matrices
+#                     X_all_fit = X_all_fit.copy()
+#                     X_all_fit["cluster"] = pd.Series(kmeans_model.labels_, index=X_all_fit.index)
+
+#                     X_all_pred = X_all_pred.copy()
+#                     # reindex pred to same PCA cols before predict
+#                     Xp = X_all_pred.reindex(columns=X_train.columns)
+#                     X_all_pred["cluster"] = pd.Series(kmeans_model.predict(Xp.values), index=X_all_pred.index)
+#                 else:
+#                     use_cluster = False
+#             else:
+#                 use_cluster = False
+
+#         except Exception:
+#             # If sklearn not available or anything goes wrong: disable clustering
+#             use_cluster = False
+#             kmeans_model = None
+#             cluster_categories = None
+
+#     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
+#         if steps <= 0:
+#             return idx[:0]
+#         if isinstance(idx, pd.DatetimeIndex):
+#             freq = pd.infer_freq(idx)
+#             if freq is not None:
+#                 start = idx[-1] + pd.tseries.frequencies.to_offset(freq)
+#                 return pd.date_range(start=start, periods=steps, freq=freq)
+#             if len(idx) >= 2:
+#                 delta = idx[-1] - idx[-2]
+#                 if not isinstance(delta, pd.Timedelta) or delta <= pd.Timedelta(0):
+#                     delta = pd.Timedelta(days=1)
+#                 return pd.date_range(start=idx[-1] + delta, periods=steps, freq=delta)
+#             return pd.date_range(start=idx[-1] + pd.Timedelta(days=1), periods=steps, freq="D")
+#         if np.issubdtype(np.array(idx[-1]).dtype, np.number):
+#             start = int(idx[-1]) + 1
+#             return pd.Index(range(start, start + steps))
+#         return pd.RangeIndex(start=0, stop=steps, step=1)
+
+#     def build_design(y: pd.Series, xrow: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
+#         df = pd.DataFrame(index=y.index)
+
+#         base_lags = [1, 2, 3, 7, 14, 28]
+#         if seasonal and m is not None and m > 1:
+#             base_lags += [m]
+#             if 2 * m < len(y):
+#                 base_lags += [2 * m]
+#         lags = sorted({lag for lag in base_lags if lag < len(y)})
+#         for lag in lags:
+#             df[f"lag{lag}"] = y.shift(lag)
+
+#         roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y)]
+#         s = y.shift(1)
+#         for w in roll_windows:
+#             df[f"roll_mean_{w}"] = s.rolling(w).mean()
+#             df[f"roll_std_{w}"] = s.rolling(w).std()
+
+#         if isinstance(y.index, pd.DatetimeIndex):
+#             di = y.index
+#             df["dow"] = di.weekday
+#             df["month"] = di.month
+#             df["dow_sin"] = np.sin(2 * np.pi * (df["dow"] / 7))
+#             df["dow_cos"] = np.cos(2 * np.pi * (df["dow"] / 7))
+#             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
+#             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
+
+#         # static features (PCA + optional cluster)
+#         if isinstance(xrow, pd.Series):
+#             for c, v in xrow.items():
+#                 df[f"xf_{c}"] = v
+
+#         df = df.dropna()
+#         y_aligned = y.reindex(df.index)
+#         return df, y_aligned
+
+#     def _cast_cluster_category(df: pd.DataFrame):
+#         # ensure consistent categorical type for cluster feature if it exists
+#         if use_cluster and "xf_cluster" in df.columns and cluster_categories is not None:
+#             # robust cast (in case it's float from reindex fill)
+#             s = df["xf_cluster"]
+#             try:
+#                 s = s.astype("Int64")
+#             except Exception:
+#                 pass
+#             df["xf_cluster"] = pd.Categorical(s, categories=cluster_categories)
+
+#     def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+#         try:
+#             import optuna
+#             from optuna.samplers import TPESampler
+#         except Exception as e:
+#             raise ImportError("Optuna is required for TPE. Please run `pip install optuna`.") from e
+
+#         optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+#         use_train_as_valid = len(X_va) < 5
+
+#         _cast_cluster_category(X_tr)
+#         _cast_cluster_category(X_va)
+
+#         cat_cols = []
+#         if use_cluster and "xf_cluster" in X_tr.columns:
+#             cat_cols = ["xf_cluster"]
+
+#         n_trials_point = int(kwargs.get("tpe_trials_point", 80))
+#         n_trials_interval = int(kwargs.get("tpe_trials_interval", 60))
+#         tpe_startup_trials = int(kwargs.get("tpe_startup_trials", 25))
+#         tpe_ei_candidates = int(kwargs.get("tpe_ei_candidates", 64))
+
+#         def _clamp_num_leaves(params: dict) -> dict:
+#             md = int(params.get("max_depth", -1))
+#             if md > 0:
+#                 max_leaves = 2 ** md
+#                 params["num_leaves"] = int(min(int(params["num_leaves"]), int(max_leaves)))
+#             return params
+
+#         def suggest_params(trial: "optuna.trial.Trial") -> dict:
+#             params = {
+#                 "learning_rate": float(trial.suggest_float("learning_rate", 0.01, 0.2, log=True)),
+#                 "num_leaves": int(trial.suggest_int("num_leaves", 16, 256, log=True)),
+#                 "max_depth": int(trial.suggest_categorical("max_depth", [-1, 3, 4, 5, 6, 7, 8, 10, 12])),
+#                 "min_data_in_leaf": int(trial.suggest_int("min_data_in_leaf", 50, 400, log=True)),
+#                 "feature_fraction": float(trial.suggest_float("feature_fraction", 0.6, 1.0)),
+#                 "bagging_fraction": float(trial.suggest_float("bagging_fraction", 0.6, 1.0)),
+#                 "bagging_freq": int(trial.suggest_int("bagging_freq", 0, 10)),
+#                 "lambda_l1": float(trial.suggest_float("lambda_l1", 1e-8, 10.0, log=True)),
+#                 "lambda_l2": float(trial.suggest_float("lambda_l2", 1e-8, 10.0, log=True)),
+#             }
+#             return _clamp_num_leaves(params)
+
+#         def _rmse(y_true, y_pred) -> float:
+#             y_true = np.asarray(y_true, dtype=float)
+#             y_pred = np.asarray(y_pred, dtype=float)
+#             e = y_true - y_pred
+#             return float(np.sqrt(np.mean(e * e)))
+
+#         def _pinball(y_true, y_pred, q: float) -> float:
+#             y_true = np.asarray(y_true, dtype=float)
+#             y_pred = np.asarray(y_pred, dtype=float)
+#             u = y_true - y_pred
+#             return float(np.mean(np.maximum(q * u, (q - 1.0) * u)))
+
+#         def objective_point(trial: "optuna.trial.Trial") -> float:
+#             params = suggest_params(trial)
+#             base = dict(objective="regression", metric="l1", verbose=-1, **params)
+#             mdl = LGBMRegressor(**base, n_estimators=5000, random_state=seed)
+
+#             X_eval, y_eval = (X_tr, y_tr) if use_train_as_valid else (X_va, y_va)
+
+#             _cast_cluster_category(X_tr)
+#             _cast_cluster_category(X_eval)
+
+#             mdl.fit(
+#                 X_tr, y_tr,
+#                 eval_set=[(X_eval, y_eval)],
+#                 eval_metric="l1",
+#                 categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                         lgb.log_evaluation(period=0)]
+#             )
+
+#             it = getattr(mdl, "best_iteration_", None)
+#             yhat = mdl.predict(X_eval, num_iteration=it)
+#             return _rmse(y_eval, yhat)
+
+#         def objective_interval(trial: "optuna.trial.Trial") -> float:
+#             params = suggest_params(trial)
+
+#             X_eval, y_eval = (X_tr, y_tr) if use_train_as_valid else (X_va, y_va)
+
+#             _cast_cluster_category(X_tr)
+#             _cast_cluster_category(X_eval)
+
+#             q05 = LGBMRegressor(
+#                 objective="quantile",
+#                 alpha=0.05,
+#                 metric="quantile",
+#                 verbose=-1,
+#                 n_estimators=5000,
+#                 random_state=seed,
+#                 **params
+#             )
+#             q95 = LGBMRegressor(
+#                 objective="quantile",
+#                 alpha=0.95,
+#                 metric="quantile",
+#                 verbose=-1,
+#                 n_estimators=5000,
+#                 random_state=seed,
+#                 **params
+#             )
+
+#             q05.fit(
+#                 X_tr, y_tr,
+#                 eval_set=[(X_eval, y_eval)],
+#                 categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                         lgb.log_evaluation(period=0)]
+#             )
+#             q95.fit(
+#                 X_tr, y_tr,
+#                 eval_set=[(X_eval, y_eval)],
+#                 categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                         lgb.log_evaluation(period=0)]
+#             )
+
+#             it05 = getattr(q05, "best_iteration_", None)
+#             it95 = getattr(q95, "best_iteration_", None)
+
+#             lo = q05.predict(X_eval, num_iteration=it05)
+#             up = q95.predict(X_eval, num_iteration=it95)
+
+#             pb = 0.5 * (_pinball(y_eval, lo, 0.05) + _pinball(y_eval, up, 0.95))
+#             crossing = float(np.mean(np.maximum(0.0, lo - up)))
+#             return pb + 1.0 * crossing
+
+#         sampler_point = TPESampler(
+#             seed=seed,
+#             n_startup_trials=tpe_startup_trials,
+#             multivariate=True,
+#             group=True,
+#             n_ei_candidates=tpe_ei_candidates,
+#         )
+#         sampler_interval = TPESampler(
+#             seed=seed + 1,
+#             n_startup_trials=tpe_startup_trials,
+#             multivariate=True,
+#             group=True,
+#             n_ei_candidates=tpe_ei_candidates,
+#         )
+
+#         study_point = optuna.create_study(direction="minimize", sampler=sampler_point)
+#         study_point.optimize(objective_point, n_trials=n_trials_point, gc_after_trial=True)
+
+#         study_interval = optuna.create_study(direction="minimize", sampler=sampler_interval)
+#         study_interval.optimize(objective_interval, n_trials=n_trials_interval, gc_after_trial=True)
+
+#         best_point_params = _clamp_num_leaves(dict(study_point.best_params))
+#         best_interval_params = _clamp_num_leaves(dict(study_interval.best_params))
+
+#         base_point = dict(objective="regression", metric="rmse", verbose=-1, **best_point_params)
+#         mdl_point = LGBMRegressor(**base_point, n_estimators=5000, random_state=seed)
+
+#         X_eval, y_eval = (X_tr, y_tr) if use_train_as_valid else (X_va, y_va)
+#         _cast_cluster_category(X_tr)
+#         _cast_cluster_category(X_eval)
+
+#         mdl_point.fit(
+#             X_tr, y_tr,
+#             eval_set=[(X_eval, y_eval)],
+#             eval_metric="rmse",
+#             categorical_feature=cat_cols if len(cat_cols) else "auto",
+#             callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                     lgb.log_evaluation(period=0)]
+#         )
+#         it_point = getattr(mdl_point, "best_iteration_", None)
+
+#         q05 = LGBMRegressor(
+#             objective="quantile",
+#             alpha=0.05,
+#             metric="quantile",
+#             verbose=-1,
+#             n_estimators=5000,
+#             random_state=seed,
+#             **best_interval_params
+#         )
+#         q95 = LGBMRegressor(
+#             objective="quantile",
+#             alpha=0.95,
+#             metric="quantile",
+#             verbose=-1,
+#             n_estimators=5000,
+#             random_state=seed,
+#             **best_interval_params
+#         )
+
+#         q05.fit(
+#             X_tr, y_tr,
+#             eval_set=[(X_eval, y_eval)],
+#             categorical_feature=cat_cols if len(cat_cols) else "auto",
+#             callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                     lgb.log_evaluation(period=0)]
+#         )
+#         q95.fit(
+#             X_tr, y_tr,
+#             eval_set=[(X_eval, y_eval)],
+#             categorical_feature=cat_cols if len(cat_cols) else "auto",
+#             callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                     lgb.log_evaluation(period=0)]
+#         )
+#         it_q05 = getattr(q05, "best_iteration_", None)
+#         it_q95 = getattr(q95, "best_iteration_", None)
+
+#         yhat_eval = mdl_point.predict(X_eval, num_iteration=it_point)
+#         val_rmse = _rmse(y_eval, yhat_eval)
+
+#         return dict(
+#             point=mdl_point,
+#             q05=q05,
+#             q95=q95,
+#             params=best_point_params,
+#             params_interval=best_interval_params,
+#             best_iterations=dict(point=it_point, q05=it_q05, q95=it_q95),
+#             val_rmse=float(val_rmse),
+#         )
+
+
+
+#     def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+#         is_idx = X_hist.index
+#         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_lo   = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_up   = pd.Series(np.nan, index=y_index, dtype=float)
+
+#         _cast_cluster_category(X_hist)
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         pred_mean.loc[is_idx] = models["point"].predict(X_hist, num_iteration=it_point)
+#         if "q05" in models and models["q05"] is not None:
+#             pred_lo.loc[is_idx] = models["q05"].predict(X_hist, num_iteration=it_q05)
+#         if "q95" in models and models["q95"] is not None:
+#             pred_up.loc[is_idx] = models["q95"].predict(X_hist, num_iteration=it_q95)
+#         return pred_mean, pred_lo, pred_up
+
+#     def predict_recursive_future(models,
+#                                 y_hist: pd.Series,
+#                                 X_row: pd.Series,
+#                                 steps: int,
+#                                 seasonal: bool,
+#                                 m: int):
+#         fut_idx = infer_future_index(y_hist.index, steps)
+#         y_ext = y_hist.copy()
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         features_used = models.get("features_used")
+#         if features_used is None and hasattr(models["point"], "feature_name_"):
+#             features_used = list(models["point"].feature_name_)
+
+#         mean_list, lo_list, up_list = [], [], []
+
+#         for t in range(len(fut_idx)):
+#             df_t = pd.DataFrame(index=[fut_idx[t]])
+
+#             base_lags = [1, 2, 3, 7, 14, 28]
+#             if seasonal and m is not None and m > 1:
+#                 base_lags += [m]
+#                 if 2 * m < len(y_ext):
+#                     base_lags += [2 * m]
+#             lags = sorted({lag for lag in base_lags if lag < len(y_ext)})
+#             for lag in lags:
+#                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
+
+#             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
+#             for w in roll_windows:
+#                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
+#                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
+
+#             if isinstance(y_ext.index, pd.DatetimeIndex):
+#                 d = fut_idx[t]
+#                 dow, month = d.weekday(), d.month
+#                 df_t["dow"] = dow
+#                 df_t["month"] = month
+#                 df_t["dow_sin"] = np.sin(2 * np.pi * (dow / 7))
+#                 df_t["dow_cos"] = np.cos(2 * np.pi * (dow / 7))
+#                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
+#                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
+
+#             if isinstance(X_row, pd.Series):
+#                 for c, v in X_row.items():
+#                     df_t[f"xf_{c}"] = v
+
+#             if features_used is not None:
+#                 # keep old behavior for missing numeric columns (lags/rollings)
+#                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
+
+#             _cast_cluster_category(df_t)
+
+#             if df_t.isna().all(axis=1).item():
+#                 mean_list.append(np.nan)
+#                 lo_list.append(np.nan)
+#                 up_list.append(np.nan)
+#                 continue
+
+#             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
+#             mean_list.append(mean_hat)
+
+#             lo_hat = models["q05"].predict(df_t, num_iteration=it_q05)[0] if "q05" in models and models["q05"] is not None else np.nan
+#             up_hat = models["q95"].predict(df_t, num_iteration=it_q95)[0] if "q95" in models and models["q95"] is not None else np.nan
+#             lo_list.append(lo_hat)
+#             up_list.append(up_hat)
+
+#             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
+
+#         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
+
+#     def assemble_df(y_index, fut_index, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up):
+#         full_index = y_index.append(fut_index)
+#         df = pd.DataFrame(index=full_index,
+#                           columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                           dtype=object)
+#         df.loc[y_index, 'is'] = is_mean.reindex(y_index).astype(float).values
+#         if isinstance(is_lo, pd.Series):
+#             df.loc[y_index, 'is_lower'] = is_lo.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_lower'] = np.nan
+#         if isinstance(is_up, pd.Series):
+#             df.loc[y_index, 'is_upper'] = is_up.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_upper'] = np.nan
+#         df.loc[y_index, ['mean', 'lower', 'upper']] = np.nan
+
+#         to_scalar = lambda v: None if pd.isna(v) else float(v)
+#         df.loc[fut_index, 'mean'] = list(map(to_scalar, fc_mean))
+#         df.loc[fut_index, 'lower'] = list(map(to_scalar, fc_lo))
+#         df.loc[fut_index, 'upper'] = list(map(to_scalar, fc_up))
+#         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
+#         return df
+
+#     def resolve_pretrained_global():
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if "global" in pretrained and isinstance(pretrained["global"], dict):
+#                 return pretrained["global"]
+#         return None
+
+#     def resolve_pretrained_for_series(ts_name: str):
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if ts_name in pretrained:
+#                 return pretrained[ts_name]
+#         return None
+
+#     def models_from_pretrained_bundle(bundle: dict):
+#         return {
+#             "point": bundle.get("point"),
+#             "q05": bundle.get("q05"),
+#             "q95": bundle.get("q95"),
+#             "params": bundle.get("params", getattr(bundle.get("point"), "get_params", lambda: {})()),
+#             "best_iterations": bundle.get("best_iterations", {
+#                 "point": getattr(bundle.get("point", None), "best_iteration_", None),
+#                 "q05": getattr(bundle.get("q05", None), "best_iteration_", None) if bundle.get("q05") is not None else None,
+#                 "q95": getattr(bundle.get("q95", None), "best_iteration_", None) if bundle.get("q95") is not None else None,
+#             }),
+#             "val_rmse": bundle.get("val_rmse", np.nan),
+#             "features_used": bundle.get("features_used", None),
+#         }
+
+#     models_global = None
+#     pretrained_global = resolve_pretrained_global()
+
+#     if pretrained_global is not None and pretrained_global.get("point", None) is not None:
+#         models_global = models_from_pretrained_bundle(pretrained_global)
+#     else:
+#         X_tr_list, y_tr_list = [], []
+#         X_va_list, y_va_list = [], []
+
+#         val_frac = 0.2
+
+#         for ts in Y_fit.columns:
+#             y_fit_ts = Y_fit[ts].dropna()
+#             if y_fit_ts.empty:
+#                 continue
+
+#             # static row for this series (PCA + maybe cluster)
+#             if ts in X_all_fit.index:
+#                 xrow_fit = X_all_fit.loc[ts]
+#             else:
+#                 xrow_fit = pd.Series(dtype=float)
+#                 if use_cluster:
+#                     xrow_fit = pd.Series({"cluster": 0})
+
+#             X_hist_fit, y_hist_fit = build_design(y_fit_ts, xrow_fit)
+
+#             if len(X_hist_fit) < 5:
+#                 continue
+
+#             # time-based split per series (best practice)
+#             n = len(X_hist_fit)
+#             v = max(1, int(np.floor(n * val_frac)))
+#             if n - v < 1:
+#                 v = 1
+#             cut = n - v
+
+#             X_tr_list.append(X_hist_fit.iloc[:cut].reset_index(drop=True))
+#             y_tr_list.append(y_hist_fit.iloc[:cut].reset_index(drop=True))
+#             X_va_list.append(X_hist_fit.iloc[cut:].reset_index(drop=True))
+#             y_va_list.append(y_hist_fit.iloc[cut:].reset_index(drop=True))
+
+#         if len(X_tr_list) > 0:
+#             X_tr = pd.concat(X_tr_list, axis=0, ignore_index=True)
+#             y_tr = pd.concat(y_tr_list, axis=0, ignore_index=True)
+#             X_va = pd.concat(X_va_list, axis=0, ignore_index=True) if len(X_va_list) else X_tr.iloc[:0].copy()
+#             y_va = pd.concat(y_va_list, axis=0, ignore_index=True) if len(y_va_list) else y_tr.iloc[:0].copy()
+
+#             _cast_cluster_category(X_tr)
+#             _cast_cluster_category(X_va)
+
+#             if len(X_tr) >= 5:
+#                 models_global = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+#                 models_global["features_used"] = list(X_tr.columns)
+#             else:
+#                 models_global = None
+
+#     results = {}
+#     n_series = len(Y_to_pred.columns)
+
+#     log_enabled = False
+#     start_time = _time.time()
+#     log_interval = max(1, min(n_series // 10, 10))
+
+#     for i, ts in enumerate(Y_to_pred.columns):
+#         y = Y_to_pred[ts].dropna()
+
+#         if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
+#             _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
+
+#         if y.empty:
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": pd.DataFrame(columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper']),
+#                 "model": None
+#             }
+#             continue
+
+#         # static row for prediction series (PCA + predicted cluster if available)
+#         if ts in X_all_pred.index:
+#             xrow = X_all_pred.loc[ts]
+#         else:
+#             xrow = pd.Series(dtype=float)
+#             if use_cluster:
+#                 xrow = pd.Series({"cluster": 0})
+
+#         X_hist, y_hist = build_design(y, xrow)
+
+#         if len(X_hist) < 5:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         # Prefer per-series pretrained if provided; otherwise use global model
+#         pretrained_bundle = resolve_pretrained_for_series(ts)
+#         if pretrained_bundle is not None and pretrained_bundle.get("point", None) is not None:
+#             models = models_from_pretrained_bundle(pretrained_bundle)
+#         else:
+#             models = models_global
+
+#         if models is None or models.get("point", None) is None:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         # Align features to what model was trained on
+#         X_hist2 = X_hist.copy()
+#         features_used = models.get("features_used")
+#         if features_used is not None:
+#             X_hist2 = X_hist2.reindex(columns=features_used, fill_value=0.0)
+
+#         _cast_cluster_category(X_hist2)
+
+#         is_mean, is_lo, is_up = predict_insample(models, X_hist2, y.index)
+#         fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+#         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
+
+#         model_bundle = {
+#             "point": models["point"],
+#             "q05": models.get("q05"),
+#             "q95": models.get("q95"),
+#             "params": models.get("params"),
+#             "best_iterations": models.get("best_iterations"),
+#             "val_rmse": models.get("val_rmse"),
+#             "features_used": models.get("features_used", list(X_hist2.columns)),
+#         }
+
+#         results[ts] = {
+#             "model_key": f"LightGBM|{str(steps)}|{ts}",
+#             "forecast": df_fc,
+#             "model": model_bundle
+#         }
+
+#     return results
+
+
+# @register
+# def LightGBM(Y: pd.DataFrame,
+#              steps,
+#              seasonal: bool = True,
+#              m: int = 52,
+#              pretrained=None,
+#              *,
+#              Y_train: pd.DataFrame = None,
+#              **kwargs) -> dict:
+#     try:
+#         import lightgbm as lgb
+#         from lightgbm import LGBMRegressor
+#     except Exception as e:
+#         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+
+#     import time as _time
+#     import warnings
+
+#     warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
+
+#     # Also accept synonyms forwarded via kwargs
+#     if pretrained is None:
+#         try:
+#             pretrained = kwargs.get("pretrained")
+#         except Exception:
+#             pass
+#     if Y_train is None:
+#         try:
+#             Y_train = kwargs.get("Y_train")
+#         except Exception:
+#             pass
+
+#     from .helpers import prep_X
+
+#     if isinstance(Y, pd.Series):
+#         Y = Y.to_frame()
+
+#     steps = int(steps)
+
+#     # Choose training target: prefer Y_train if provided, else use Y
+#     Y_to_pred = Y
+#     Y_fit = Y_train if Y_train is not None else Y_to_pred
+
+#     # ----------------------------
+#     # Static per-series PCA features
+#     # ----------------------------
+#     X_all_fit = prep_X(Y_fit)[3]
+#     if not isinstance(X_all_fit, pd.DataFrame):
+#         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+#     X_all_pred = X_all_fit
+#     if Y_train is not None:
+#         try:
+#             X_all_pred = prep_X(Y_to_pred)[3]
+#         except Exception:
+#             X_all_pred = X_all_fit
+
+#     # Align PCA columns train/pred (robustness)
+#     try:
+#         X_all_pred = X_all_pred.reindex(columns=X_all_fit.columns)
+#     except Exception:
+#         pass
+
+#     # ----------------------------
+#     # Optional: KMeans clustering on Y_train only
+#     # ----------------------------
+#     use_cluster = Y_train is not None
+#     kmeans_model = None
+#     cluster_categories = None  # for consistent categorical dtype
+
+#     if use_cluster:
+#         try:
+#             from sklearn.cluster import KMeans
+#             X_train = X_all_fit.copy()
+
+#             n_ser = len(X_train.index)
+#             list_df_cluster_train = []
+
+#             if n_ser >= 3:
+#                 if n_ser < 30:
+#                     range_cluster = np.arange(2, n_ser - 1)
+#                 else:
+#                     range_cluster = np.arange(max(2, int(np.ceil(n_ser / 100))),
+#                                               int(np.ceil(n_ser / 10)))
+
+#                 # build list of clusterings
+#                 for k in range_cluster:
+#                     k = int(k)
+#                     if k < 2 or k >= n_ser:
+#                         continue
+#                     km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+#                     labels = km.fit_predict(X_train.values)
+#                     df_cluster_k = pd.DataFrame(index=X_train.index, data={"cluster": labels})
+#                     list_df_cluster_train.append(df_cluster_k)
+
+#                 if len(list_df_cluster_train) > 0:
+#                     # user-provided function
+#                     df_cluster_train, k_best = select_best_k(X_train, list_df_cluster_train)
+#                     k_best = int(k_best)
+
+#                     kmeans_model = KMeans(n_clusters=k_best, random_state=42, n_init="auto")
+#                     kmeans_model.fit(X_train.values)
+#                     cluster_categories = list(range(k_best))
+
+#                     # attach cluster to static matrices
+#                     X_all_fit = X_all_fit.copy()
+#                     X_all_fit["cluster"] = pd.Series(kmeans_model.labels_, index=X_all_fit.index)
+
+#                     X_all_pred = X_all_pred.copy()
+#                     # reindex pred to same PCA cols before predict
+#                     Xp = X_all_pred.reindex(columns=X_train.columns)
+#                     X_all_pred["cluster"] = pd.Series(kmeans_model.predict(Xp.values), index=X_all_pred.index)
+#                 else:
+#                     use_cluster = False
+#             else:
+#                 use_cluster = False
+
+#         except Exception:
+#             # If sklearn not available or anything goes wrong: disable clustering
+#             use_cluster = False
+#             kmeans_model = None
+#             cluster_categories = None
+
+#     # ----------------------------
+#     # Helpers
+#     # ----------------------------
+#     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
+#         if steps <= 0:
+#             return idx[:0]
+#         if isinstance(idx, pd.DatetimeIndex):
+#             freq = pd.infer_freq(idx)
+#             if freq is not None:
+#                 start = idx[-1] + pd.tseries.frequencies.to_offset(freq)
+#                 return pd.date_range(start=start, periods=steps, freq=freq)
+#             if len(idx) >= 2:
+#                 delta = idx[-1] - idx[-2]
+#                 if not isinstance(delta, pd.Timedelta) or delta <= pd.Timedelta(0):
+#                     delta = pd.Timedelta(days=1)
+#                 return pd.date_range(start=idx[-1] + delta, periods=steps, freq=delta)
+#             return pd.date_range(start=idx[-1] + pd.Timedelta(days=1), periods=steps, freq="D")
+#         if np.issubdtype(np.array(idx[-1]).dtype, np.number):
+#             start = int(idx[-1]) + 1
+#             return pd.Index(range(start, start + steps))
+#         return pd.RangeIndex(start=0, stop=steps, step=1)
+
+#     def build_design(y: pd.Series, xrow: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
+#         df = pd.DataFrame(index=y.index)
+
+#         base_lags = [1, 2, 3, 7, 14, 28]
+#         if seasonal and m is not None and m > 1:
+#             base_lags += [m]
+#             if 2 * m < len(y):
+#                 base_lags += [2 * m]
+#         lags = sorted({lag for lag in base_lags if lag < len(y)})
+#         for lag in lags:
+#             df[f"lag{lag}"] = y.shift(lag)
+
+#         roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y)]
+#         s = y.shift(1)
+#         for w in roll_windows:
+#             df[f"roll_mean_{w}"] = s.rolling(w).mean()
+#             df[f"roll_std_{w}"] = s.rolling(w).std()
+
+#         if isinstance(y.index, pd.DatetimeIndex):
+#             di = y.index
+#             df["dow"] = di.weekday
+#             df["month"] = di.month
+#             df["dow_sin"] = np.sin(2 * np.pi * (df["dow"] / 7))
+#             df["dow_cos"] = np.cos(2 * np.pi * (df["dow"] / 7))
+#             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
+#             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
+
+#         # static features (PCA + optional cluster)
+#         if isinstance(xrow, pd.Series):
+#             for c, v in xrow.items():
+#                 df[f"xf_{c}"] = v
+
+#         df = df.dropna()
+#         y_aligned = y.reindex(df.index)
+#         return df, y_aligned
+
+#     def random_params(rng: np.random.Generator):
+#         return dict(
+#             num_leaves=int(rng.choice([31, 63, 127])),
+#             min_data_in_leaf=int(rng.choice([20, 50, 100, 200])),
+#             feature_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_freq=int(rng.choice([0, 1])),
+#             lambda_l1=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             lambda_l2=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             learning_rate=float(rng.choice([0.05, 0.1])),
+#         )
+
+#     def _cast_cluster_category(df: pd.DataFrame):
+#         # ensure consistent categorical type for cluster feature if it exists
+#         if use_cluster and "xf_cluster" in df.columns and cluster_categories is not None:
+#             # robust cast (in case it's float from reindex fill)
+#             s = df["xf_cluster"]
+#             try:
+#                 s = s.astype("Int64")
+#             except Exception:
+#                 pass
+#             df["xf_cluster"] = pd.Categorical(s, categories=cluster_categories)
+
+#     def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+#         rng = np.random.default_rng(seed)
+#         best = dict(score=np.inf, params=None, best_iteration=None, model=None)
+#         use_train_as_valid = len(X_va) < 5
+
+#         _cast_cluster_category(X_tr)
+#         _cast_cluster_category(X_va)
+
+#         cat_cols = []
+#         if use_cluster and "xf_cluster" in X_tr.columns:
+#             cat_cols = ["xf_cluster"]
+
+#         for _ in range(n_iter):
+#             params = random_params(rng)
+#             base = dict(objective="regression", metric="rmse", verbose=-1, **params)
+#             mdl = LGBMRegressor(**base, n_estimators=5000, random_state=seed)
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             mdl.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 eval_metric="rmse",
+#                 categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             score_key = "training" if use_train_as_valid else "valid_0"
+#             score = mdl.best_score_[score_key]["rmse"]
+#             if score < best["score"]:
+#                 best = dict(score=score, params=params,
+#                             best_iteration=mdl.best_iteration_, model=mdl)
+
+#         q_models = {}
+#         for q, key in [(0.05, "q05"), (0.95, "q95")]:
+#             qm = LGBMRegressor(objective="quantile", alpha=q, metric="quantile",
+#                                n_estimators=5000, random_state=seed, **best["params"])
+#             eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+#             qm.fit(
+#                 X_tr, y_tr,
+#                 eval_set=eval_set,
+#                 categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                 callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                            lgb.log_evaluation(period=0)]
+#             )
+#             q_models[key] = dict(model=qm, best_iteration=qm.best_iteration_)
+
+#         return dict(
+#             point=best["model"],
+#             q05=q_models["q05"]["model"],
+#             q95=q_models["q95"]["model"],
+#             params=best["params"],
+#             best_iterations=dict(point=best["best_iteration"],
+#                                  q05=q_models["q05"]["best_iteration"],
+#                                  q95=q_models["q95"]["best_iteration"]),
+#             val_rmse=float(best["score"]),
+#         )
+
+#     def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+#         is_idx = X_hist.index
+#         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_lo   = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_up   = pd.Series(np.nan, index=y_index, dtype=float)
+
+#         _cast_cluster_category(X_hist)
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         pred_mean.loc[is_idx] = models["point"].predict(X_hist, num_iteration=it_point)
+#         if "q05" in models and models["q05"] is not None:
+#             pred_lo.loc[is_idx] = models["q05"].predict(X_hist, num_iteration=it_q05)
+#         if "q95" in models and models["q95"] is not None:
+#             pred_up.loc[is_idx] = models["q95"].predict(X_hist, num_iteration=it_q95)
+#         return pred_mean, pred_lo, pred_up
+
+#     def predict_recursive_future(models,
+#                                 y_hist: pd.Series,
+#                                 X_row: pd.Series,
+#                                 steps: int,
+#                                 seasonal: bool,
+#                                 m: int):
+#         fut_idx = infer_future_index(y_hist.index, steps)
+#         y_ext = y_hist.copy()
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05   = m_iter.get("q05",   getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95   = m_iter.get("q95",   getattr(models.get("q95", None), "best_iteration_", None))
+
+#         features_used = models.get("features_used")
+#         if features_used is None and hasattr(models["point"], "feature_name_"):
+#             features_used = list(models["point"].feature_name_)
+
+#         mean_list, lo_list, up_list = [], [], []
+
+#         for t in range(len(fut_idx)):
+#             df_t = pd.DataFrame(index=[fut_idx[t]])
+
+#             base_lags = [1, 2, 3, 7, 14, 28]
+#             if seasonal and m is not None and m > 1:
+#                 base_lags += [m]
+#                 if 2 * m < len(y_ext):
+#                     base_lags += [2 * m]
+#             lags = sorted({lag for lag in base_lags if lag < len(y_ext)})
+#             for lag in lags:
+#                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
+
+#             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
+#             for w in roll_windows:
+#                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
+#                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
+
+#             if isinstance(y_ext.index, pd.DatetimeIndex):
+#                 d = fut_idx[t]
+#                 dow, month = d.weekday(), d.month
+#                 df_t["dow"] = dow
+#                 df_t["month"] = month
+#                 df_t["dow_sin"] = np.sin(2 * np.pi * (dow / 7))
+#                 df_t["dow_cos"] = np.cos(2 * np.pi * (dow / 7))
+#                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
+#                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
+
+#             if isinstance(X_row, pd.Series):
+#                 for c, v in X_row.items():
+#                     df_t[f"xf_{c}"] = v
+
+#             if features_used is not None:
+#                 # keep old behavior for missing numeric columns (lags/rollings)
+#                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
+
+#             _cast_cluster_category(df_t)
+
+#             if df_t.isna().all(axis=1).item():
+#                 mean_list.append(np.nan)
+#                 lo_list.append(np.nan)
+#                 up_list.append(np.nan)
+#                 continue
+
+#             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
+#             mean_list.append(mean_hat)
+
+#             lo_hat = models["q05"].predict(df_t, num_iteration=it_q05)[0] if "q05" in models and models["q05"] is not None else np.nan
+#             up_hat = models["q95"].predict(df_t, num_iteration=it_q95)[0] if "q95" in models and models["q95"] is not None else np.nan
+#             lo_list.append(lo_hat)
+#             up_list.append(up_hat)
+
+#             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
+
+#         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
+
+#     def assemble_df(y_index, fut_index, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up):
+#         full_index = y_index.append(fut_index)
+#         df = pd.DataFrame(index=full_index,
+#                           columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                           dtype=object)
+#         df.loc[y_index, 'is'] = is_mean.reindex(y_index).astype(float).values
+#         if isinstance(is_lo, pd.Series):
+#             df.loc[y_index, 'is_lower'] = is_lo.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_lower'] = np.nan
+#         if isinstance(is_up, pd.Series):
+#             df.loc[y_index, 'is_upper'] = is_up.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_upper'] = np.nan
+#         df.loc[y_index, ['mean', 'lower', 'upper']] = np.nan
+
+#         to_scalar = lambda v: None if pd.isna(v) else float(v)
+#         df.loc[fut_index, 'mean'] = list(map(to_scalar, fc_mean))
+#         df.loc[fut_index, 'lower'] = list(map(to_scalar, fc_lo))
+#         df.loc[fut_index, 'upper'] = list(map(to_scalar, fc_up))
+#         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
+#         return df
+
+#     def resolve_pretrained_global():
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if "global" in pretrained and isinstance(pretrained["global"], dict):
+#                 return pretrained["global"]
+#         return None
+
+#     def resolve_pretrained_for_series(ts_name: str):
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if ts_name in pretrained:
+#                 return pretrained[ts_name]
+#         return None
+
+#     def models_from_pretrained_bundle(bundle: dict):
+#         return {
+#             "point": bundle.get("point"),
+#             "q05": bundle.get("q05"),
+#             "q95": bundle.get("q95"),
+#             "params": bundle.get("params", getattr(bundle.get("point"), "get_params", lambda: {})()),
+#             "best_iterations": bundle.get("best_iterations", {
+#                 "point": getattr(bundle.get("point", None), "best_iteration_", None),
+#                 "q05": getattr(bundle.get("q05", None), "best_iteration_", None) if bundle.get("q05") is not None else None,
+#                 "q95": getattr(bundle.get("q95", None), "best_iteration_", None) if bundle.get("q95") is not None else None,
+#             }),
+#             "val_rmse": bundle.get("val_rmse", np.nan),
+#             "features_used": bundle.get("features_used", None),
+#         }
+
+#     # ----------------------------
+#     # Train exactly once on pooled dataset (unless pretrained)
+#     # ----------------------------
+#     models_global = None
+#     pretrained_global = resolve_pretrained_global()
+
+#     if pretrained_global is not None and pretrained_global.get("point", None) is not None:
+#         models_global = models_from_pretrained_bundle(pretrained_global)
+#     else:
+#         X_tr_list, y_tr_list = [], []
+#         X_va_list, y_va_list = [], []
+
+#         val_frac = 0.2
+
+#         for ts in Y_fit.columns:
+#             y_fit_ts = Y_fit[ts].dropna()
+#             if y_fit_ts.empty:
+#                 continue
+
+#             # static row for this series (PCA + maybe cluster)
+#             if ts in X_all_fit.index:
+#                 xrow_fit = X_all_fit.loc[ts]
+#             else:
+#                 xrow_fit = pd.Series(dtype=float)
+#                 if use_cluster:
+#                     xrow_fit = pd.Series({"cluster": 0})
+
+#             X_hist_fit, y_hist_fit = build_design(y_fit_ts, xrow_fit)
+
+#             if len(X_hist_fit) < 5:
+#                 continue
+
+#             # time-based split per series (best practice)
+#             n = len(X_hist_fit)
+#             v = max(1, int(np.floor(n * val_frac)))
+#             if n - v < 1:
+#                 v = 1
+#             cut = n - v
+
+#             X_tr_list.append(X_hist_fit.iloc[:cut].reset_index(drop=True))
+#             y_tr_list.append(y_hist_fit.iloc[:cut].reset_index(drop=True))
+#             X_va_list.append(X_hist_fit.iloc[cut:].reset_index(drop=True))
+#             y_va_list.append(y_hist_fit.iloc[cut:].reset_index(drop=True))
+
+#         if len(X_tr_list) > 0:
+#             X_tr = pd.concat(X_tr_list, axis=0, ignore_index=True)
+#             y_tr = pd.concat(y_tr_list, axis=0, ignore_index=True)
+#             X_va = pd.concat(X_va_list, axis=0, ignore_index=True) if len(X_va_list) else X_tr.iloc[:0].copy()
+#             y_va = pd.concat(y_va_list, axis=0, ignore_index=True) if len(y_va_list) else y_tr.iloc[:0].copy()
+
+#             _cast_cluster_category(X_tr)
+#             _cast_cluster_category(X_va)
+
+#             if len(X_tr) >= 5:
+#                 models_global = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+#                 models_global["features_used"] = list(X_tr.columns)
+#             else:
+#                 models_global = None
+
+#     # ----------------------------
+#     # Forecast loop (same output format as before)
+#     # ----------------------------
+#     results = {}
+#     n_series = len(Y_to_pred.columns)
+
+#     log_enabled = False
+#     start_time = _time.time()
+#     log_interval = max(1, min(n_series // 10, 10))
+
+#     for i, ts in enumerate(Y_to_pred.columns):
+#         y = Y_to_pred[ts].dropna()
+
+#         if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
+#             _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
+
+#         if y.empty:
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": pd.DataFrame(columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper']),
+#                 "model": None
+#             }
+#             continue
+
+#         # static row for prediction series (PCA + predicted cluster if available)
+#         if ts in X_all_pred.index:
+#             xrow = X_all_pred.loc[ts]
+#         else:
+#             xrow = pd.Series(dtype=float)
+#             if use_cluster:
+#                 xrow = pd.Series({"cluster": 0})
+
+#         X_hist, y_hist = build_design(y, xrow)
+
+#         if len(X_hist) < 5:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         # Prefer per-series pretrained if provided; otherwise use global model
+#         pretrained_bundle = resolve_pretrained_for_series(ts)
+#         if pretrained_bundle is not None and pretrained_bundle.get("point", None) is not None:
+#             models = models_from_pretrained_bundle(pretrained_bundle)
+#         else:
+#             models = models_global
+
+#         if models is None or models.get("point", None) is None:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         # Align features to what model was trained on
+#         X_hist2 = X_hist.copy()
+#         features_used = models.get("features_used")
+#         if features_used is not None:
+#             X_hist2 = X_hist2.reindex(columns=features_used, fill_value=0.0)
+
+#         _cast_cluster_category(X_hist2)
+
+#         is_mean, is_lo, is_up = predict_insample(models, X_hist2, y.index)
+#         fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+#         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
+
+#         model_bundle = {
+#             "point": models["point"],
+#             "q05": models.get("q05"),
+#             "q95": models.get("q95"),
+#             "params": models.get("params"),
+#             "best_iterations": models.get("best_iterations"),
+#             "val_rmse": models.get("val_rmse"),
+#             "features_used": models.get("features_used", list(X_hist2.columns)),
+#         }
+
+#         results[ts] = {
+#             "model_key": f"LightGBM|{str(steps)}|{ts}",
+#             "forecast": df_fc,
+#             "model": model_bundle
+#         }
+
+#     return results
+
+
+# @register
+# def LightGBM(Y: pd.DataFrame,
+#              steps,
+#              seasonal: bool = True,
+#              m: int = 52,
+#              pretrained=None,
+#              *,
+#              Y_train: pd.DataFrame = None,
+#              **kwargs) -> dict:
+#     try:
+#         import lightgbm as lgb
+#         from lightgbm import LGBMRegressor
+#     except Exception as e:
+#         raise ImportError("LightGBM is not installed. Please run `pip install lightgbm`.") from e
+
+#     import time as _time
+#     import warnings
+
+#     warnings.filterwarnings('ignore', message='.*Only training set found, disabling early stopping.*', category=UserWarning)
+
+#     if pretrained is None:
+#         try:
+#             pretrained = kwargs.get("pretrained")
+#         except Exception:
+#             pass
+#     if Y_train is None:
+#         try:
+#             Y_train = kwargs.get("Y_train")
+#         except Exception:
+#             pass
+
+#     from .helpers import prep_X
+
+#     if isinstance(Y, pd.Series):
+#         Y = Y.to_frame()
+
+#     steps = int(steps)
+
+#     Y_to_pred = Y
+#     Y_fit = Y_train if Y_train is not None else Y_to_pred
+
+#     X_all_fit = prep_X(Y_fit)[3]
+#     if not isinstance(X_all_fit, pd.DataFrame):
+#         raise TypeError("prep_X(Y)[3] must return a pandas.DataFrame with index=series.")
+
+#     X_all_pred = X_all_fit
+#     if Y_train is not None:
+#         try:
+#             X_all_pred = prep_X(Y_to_pred)[3]
+#         except Exception:
+#             X_all_pred = X_all_fit
+
+#     try:
+#         X_all_pred = X_all_pred.reindex(columns=X_all_fit.columns)
+#     except Exception:
+#         pass
+
+#     use_cluster = Y_train is not None
+#     kmeans_model = None
+#     cluster_categories = None
+
+#     if use_cluster:
+#         try:
+#             from sklearn.cluster import KMeans
+#             X_train = X_all_fit.copy()
+
+#             n_ser = len(X_train.index)
+#             list_df_cluster_train = []
+
+#             if n_ser >= 3:
+#                 if n_ser < 30:
+#                     range_cluster = np.arange(2, n_ser - 1)
+#                 else:
+#                     range_cluster = np.arange(max(2, int(np.ceil(n_ser / 100))),
+#                                               int(np.ceil(n_ser / 10)))
+
+#                 for k in range_cluster:
+#                     k = int(k)
+#                     if k < 2 or k >= n_ser:
+#                         continue
+#                     km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+#                     labels = km.fit_predict(X_train.values)
+#                     df_cluster_k = pd.DataFrame(index=X_train.index, data={"cluster": labels})
+#                     list_df_cluster_train.append(df_cluster_k)
+
+#                 if len(list_df_cluster_train) > 0:
+#                     df_cluster_train, k_best = select_best_k(X_train, list_df_cluster_train)
+#                     k_best = int(k_best)
+
+#                     kmeans_model = KMeans(n_clusters=k_best, random_state=42, n_init="auto")
+#                     kmeans_model.fit(X_train.values)
+#                     cluster_categories = list(range(k_best))
+
+#                     X_all_fit = X_all_fit.copy()
+#                     X_all_fit["cluster"] = pd.Series(kmeans_model.labels_, index=X_all_fit.index)
+
+#                     X_all_pred = X_all_pred.copy()
+#                     Xp = X_all_pred.reindex(columns=X_train.columns)
+#                     X_all_pred["cluster"] = pd.Series(kmeans_model.predict(Xp.values), index=X_all_pred.index)
+#                 else:
+#                     use_cluster = False
+#             else:
+#                 use_cluster = False
+
+#         except Exception:
+#             use_cluster = False
+#             kmeans_model = None
+#             cluster_categories = None
+
+#     def infer_future_index(idx: pd.Index, steps: int) -> pd.Index:
+#         if steps <= 0:
+#             return idx[:0]
+#         if isinstance(idx, pd.DatetimeIndex):
+#             freq = pd.infer_freq(idx)
+#             if freq is not None:
+#                 start = idx[-1] + pd.tseries.frequencies.to_offset(freq)
+#                 return pd.date_range(start=start, periods=steps, freq=freq)
+#             if len(idx) >= 2:
+#                 delta = idx[-1] - idx[-2]
+#                 if not isinstance(delta, pd.Timedelta) or delta <= pd.Timedelta(0):
+#                     delta = pd.Timedelta(days=1)
+#                 return pd.date_range(start=idx[-1] + delta, periods=steps, freq=delta)
+#             return pd.date_range(start=idx[-1] + pd.Timedelta(days=1), periods=steps, freq="D")
+#         if np.issubdtype(np.array(idx[-1]).dtype, np.number):
+#             start = int(idx[-1]) + 1
+#             return pd.Index(range(start, start + steps))
+#         return pd.RangeIndex(start=0, stop=steps, step=1)
+
+#     def build_design(y: pd.Series, xrow: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
+#         df = pd.DataFrame(index=y.index)
+
+#         base_lags = [1, 2, 3, 7, 14, 28]
+#         if seasonal and m is not None and m > 1:
+#             base_lags += [m]
+#             if 2 * m < len(y):
+#                 base_lags += [2 * m]
+#         lags = sorted({lag for lag in base_lags if lag < len(y)})
+#         for lag in lags:
+#             df[f"lag{lag}"] = y.shift(lag)
+
+#         roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y)]
+#         s = y.shift(1)
+#         for w in roll_windows:
+#             df[f"roll_mean_{w}"] = s.rolling(w).mean()
+#             df[f"roll_std_{w}"] = s.rolling(w).std()
+
+#         if isinstance(y.index, pd.DatetimeIndex):
+#             di = y.index
+#             df["dow"] = di.weekday
+#             df["month"] = di.month
+#             df["dow_sin"] = np.sin(2 * np.pi * (df["dow"] / 7))
+#             df["dow_cos"] = np.cos(2 * np.pi * (df["dow"] / 7))
+#             df["month_sin"] = np.sin(2 * np.pi * (df["month"] / 12))
+#             df["month_cos"] = np.cos(2 * np.pi * (df["month"] / 12))
+
+#         if isinstance(xrow, pd.Series):
+#             for c, v in xrow.items():
+#                 df[f"xf_{c}"] = v
+
+#         df = df.dropna()
+#         y_aligned = y.reindex(df.index)
+#         return df, y_aligned
+
+#     def random_params(rng: np.random.Generator):
+#         return dict(
+#             num_leaves=int(rng.choice([31, 63, 127])),
+#             min_data_in_leaf=int(rng.choice([20, 50, 100, 200])),
+#             feature_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_fraction=float(rng.choice([0.6, 0.8, 1.0])),
+#             bagging_freq=int(rng.choice([0, 1])),
+#             lambda_l1=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             lambda_l2=float(rng.choice([0.0, 1e-3, 1e-2, 1e-1])),
+#             learning_rate=float(rng.choice([0.05, 0.1])),
+#         )
+
+#     def _cast_cluster_category(df: pd.DataFrame):
+#         if use_cluster and "xf_cluster" in df.columns and cluster_categories is not None:
+#             s = df["xf_cluster"]
+#             try:
+#                 s = s.astype("Int64")
+#             except Exception:
+#                 pass
+#             df["xf_cluster"] = pd.Categorical(s, categories=cluster_categories)
+
+#     def fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42):
+#         rng = np.random.default_rng(seed)
+#         use_train_as_valid = len(X_va) < 5
+
+#         _cast_cluster_category(X_tr)
+#         _cast_cluster_category(X_va)
+
+#         cat_cols = []
+#         if use_cluster and "xf_cluster" in X_tr.columns:
+#             cat_cols = ["xf_cluster"]
+
+#         def _score_from_best_score(best_score_dict: dict, preferred: list[str]) -> float:
+#             for k in preferred:
+#                 if k in best_score_dict:
+#                     return float(best_score_dict[k])
+#             if len(best_score_dict):
+#                 return float(next(iter(best_score_dict.values())))
+#             return float("inf")
+
+#         def _fit_with_random_search(objective: str, metric: str, alpha: float | None, preferred_metrics: list[str]):
+#             best = dict(score=np.inf, params=None, best_iteration=None, model=None)
+
+#             for _ in range(n_iter):
+#                 params = random_params(rng)
+#                 base = dict(objective=objective, metric=metric, verbose=-1, **params)
+#                 if alpha is not None:
+#                     base["alpha"] = float(alpha)
+
+#                 mdl = LGBMRegressor(**base, n_estimators=5000, random_state=seed)
+#                 eval_set = [(X_tr, y_tr)] if use_train_as_valid else [(X_va, y_va)]
+
+#                 mdl.fit(
+#                     X_tr, y_tr,
+#                     eval_set=eval_set,
+#                     eval_metric=metric,
+#                     categorical_feature=cat_cols if len(cat_cols) else "auto",
+#                     callbacks=[lgb.early_stopping(stopping_rounds=200, verbose=False),
+#                                lgb.log_evaluation(period=0)]
+#                 )
+
+#                 score_key = "training" if use_train_as_valid else "valid_0"
+#                 score = _score_from_best_score(mdl.best_score_.get(score_key, {}), preferred_metrics)
+
+#                 if score < best["score"]:
+#                     best = dict(score=score, params=params,
+#                                 best_iteration=mdl.best_iteration_, model=mdl)
+
+#             return best
+
+#         best_point = _fit_with_random_search(
+#             objective="regression",
+#             metric="l1",
+#             alpha=None,
+#             preferred_metrics=["l1", "l2"],
+#         )
+
+#         best_q05 = _fit_with_random_search(
+#             objective="quantile",
+#             metric="quantile",
+#             alpha=0.05,
+#             preferred_metrics=["quantile", "l1"],
+#         )
+
+#         best_q95 = _fit_with_random_search(
+#             objective="quantile",
+#             metric="quantile",
+#             alpha=0.95,
+#             preferred_metrics=["quantile", "l1"],
+#         )
+
+#         return dict(
+#             point=best_point["model"],
+#             q05=best_q05["model"],
+#             q95=best_q95["model"],
+#             params=dict(point=best_point["params"], q05=best_q05["params"], q95=best_q95["params"]),
+#             best_iterations=dict(point=best_point["best_iteration"],
+#                                  q05=best_q05["best_iteration"],
+#                                  q95=best_q95["best_iteration"]),
+#             val_rmse=float(best_point["score"]),
+#             val_quantile=dict(q05=float(best_q05["score"]), q95=float(best_q95["score"])),
+#         )
+
+#     def predict_insample(models, X_hist: pd.DataFrame, y_index: pd.Index):
+#         is_idx = X_hist.index
+#         pred_mean = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_lo = pd.Series(np.nan, index=y_index, dtype=float)
+#         pred_up = pd.Series(np.nan, index=y_index, dtype=float)
+
+#         _cast_cluster_category(X_hist)
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05 = m_iter.get("q05", getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95 = m_iter.get("q95", getattr(models.get("q95", None), "best_iteration_", None))
+
+#         pred_mean.loc[is_idx] = models["point"].predict(X_hist, num_iteration=it_point)
+#         if "q05" in models and models["q05"] is not None:
+#             pred_lo.loc[is_idx] = models["q05"].predict(X_hist, num_iteration=it_q05)
+#         if "q95" in models and models["q95"] is not None:
+#             pred_up.loc[is_idx] = models["q95"].predict(X_hist, num_iteration=it_q95)
+#         return pred_mean, pred_lo, pred_up
+
+#     def predict_recursive_future(models,
+#                                 y_hist: pd.Series,
+#                                 X_row: pd.Series,
+#                                 steps: int,
+#                                 seasonal: bool,
+#                                 m: int):
+#         fut_idx = infer_future_index(y_hist.index, steps)
+#         y_ext = y_hist.copy()
+
+#         m_iter = models.get("best_iterations", {})
+#         it_point = m_iter.get("point", getattr(models["point"], "best_iteration_", None))
+#         it_q05 = m_iter.get("q05", getattr(models.get("q05", None), "best_iteration_", None))
+#         it_q95 = m_iter.get("q95", getattr(models.get("q95", None), "best_iteration_", None))
+
+#         features_used = models.get("features_used")
+#         if features_used is None and hasattr(models["point"], "feature_name_"):
+#             features_used = list(models["point"].feature_name_)
+
+#         mean_list, lo_list, up_list = [], [], []
+
+#         for t in range(len(fut_idx)):
+#             df_t = pd.DataFrame(index=[fut_idx[t]])
+
+#             base_lags = [1, 2, 3, 7, 14, 28]
+#             if seasonal and m is not None and m > 1:
+#                 base_lags += [m]
+#                 if 2 * m < len(y_ext):
+#                     base_lags += [2 * m]
+#             lags = sorted({lag for lag in base_lags if lag < len(y_ext)})
+#             for lag in lags:
+#                 df_t[f"lag{lag}"] = y_ext.iloc[-lag]
+
+#             roll_windows = [w for w in [7, 28, m] if isinstance(w, int) and 2 <= w < len(y_ext)]
+#             for w in roll_windows:
+#                 df_t[f"roll_mean_{w}"] = y_ext.iloc[-w:].mean()
+#                 df_t[f"roll_std_{w}"] = y_ext.iloc[-w:].std()
+
+#             if isinstance(y_ext.index, pd.DatetimeIndex):
+#                 d = fut_idx[t]
+#                 dow, month = d.weekday(), d.month
+#                 df_t["dow"] = dow
+#                 df_t["month"] = month
+#                 df_t["dow_sin"] = np.sin(2 * np.pi * (dow / 7))
+#                 df_t["dow_cos"] = np.cos(2 * np.pi * (dow / 7))
+#                 df_t["month_sin"] = np.sin(2 * np.pi * (month / 12))
+#                 df_t["month_cos"] = np.cos(2 * np.pi * (month / 12))
+
+#             if isinstance(X_row, pd.Series):
+#                 for c, v in X_row.items():
+#                     df_t[f"xf_{c}"] = v
+
+#             if features_used is not None:
+#                 df_t = df_t.reindex(columns=features_used, fill_value=0.0)
+
+#             _cast_cluster_category(df_t)
+
+#             if df_t.isna().all(axis=1).item():
+#                 mean_list.append(np.nan)
+#                 lo_list.append(np.nan)
+#                 up_list.append(np.nan)
+#                 continue
+
+#             mean_hat = models["point"].predict(df_t, num_iteration=it_point)[0]
+#             mean_list.append(mean_hat)
+
+#             lo_hat = models["q05"].predict(df_t, num_iteration=it_q05)[0] if "q05" in models and models["q05"] is not None else np.nan
+#             up_hat = models["q95"].predict(df_t, num_iteration=it_q95)[0] if "q95" in models and models["q95"] is not None else np.nan
+#             lo_list.append(lo_hat)
+#             up_list.append(up_hat)
+
+#             y_ext = pd.concat([y_ext, pd.Series([mean_hat], index=[fut_idx[t]])])
+
+#         return fut_idx, np.array(mean_list), np.array(lo_list), np.array(up_list)
+
+#     def assemble_df(y_index, fut_index, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up):
+#         full_index = y_index.append(fut_index)
+#         df = pd.DataFrame(index=full_index,
+#                           columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                           dtype=object)
+#         df.loc[y_index, 'is'] = is_mean.reindex(y_index).astype(float).values
+#         if isinstance(is_lo, pd.Series):
+#             df.loc[y_index, 'is_lower'] = is_lo.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_lower'] = np.nan
+#         if isinstance(is_up, pd.Series):
+#             df.loc[y_index, 'is_upper'] = is_up.reindex(y_index).astype(float).values
+#         else:
+#             df.loc[y_index, 'is_upper'] = np.nan
+#         df.loc[y_index, ['mean', 'lower', 'upper']] = np.nan
+
+#         to_scalar = lambda v: None if pd.isna(v) else float(v)
+#         df.loc[fut_index, 'mean'] = list(map(to_scalar, fc_mean))
+#         df.loc[fut_index, 'lower'] = list(map(to_scalar, fc_lo))
+#         df.loc[fut_index, 'upper'] = list(map(to_scalar, fc_up))
+#         df.loc[fut_index, ['is', 'is_lower', 'is_upper']] = None
+#         return df
+
+#     def resolve_pretrained_global():
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if "global" in pretrained and isinstance(pretrained["global"], dict):
+#                 return pretrained["global"]
+#         return None
+
+#     def resolve_pretrained_for_series(ts_name: str):
+#         if pretrained is None:
+#             return None
+#         if hasattr(pretrained, "predict"):
+#             return {"point": pretrained}
+#         if isinstance(pretrained, dict):
+#             if "point" in pretrained or "q05" in pretrained or "q95" in pretrained:
+#                 return pretrained
+#             if ts_name in pretrained:
+#                 return pretrained[ts_name]
+#         return None
+
+#     def models_from_pretrained_bundle(bundle: dict):
+#         params_in = bundle.get("params", getattr(bundle.get("point"), "get_params", lambda: {})())
+#         if isinstance(params_in, dict) and not any(k in params_in for k in ["point", "q05", "q95"]):
+#             # backward compatible: a single params dict was stored previously
+#             params_in = dict(point=params_in, q05=params_in, q95=params_in)
+
+#         return {
+#             "point": bundle.get("point"),
+#             "q05": bundle.get("q05"),
+#             "q95": bundle.get("q95"),
+#             "params": params_in,
+#             "best_iterations": bundle.get("best_iterations", {
+#                 "point": getattr(bundle.get("point", None), "best_iteration_", None),
+#                 "q05": getattr(bundle.get("q05", None), "best_iteration_", None) if bundle.get("q05") is not None else None,
+#                 "q95": getattr(bundle.get("q95", None), "best_iteration_", None) if bundle.get("q95") is not None else None,
+#             }),
+#             "val_rmse": bundle.get("val_rmse", np.nan),
+#             "val_quantile": bundle.get("val_quantile", None),
+#             "features_used": bundle.get("features_used", None),
+#         }
+
+#     models_global = None
+#     pretrained_global = resolve_pretrained_global()
+
+#     if pretrained_global is not None and pretrained_global.get("point", None) is not None:
+#         models_global = models_from_pretrained_bundle(pretrained_global)
+#     else:
+#         X_tr_list, y_tr_list = [], []
+#         X_va_list, y_va_list = [], []
+
+#         val_frac = 0.2
+
+#         for ts in Y_fit.columns:
+#             y_fit_ts = Y_fit[ts].dropna()
+#             if y_fit_ts.empty:
+#                 continue
+
+#             if ts in X_all_fit.index:
+#                 xrow_fit = X_all_fit.loc[ts]
+#             else:
+#                 xrow_fit = pd.Series(dtype=float)
+#                 if use_cluster:
+#                     xrow_fit = pd.Series({"cluster": 0})
+
+#             X_hist_fit, y_hist_fit = build_design(y_fit_ts, xrow_fit)
+
+#             if len(X_hist_fit) < 5:
+#                 continue
+
+#             n = len(X_hist_fit)
+#             v = max(1, int(np.floor(n * val_frac)))
+#             if n - v < 1:
+#                 v = 1
+#             cut = n - v
+
+#             X_tr_list.append(X_hist_fit.iloc[:cut].reset_index(drop=True))
+#             y_tr_list.append(y_hist_fit.iloc[:cut].reset_index(drop=True))
+#             X_va_list.append(X_hist_fit.iloc[cut:].reset_index(drop=True))
+#             y_va_list.append(y_hist_fit.iloc[cut:].reset_index(drop=True))
+
+#         if len(X_tr_list) > 0:
+#             X_tr = pd.concat(X_tr_list, axis=0, ignore_index=True)
+#             y_tr = pd.concat(y_tr_list, axis=0, ignore_index=True)
+#             X_va = pd.concat(X_va_list, axis=0, ignore_index=True) if len(X_va_list) else X_tr.iloc[:0].copy()
+#             y_va = pd.concat(y_va_list, axis=0, ignore_index=True) if len(y_va_list) else y_tr.iloc[:0].copy()
+
+#             _cast_cluster_category(X_tr)
+#             _cast_cluster_category(X_va)
+
+#             if len(X_tr) >= 5:
+#                 models_global = fit_models(X_tr, y_tr, X_va, y_va, n_iter=20, seed=42)
+#                 models_global["features_used"] = list(X_tr.columns)
+#             else:
+#                 models_global = None
+
+#     results = {}
+#     n_series = len(Y_to_pred.columns)
+
+#     log_enabled = False
+#     start_time = _time.time()
+#     log_interval = max(1, min(n_series // 10, 10))
+
+#     for i, ts in enumerate(Y_to_pred.columns):
+#         y = Y_to_pred[ts].dropna()
+
+#         if log_enabled and ((i + 1) % log_interval == 0 or (i + 1) == n_series):
+#             _log_fc_progress(i + 1, n_series, "LightGBM", start_time)
+
+#         if y.empty:
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": pd.DataFrame(columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper']),
+#                 "model": None
+#             }
+#             continue
+
+#         if ts in X_all_pred.index:
+#             xrow = X_all_pred.loc[ts]
+#         else:
+#             xrow = pd.Series(dtype=float)
+#             if use_cluster:
+#                 xrow = pd.Series({"cluster": 0})
+
+#         X_hist, y_hist = build_design(y, xrow)
+
+#         if len(X_hist) < 5:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         pretrained_bundle = resolve_pretrained_for_series(ts)
+#         if pretrained_bundle is not None and pretrained_bundle.get("point", None) is not None:
+#             models = models_from_pretrained_bundle(pretrained_bundle)
+#         else:
+#             models = models_global
+
+#         if models is None or models.get("point", None) is None:
+#             fut_idx = infer_future_index(y.index, steps)
+#             empty = pd.DataFrame(index=y.index.append(fut_idx),
+#                                  columns=['is', 'is_lower', 'is_upper', 'mean', 'lower', 'upper'],
+#                                  dtype=object)
+#             empty.loc[y.index, ['mean', 'lower', 'upper']] = np.nan
+#             empty.loc[fut_idx, ['is', 'is_lower', 'is_upper']] = None
+#             results[ts] = {
+#                 "model_key": f"LightGBM|{str(steps)}|{ts}",
+#                 "forecast": empty,
+#                 "model": None
+#             }
+#             continue
+
+#         X_hist2 = X_hist.copy()
+#         features_used = models.get("features_used")
+#         if features_used is not None:
+#             X_hist2 = X_hist2.reindex(columns=features_used, fill_value=0.0)
+
+#         _cast_cluster_category(X_hist2)
+
+#         is_mean, is_lo, is_up = predict_insample(models, X_hist2, y.index)
+#         fut_idx, fc_mean, fc_lo, fc_up = predict_recursive_future(models, y_hist, xrow, steps, seasonal, m)
+#         df_fc = assemble_df(y.index, fut_idx, is_mean, is_lo, is_up, fc_mean, fc_lo, fc_up)
+
+#         model_bundle = {
+#             "point": models["point"],
+#             "q05": models.get("q05"),
+#             "q95": models.get("q95"),
+#             "params": models.get("params"),
+#             "best_iterations": models.get("best_iterations"),
+#             "val_rmse": models.get("val_rmse"),
+#             "val_quantile": models.get("val_quantile", None),
+#             "features_used": models.get("features_used", list(X_hist2.columns)),
+#         }
+
+#         results[ts] = {
+#             "model_key": f"LightGBM|{str(steps)}|{ts}",
+#             "forecast": df_fc,
+#             "model": model_bundle
+#         }
+
+#     return results
 
 
 # def LightGBM(Y: pd.DataFrame,

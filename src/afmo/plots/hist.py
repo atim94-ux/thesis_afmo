@@ -5,9 +5,57 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
+from .style import get_plot_style
+
 # central place to keep consistent sizes and styling
 _MPL_SIZES = dict(title=15, label=12, tick=11)
 
+
+def _mpl_hist_style_kwargs() -> Dict[str, Any]:
+    """Return Matplotlib kwargs for hist/bar styling from the global plot style."""
+    style = get_plot_style()
+    kw: Dict[str, Any] = {}
+    if style.face_color is not None:
+        kw["color"] = style.face_color
+    if style.edge_color is not None:
+        kw["edgecolor"] = style.edge_color
+    return kw
+
+
+def _apply_violin_style(parts) -> None:
+    """Apply global violin styling (bodies + median line) if configured."""
+    style = get_plot_style()
+    try:
+        for pc in parts.get("bodies", []) or []:
+            if style.face_color is not None:
+                pc.set_facecolor(style.face_color)
+            if style.edge_color is not None:
+                pc.set_edgecolor(style.edge_color)
+            pc.set_alpha(0.7)
+    except Exception:
+        pass
+
+    try:
+        med = parts.get("cmedians", None)
+        if med is not None and style.median_color is not None:
+            med.set_color(style.median_color)
+            med.set_linewidth(2)
+    except Exception:
+        pass
+
+    # Style extrema/mean lines to match the configured edge color
+    try:
+        if style.edge_color is not None:
+            for key in ("cbars", "cmins", "cmaxes", "cmeans"):
+                obj = parts.get(key, None)
+                if obj is not None:
+                    obj.set_color(style.edge_color)
+                    try:
+                        obj.set_linewidth(1.5)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
 def _style_axes(ax, *, title: str, xlabel: str, ylabel: str, grid: bool = False):
     ax.set_title(title, fontsize=_MPL_SIZES["title"])
     ax.set_xlabel(xlabel, fontsize=_MPL_SIZES["label"])
@@ -66,16 +114,16 @@ def _flatten_pred_eval(out: dict, split: str) -> pd.DataFrame:
                     })
     return pd.DataFrame(rows)
 
-def _flatten_best_method(out: dict, split: str) -> pd.DataFrame:
+def _flatten_best_method(out: dict, split: str, suffix: str = '') -> pd.DataFrame:
     """Return DataFrame with columns [ts, best_method]."""
-    bm = out["splits"][split]["best_method"]
+    bm = out["splits"][split][f"best_method{suffix}"]
     return pd.DataFrame([{"ts": ts, "best_method": method} for ts, method in bm.items()])
 
-def _flatten_predicted_best_method(out: dict, split: str) -> pd.DataFrame:
+def _flatten_predicted_best_method(out: dict, split: str, suffix: str = '') -> pd.DataFrame:
     """Return DataFrame with columns [ts, best_method_pred] from pred_ranks (lower is better).
     Tie-breaker: pick lexicographically first predictor among ties.
     """
-    rd = out["splits"][split]["rank_deviation"]
+    rd = out["splits"][split][f"rank_deviation{suffix}"]
     pr = (rd or {}).get("per_ts", {}).get("pred_ranks", {})
     rows = []
     for ts, ranks in (pr or {}).items():
@@ -143,10 +191,11 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     vals = d[feature].dropna().to_numpy()
                     if vals.size == 0:
                         continue
-                    fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
+                    scale = 0.85
+                    fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
 
                     weights = np.ones(len(vals)) / len(vals)
-                    ax.hist(vals, bins=40, alpha=0.9, weights=weights)
+                    ax.hist(vals, bins=40, alpha=0.9, weights=weights, **_mpl_hist_style_kwargs())
                     plt.gca().yaxis.set_major_formatter(PercentFormatter(xmax=1))
                     _style_axes(
                         ax,
@@ -170,10 +219,11 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     if vals.size == 0:
                         continue
                     weights = np.ones(len(vals)) / len(vals)
-                    fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
+                    scale = 0.85
+                    fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
                     ax.set_xlim(0, 1)
                     plt.gca().yaxis.set_major_formatter(PercentFormatter(xmax=1))
-                    ax.hist(vals, bins=40, alpha=0.9, weights=weights)
+                    ax.hist(vals, bins=40, alpha=0.9, weights=weights, **_mpl_hist_style_kwargs())
                     _style_axes(
                         ax,
                         title=f"Forecast accuracy: {metric} ({out['config']['model_name']})",
@@ -186,459 +236,486 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             pass
 
         try:
-            df_bm = _flatten_best_method(out, split)
-            #all_preds = _all_predictors_available(out, split)
-            all_preds = predictors
+            df_bm_actual = _flatten_best_method(out, split, '')
+        except:
+            df_bm_actual = None
 
-            # start with zeros for all predictors, then fill actual counts
-            base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-            if not df_bm.empty:
-                vc = df_bm["best_method"].value_counts()
-                base_counts = base_counts.add(vc, fill_value=0).astype(int)
-                base_counts = base_counts.reindex(all_preds)
+        list_ranking_approaches = {'': 'Nearest Neighbour', '_lightgbm': 'LightGBM'}
+        for ranker, name_ranker in list_ranking_approaches.items():
 
-            fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-            xs = np.arange(len(base_counts))
-            ys = base_counts.to_numpy()
-            total = ys.sum()
-            if total > 0:
-                ys_perc = ys / total * 100
-            else:
-                ys_perc = ys  # all zeros
+            try:
+                df_bm = _flatten_best_method(out, split, '')
+                #all_preds = _all_predictors_available(out, split)
+                all_preds = predictors
 
-            ax.bar(xs, ys_perc)
-            ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
+                # start with zeros for all predictors, then fill actual counts
+                base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
+                if not df_bm.empty:
+                    vc = df_bm["best_method"].value_counts()
+                    base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                    base_counts = base_counts.reindex(all_preds)
 
-            # Option 1: label with absolute counts
-            for x, y in zip(xs, ys):
-                if y > 0:
-                    ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
-                            ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
-
-            # Show y-axis in percent
-            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-
-            _style_axes(
-                ax,
-                title=f"Actual best predictor ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Percentage [%]",
-            )
-
-            fig.tight_layout()
-            figs.setdefault(split, {})
-            figs[split].setdefault("best_method", {})
-            figs[split]["best_method"]["distribution_actual"] = fig
-        except KeyError:
-            pass
-
-        try:
-            df_bm = _flatten_predicted_best_method(out, split)
-            #all_preds = _all_predictors_available(out, split)
-            all_preds = predictors
-            # zeros for all predictors, then fill actual predicted counts
-            base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-            if df_bm is not None and not df_bm.empty:
-                vc = df_bm["best_method_pred"].value_counts()
-                base_counts = base_counts.add(vc, fill_value=0).astype(int)
-                base_counts = base_counts.reindex(all_preds)
-
-            ys = base_counts.to_numpy()
-            total = ys.sum()
-            if total > 0:
-                ys_perc = ys / total * 100
-            else:
-                ys_perc = ys  # all zeros
-
-            fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-            xs = np.arange(len(base_counts))
-
-            ax.bar(xs, ys_perc)
-            ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
-
-            # Option 1: label with absolute counts
-            for x, y in zip(xs, ys):
-                if y > 0:
-                    ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
-                            ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
-
-            # Show y-axis in percent
-            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-
-            _style_axes(
-                ax,
-                title=f"Predicted best predictor ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Percentage [%]",
-            )
-            fig.tight_layout()
-            figs.setdefault(split, {})
-            figs[split].setdefault("best_method", {})
-            figs[split]["best_method"]["distribution_pred"] = fig
-        except KeyError:
-            pass
-
-        try:
-            df_bm = _flatten_predicted_best_method(out, split)
-            #all_preds = _all_predictors_available(out, split)
-            all_preds = predictors
-            # zeros for all predictors, then fill actual predicted counts
-            base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-            if df_bm is not None and not df_bm.empty:
-                vc = df_bm["best_method_pred"].value_counts()
-                base_counts = base_counts.add(vc, fill_value=0).astype(int)
-                base_counts = base_counts.reindex(all_preds)
-
-            ys = base_counts.to_numpy()
-            total = ys.sum()
-            if total > 0:
-                ys_perc = ys / total * 100
-            else:
-                ys_perc = ys  # all zeros
-
-            fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-            xs = np.arange(len(base_counts))
-
-            ax.bar(xs, ys_perc)
-            ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
-
-            # Option 1: label with absolute counts
-            for x, y in zip(xs, ys):
-                if y > 0:
-                    ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
-                            ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
-
-            # Show y-axis in percent
-            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-
-            _style_axes(
-                ax,
-                title=f"Predicted best predictor ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Percentage [%]",
-            )
-            fig.tight_layout()
-            figs.setdefault(split, {})
-            figs[split].setdefault("best_method", {})
-            figs[split]["best_method"]["distribution_pred"] = fig
-        except KeyError:
-            pass
-
-        try:
-            df_bm_actual = _flatten_best_method(out, split)
-            df_bm_pred = _flatten_predicted_best_method(out, split)
-
-            all_preds = predictors
-
-            base_actual = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-            base_pred   = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-
-            if df_bm_actual is not None and not df_bm_actual.empty:
-                vc_a = df_bm_actual["best_method"].value_counts()
-                base_actual = base_actual.add(vc_a, fill_value=0).astype(int)
-                base_actual = base_actual.reindex(all_preds)
-
-            if df_bm_pred is not None and not df_bm_pred.empty:
-                vc_p = df_bm_pred["best_method_pred"].value_counts()
-                base_pred = base_pred.add(vc_p, fill_value=0).astype(int)
-                base_pred = base_pred.reindex(all_preds)
-
-            ys_actual = base_actual.to_numpy(dtype=float)
-            ys_pred   = base_pred.to_numpy(dtype=float)
-
-            total_actual = ys_actual.sum()
-            total_pred   = ys_pred.sum()
-
-            if total_actual > 0:
-                perc_actual = ys_actual / total_actual * 100.0
-            else:
-                perc_actual = np.zeros_like(ys_actual)
-
-            if total_pred > 0:
-                perc_pred = ys_pred / total_pred * 100.0
-            else:
-                perc_pred = np.zeros_like(ys_pred)
-
-            # Difference in percentage points (for bar height)
-            diff_perc = perc_pred - perc_actual
-            # Difference in absolute counts (for text labels)
-            diff_counts = (base_pred - base_actual).to_numpy(dtype=int)
-
-            fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-            xs = np.arange(len(all_preds))
-
-            # Bars can be positive or negative (percentage point difference)
-            ax.bar(xs, diff_perc)
-            ax.axhline(0.0, linewidth=1.0)  # zero line
-
-            # Fix y-axis to -100% .. +100%
-            ax.set_ylim(-100, 100)
-            ax.set_yticks(np.linspace(-100, 100, 9))
-
-            ax.set_xticks(xs, [str(p) for p in all_preds], rotation=30, ha="right")
-
-            # Text label: show deviation in counts, not in percentage
-            for x, y_pp, y_cnt in zip(xs, diff_perc, diff_counts):
-                if y_cnt != 0:
-                    ax.text(
-                        x,
-                        y_pp,
-                        f"{y_cnt:+d}",  # e.g. +5 or -3
-                        ha="center",
-                        va="bottom" if y_pp >= 0 else "top",
-                        fontsize=_MPL_SIZES["tick"],
-                    )
-
-            # Format y-axis as percentage (values are percentage points)
-            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-
-            _style_axes(
-                ax,
-                title=f"Deviation predicted - actual best predictor ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Deviation pred - actual [%]",
-            )
-
-            fig.tight_layout()
-            figs.setdefault(split, {})
-            figs[split].setdefault("best_method", {})
-            figs[split]["best_method"]["distribution_diff"] = fig
-        except KeyError:
-            pass
-
-        try:
-            rd = out["splits"][split]["rank_deviation"]
-            hist = rd.get("hist_int", {})
-            if isinstance(hist, dict) and len(hist) > 0:
-                # ensure integer-sorted bins
-                rows = []
-                for k, v in hist.items():
-                    try:
-                        ki = int(k)
-                        vi = int(v)
-                    except Exception:
-                        continue
-                    rows.append((ki, vi))
-                if rows:
-                    # limit rank deviation range based on number of predictors
-                    max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
-                    rows = [(k, v) for (k, v) in rows if -max_dev <= k <= max_dev]
-
-                    rows.sort(key=lambda t: t[0])
-                    devs = [t[0] for t in rows]
-                    counts = [t[1] for t in rows]
-
-                    fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-                    xs = np.arange(len(devs))
-                    ys = np.array(counts, dtype=float)
-                    ys_perc = ys / ys.sum() * 100
-                    ax.bar(xs, ys_perc)
-                    ax.set_xticks(xs, [str(d) for d in devs], rotation=0, ha="center")
-                    for x, count, perc in zip(xs, counts, ys_perc):
-                        if count > 0:
-                            ax.text(
-                                x,
-                                perc,                    # y-position in the same units as bar height
-                                str(int(count)),         # show raw count
-                                ha="center",
-                                va="bottom",
-                                fontsize=_MPL_SIZES["tick"],
-                            )
-                    ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-                    _style_axes(
-                        ax,
-                        title=f"Rank deviation (predicted - actual) ({out['config']['model_name']})",
-                        xlabel="Rank deviation",
-                        ylabel="Count",
-                    )
-                    fig.tight_layout()
-                    figs.setdefault(split, {})
-                    figs[split].setdefault("rank_deviation", {})
-                    figs[split]["best_method"]["rank_deviation"] = fig
-        except KeyError:
-            pass
-
-        try:
-            rd = out["splits"][split]["rank_deviation"]
-            dev_map = ((rd or {}).get("per_ts") or {}).get("deviations", {})
-            meta = (rd or {}).get("meta", {})
-            bin_min = int(meta.get("bin_min", -10))
-            bin_max = int(meta.get("bin_max", 10))
-
-            # collect predictors present across all series
-            predictors = set()
-            for _ts, inner in (dev_map or {}).items():
-                if isinstance(inner, dict):
-                    predictors |= set(inner.keys())
-
-            # limit bin range based on number of predictors
-            if predictors:
-                max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
-                bin_min = max(bin_min, -max_dev)
-                bin_max = min(bin_max, max_dev)
-
-            #figs.setdefault(split, {})
-            figs[split].setdefault("best_method_eval", {})
-            figs[split]["best_method_eval"].setdefault("rank_deviation_all", {})
-
-            bins_sorted = list(range(bin_min, bin_max + 1))
-
-            for predictor in sorted(predictors, key=str):
-                # build integer-binned counts for this predictor
-                counts = {k: 0 for k in bins_sorted}
-                for _ts, inner in dev_map.items():
-                    if not isinstance(inner, dict):
-                        continue
-                    v = inner.get(predictor, None)
-                    if v is None:
-                        continue
-                    try:
-                        dev_int = int(np.rint(float(v)))
-                    except Exception:
-                        continue
-                    # clamp to bin range just in case
-                    dev_int = max(bin_min, min(bin_max, dev_int))
-                    counts[dev_int] = counts.get(dev_int, 0) + 1
-
-                ys = [int(counts.get(k, 0)) for k in bins_sorted]
-                if sum(ys) == 0:
-                    continue
-
-                fig, ax = plt.subplots(figsize=(7, 4.5), facecolor="white")
-                xs = np.arange(len(bins_sorted))
-                ys = np.array(ys, dtype=float)
+                scale = 0.85
+                fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                xs = np.arange(len(base_counts))
+                ys = base_counts.to_numpy()
                 total = ys.sum()
-                ys_perc = ys / total * 100
+                if total > 0:
+                    ys_perc = ys / total * 100
+                else:
+                    ys_perc = ys  # all zeros
 
-                ax.bar(xs, ys_perc)
-                ax.set_xticks(xs, [str(k) for k in bins_sorted], rotation=0, ha="center")
+                ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
+                ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
 
-                for x, y_abs, y_p in zip(xs, ys, ys_perc):
-                    if y_abs > 0:
-                        ax.text(x, y_p, str(int(y_abs)),
+                # Option 1: label with absolute counts
+                for x, y in zip(xs, ys):
+                    if y > 0:
+                        ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
                                 ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
 
+                # Show y-axis in percent
                 ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
 
                 _style_axes(
                     ax,
-                    title=f"Rank deviation (predicted - actual) for {predictor} ({out['config']['model_name']})",
-                    xlabel="Rank deviation",
+                    title=f"Actual best predictor ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
                     ylabel="Percentage [%]",
                 )
 
                 fig.tight_layout()
-                figs[split]["best_method_eval"]["rank_deviation_all"][predictor] = fig
-        except KeyError:
-            pass
+                figs.setdefault(split, {})
+                figs[split].setdefault("best_method", {})
+                figs[split]["best_method"][f"distribution_actual{ranker}"] = fig
+            except KeyError:
+                pass
 
-        from afmo.core.registry import PREDICTORS
-        predictors = list(PREDICTORS.keys())
-        predictors.remove('best_method')
+            try:
+                df_bm = _flatten_predicted_best_method(out, split, ranker)
+                #all_preds = _all_predictors_available(out, split)
+                all_preds = predictors
+                # zeros for all predictors, then fill actual predicted counts
+                base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
+                if df_bm is not None and not df_bm.empty:
+                    vc = df_bm[f"best_method_pred"].value_counts()
+                    base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                    base_counts = base_counts.reindex(all_preds)
 
-        try:
-            rr = out["splits"][split]["rank_deviation"]["per_ts"]["real_ranks"]
-            meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
-            P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+                ys = base_counts.to_numpy()
+                total = ys.sum()
+                if total > 0:
+                    ys_perc = ys / total * 100
+                else:
+                    ys_perc = ys  # all zeros
 
-            ys_by_pred = {p: [] for p in predictors}
-            for _ts, ranks in rr.items():
-                if not isinstance(ranks, dict):
-                    continue
-                for p in predictors:
-                    v = ranks.get(p, None)
-                    if v is None:
+                scale = 0.85
+                fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                xs = np.arange(len(base_counts))
+
+                ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
+                ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
+
+                # Option 1: label with absolute counts
+                for x, y in zip(xs, ys):
+                    if y > 0:
+                        ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
+                                ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
+
+                # Show y-axis in percent
+                ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+
+                _style_axes(
+                    ax,
+                    title=f"Predicted best predictor({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
+                    ylabel="Percentage [%]",
+                )
+                fig.tight_layout()
+                figs.setdefault(split, {})
+                figs[split].setdefault("best_method", {})
+                figs[split]["best_method"][f"distribution_pred{ranker}"] = fig
+            except KeyError:
+                pass
+
+            try:
+                df_bm = _flatten_predicted_best_method(out, split, ranker)
+                #all_preds = _all_predictors_available(out, split)
+                all_preds = predictors
+                # zeros for all predictors, then fill actual predicted counts
+                base_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
+                if df_bm is not None and not df_bm.empty:
+                    vc = df_bm["best_method_pred"].value_counts()
+                    base_counts = base_counts.add(vc, fill_value=0).astype(int)
+                    base_counts = base_counts.reindex(all_preds)
+
+                ys = base_counts.to_numpy()
+                total = ys.sum()
+                if total > 0:
+                    ys_perc = ys / total * 100
+                else:
+                    ys_perc = ys  # all zeros
+
+                scale = 0.85
+                fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                xs = np.arange(len(base_counts))
+
+                ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
+                ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
+
+                # Option 1: label with absolute counts
+                for x, y in zip(xs, ys):
+                    if y > 0:
+                        ax.text(x, ys_perc[np.where(xs == x)[0][0]], str(int(y)),
+                                ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
+
+                # Show y-axis in percent
+                ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+
+                _style_axes(
+                    ax,
+                    title=f"Predicted best predictor ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
+                    ylabel="Percentage [%]",
+                )
+                fig.tight_layout()
+                figs.setdefault(split, {})
+                figs[split].setdefault("best_method", {})
+                figs[split]["best_method"][f"distribution_pred{ranker}"] = fig
+            except KeyError:
+                pass
+
+            try:
+                #df_bm_actual = _flatten_best_method(out, split, ranker)
+                df_bm_pred = _flatten_predicted_best_method(out, split, ranker)
+
+                all_preds = predictors
+
+                base_actual = pd.Series(0, index=pd.Index(all_preds, dtype=object))
+                base_pred   = pd.Series(0, index=pd.Index(all_preds, dtype=object))
+
+                if df_bm_actual is not None and not df_bm_actual.empty:
+                    vc_a = df_bm_actual["best_method"].value_counts()
+                    base_actual = base_actual.add(vc_a, fill_value=0).astype(int)
+                    base_actual = base_actual.reindex(all_preds)
+
+                if df_bm_pred is not None and not df_bm_pred.empty:
+                    vc_p = df_bm_pred["best_method_pred"].value_counts()
+                    base_pred = base_pred.add(vc_p, fill_value=0).astype(int)
+                    base_pred = base_pred.reindex(all_preds)
+
+                ys_actual = base_actual.to_numpy(dtype=float)
+                ys_pred   = base_pred.to_numpy(dtype=float)
+
+                total_actual = ys_actual.sum()
+                total_pred   = ys_pred.sum()
+
+                if total_actual > 0:
+                    perc_actual = ys_actual / total_actual * 100.0
+                else:
+                    perc_actual = np.zeros_like(ys_actual)
+
+                if total_pred > 0:
+                    perc_pred = ys_pred / total_pred * 100.0
+                else:
+                    perc_pred = np.zeros_like(ys_pred)
+
+                # Difference in percentage points (for bar height)
+                diff_perc = perc_pred - perc_actual
+                # Difference in absolute counts (for text labels)
+                diff_counts = (base_pred - base_actual).to_numpy(dtype=int)
+
+                scale = 0.85
+                fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                xs = np.arange(len(all_preds))
+
+                # Bars can be positive or negative (percentage point difference)
+                ax.bar(xs, diff_perc, **_mpl_hist_style_kwargs())
+                ax.axhline(0.0, linewidth=1.0)  # zero line
+
+                # Fix y-axis to -100% .. +100%
+                ax.set_ylim(-100, 100)
+                ax.set_yticks(np.linspace(-100, 100, 9))
+
+                ax.set_xticks(xs, [str(p) for p in all_preds], rotation=30, ha="right")
+
+                # Text label: show deviation in counts, not in percentage
+                for x, y_pp, y_cnt in zip(xs, diff_perc, diff_counts):
+                    if y_cnt != 0:
+                        ax.text(
+                            x,
+                            y_pp,
+                            f"{y_cnt:+d}",  # e.g. +5 or -3
+                            ha="center",
+                            va="bottom" if y_pp >= 0 else "top",
+                            fontsize=_MPL_SIZES["tick"],
+                        )
+
+                # Format y-axis as percentage (values are percentage points)
+                ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+
+                _style_axes(
+                    ax,
+                    title=f"Deviation best predictor ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
+                    ylabel="Pred - actual [%]",
+                )
+
+                fig.tight_layout()
+                figs.setdefault(split, {})
+                figs[split].setdefault("best_method", {})
+                figs[split]["best_method"][f"distribution_diff{ranker}"] = fig
+            except KeyError:
+                pass
+
+            try:
+                rd = out["splits"][split][f"rank_deviation{ranker}"]
+                hist = rd.get("hist_int", {})
+                if isinstance(hist, dict) and len(hist) > 0:
+                    # ensure integer-sorted bins
+                    rows = []
+                    for k, v in hist.items():
+                        try:
+                            ki = int(k)
+                            vi = int(v)
+                        except Exception:
+                            continue
+                        rows.append((ki, vi))
+                    if rows:
+                        # limit rank deviation range based on number of predictors
+                        max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
+                        rows = [(k, v) for (k, v) in rows if -max_dev <= k <= max_dev]
+
+                        rows.sort(key=lambda t: t[0])
+                        devs = [t[0] for t in rows]
+                        counts = [t[1] for t in rows]
+
+                        scale = 0.85
+                        fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                        xs = np.arange(len(devs))
+                        ys = np.array(counts, dtype=float)
+                        ys_perc = ys / ys.sum() * 100
+                        ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
+                        ax.set_xticks(xs, [str(d) for d in devs], rotation=0, ha="center")
+                        for x, count, perc in zip(xs, counts, ys_perc):
+                            if count > 0:
+                                ax.text(
+                                    x,
+                                    perc,                    # y-position in the same units as bar height
+                                    str(int(count)),         # show raw count
+                                    ha="center",
+                                    va="bottom",
+                                    fontsize=_MPL_SIZES["tick"],
+                                )
+                        ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+                        _style_axes(
+                            ax,
+                            title=f"Rank deviation ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                            xlabel="Rank deviation",
+                            ylabel="Percentage [%]",
+                        )
+                        fig.tight_layout()
+                        figs.setdefault(split, {})
+                        figs[split].setdefault("rank_deviation", {})
+                        figs[split]["best_method"][f"rank_deviation{ranker}"] = fig
+            except KeyError:
+                pass
+
+            try:
+                rd = out["splits"][split][f"rank_deviation{ranker}"]
+                dev_map = ((rd or {}).get("per_ts") or {}).get("deviations", {})
+                meta = (rd or {}).get("meta", {})
+                bin_min = int(meta.get("bin_min", -10))
+                bin_max = int(meta.get("bin_max", 10))
+
+                # collect predictors present across all series
+                predictors = set()
+                for _ts, inner in (dev_map or {}).items():
+                    if isinstance(inner, dict):
+                        predictors |= set(inner.keys())
+
+                # limit bin range based on number of predictors
+                if predictors:
+                    max_dev = len(predictors) - 1  # e.g. 7 predictors -> -6..6
+                    bin_min = max(bin_min, -max_dev)
+                    bin_max = min(bin_max, max_dev)
+
+                #figs.setdefault(split, {})
+                figs[split].setdefault("best_method_eval", {})
+                figs[split]["best_method_eval"].setdefault("rank_deviation_all", {})
+
+                bins_sorted = list(range(bin_min, bin_max + 1))
+
+                for predictor in sorted(predictors, key=str):
+                    # build integer-binned counts for this predictor
+                    counts = {k: 0 for k in bins_sorted}
+                    for _ts, inner in dev_map.items():
+                        if not isinstance(inner, dict):
+                            continue
+                        v = inner.get(predictor, None)
+                        if v is None:
+                            continue
+                        try:
+                            dev_int = int(np.rint(float(v)))
+                        except Exception:
+                            continue
+                        # clamp to bin range just in case
+                        dev_int = max(bin_min, min(bin_max, dev_int))
+                        counts[dev_int] = counts.get(dev_int, 0) + 1
+
+                    ys = [int(counts.get(k, 0)) for k in bins_sorted]
+                    if sum(ys) == 0:
                         continue
-                    try:
-                        vf = float(v)
-                        if np.isfinite(vf):
-                            ys_by_pred[p].append(vf)
-                    except Exception:
+
+                    scale = 0.85
+
+                    fig, ax = plt.subplots(figsize=(scale*7, scale*4.5), facecolor="white")
+                    xs = np.arange(len(bins_sorted))
+                    ys = np.array(ys, dtype=float)
+                    total = ys.sum()
+                    ys_perc = ys / total * 100
+
+                    ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
+                    ax.set_xticks(xs, [str(k) for k in bins_sorted], rotation=0, ha="center")
+
+                    for x, y_abs, y_p in zip(xs, ys, ys_perc):
+                        if y_abs > 0:
+                            ax.text(x, y_p, str(int(y_abs)),
+                                    ha="center", va="bottom", fontsize=_MPL_SIZES["tick"])
+
+                    ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+
+                    _style_axes(
+                        ax,
+                        title=f"Rank deviation for {predictor} ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                        xlabel="Rank deviation",
+                        ylabel="Percentage [%]",
+                    )
+
+                    fig.tight_layout()
+                    figs[split]["best_method_eval"][f"rank_deviation_all{ranker}"][predictor] = fig
+            except KeyError:
+                pass
+
+            from afmo.core.registry import PREDICTORS
+            predictors = list(PREDICTORS.keys())
+            predictors.remove('best_method')
+
+            try:
+                rr = out["splits"][split][f"rank_deviation{ranker}"]["per_ts"]["real_ranks"]
+                meta = (out["splits"][split][f"rank_deviation{ranker}"] or {}).get("meta", {})
+                P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+
+                ys_by_pred = {p: [] for p in predictors}
+                for _ts, ranks in rr.items():
+                    if not isinstance(ranks, dict):
                         continue
+                    for p in predictors:
+                        v = ranks.get(p, None)
+                        if v is None:
+                            continue
+                        try:
+                            vf = float(v)
+                            if np.isfinite(vf):
+                                ys_by_pred[p].append(vf)
+                        except Exception:
+                            continue
 
-            data = [ys_by_pred[p] for p in predictors]
+                data = [ys_by_pred[p] for p in predictors]
 
-            fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="white")
-            positions = np.arange(1, len(predictors) + 1)
-            vp = ax.violinplot(
-                data,
-                positions=positions,
-                showmeans=False,
-                showmedians=True,
-                showextrema=False,
-            )
+                scale = 0.85
+                w = min(10, 4 + 0.5 * len(predictors))
+                h = 5
+                fig, ax = plt.subplots(figsize=(scale * w, scale * h), facecolor="white")
 
-            # x-axis with predictor labels
-            ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
+                #fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="white")
+                positions = np.arange(1, len(predictors) + 1)
+                vp = ax.violinplot(
+                    data,
+                    positions=positions,
+                    showmeans=False,
+                    showmedians=True,
+                    showextrema=False,
+                )
+                _apply_violin_style(vp)
 
-            # y-limits to rank range if P known
-            if P and P > 0:
-                ax.set_ylim(0.5, P + 0.5)
+                # x-axis with predictor labels
+                ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
 
-            _style_axes(
-                ax,
-                title=f"Actual ranks ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Actual rank (1 = best)",
-            )
-            fig.tight_layout()
+                # y-limits to rank range if P known
+                if P and P > 0:
+                    ax.set_ylim(0.5, P + 0.5)
 
-            figs[split]["best_method"]["violin_actual"] = fig
-        except KeyError:
-            pass
+                _style_axes(
+                    ax,
+                    title=f"Actual ranks ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
+                    ylabel="Actual rank (1 = best)",
+                )
+                fig.tight_layout()
 
-        try:
-            rr = out["splits"][split]["rank_deviation"]["per_ts"]["pred_ranks"]
-            meta = (out["splits"][split]["rank_deviation"] or {}).get("meta", {})
-            P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+                figs[split]["best_method"][f"violin_actual{ranker}"] = fig
+            except KeyError:
+                pass
 
-            ys_by_pred = {p: [] for p in predictors}
-            for _ts, ranks in rr.items():
-                if not isinstance(ranks, dict):
-                    continue
-                for p in predictors:
-                    v = ranks.get(p, None)
-                    if v is None:
+            try:
+                rr = out["splits"][split][f"rank_deviation{ranker}"]["per_ts"]["pred_ranks"]
+                meta = (out["splits"][split][f"rank_deviation{ranker}"] or {}).get("meta", {})
+                P = int(meta.get("P", 0)) if isinstance(meta.get("P", 0), (int, float)) else 0
+
+                ys_by_pred = {p: [] for p in predictors}
+                for _ts, ranks in rr.items():
+                    if not isinstance(ranks, dict):
                         continue
-                    try:
-                        vf = float(v)
-                        if np.isfinite(vf):
-                            ys_by_pred[p].append(vf)
-                    except Exception:
-                        continue
+                    for p in predictors:
+                        v = ranks.get(p, None)
+                        if v is None:
+                            continue
+                        try:
+                            vf = float(v)
+                            if np.isfinite(vf):
+                                ys_by_pred[p].append(vf)
+                        except Exception:
+                            continue
 
-            data = [ys_by_pred[p] for p in predictors]
+                data = [ys_by_pred[p] for p in predictors]
 
-            fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="white")
-            positions = np.arange(1, len(predictors) + 1)
-            vp = ax.violinplot(
-                data,
-                positions=positions,
-                showmeans=False,
-                showmedians=True,
-                showextrema=False,
-            )
+                scale = 0.85
+                w = min(10, 4 + 0.5 * len(predictors))
+                h = 5
+                fig, ax = plt.subplots(figsize=(scale * w, scale * h), facecolor="white")
 
-            # x-axis with predictor labels
-            ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
+                #fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="white")
+                positions = np.arange(1, len(predictors) + 1)
+                vp = ax.violinplot(
+                    data,
+                    positions=positions,
+                    showmeans=False,
+                    showmedians=True,
+                    showextrema=False,
+                )
+                _apply_violin_style(vp)
 
-            # y-limits to rank range if P known
-            if P and P > 0:
-                ax.set_ylim(0.5, P + 0.5)
+                # x-axis with predictor labels
+                ax.set_xticks(positions, [str(p) for p in predictors], rotation=30, ha="right")
 
-            _style_axes(
-                ax,
-                title=f"Predicted Ranks ({out['config']['model_name']})",
-                xlabel="Predictor",
-                ylabel="Predicted rank (1 = best)",
-            )
-            fig.tight_layout()
+                # y-limits to rank range if P known
+                if P and P > 0:
+                    ax.set_ylim(0.5, P + 0.5)
 
-            figs[split]["best_method"]["violin_predicted"] = fig
-        except KeyError:
-            pass
-        
-    return figs
+                _style_axes(
+                    ax,
+                    title=f"Predicted Ranks ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
+                    xlabel="Predictor",
+                    ylabel="Predicted rank (1 = best)",
+                )
+                fig.tight_layout()
+
+                figs[split]["best_method"][f"violin_predicted{ranker}"] = fig
+            except KeyError:
+                pass
+            
+        return figs
 
 def _yield_from_nested(nested: dict, split: str, group: str, kind: str) -> Iterable[PlotArtifact]:
     block = (nested.get(split) or {}).get(group) or {}

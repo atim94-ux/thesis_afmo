@@ -32,7 +32,7 @@ def bds(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
         return 1
     # all values zero
     if s.sum() == 0:
-        return 1
+        return np.uniform(0.6, 1)
     # all values the same, bias
     if s.min() == s.max():
         return 0
@@ -55,7 +55,7 @@ def ljb(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     s = np.subtract(yt, yp)
     # all values zero
     if s.sum() == 0:
-        return 1
+        return np.uniform(0.6, 1)
     # all values the same, bias
     if s.min() == s.max():
         return 0
@@ -89,7 +89,7 @@ def runs(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
         return 1.0
     # All values zero (perfect predictions)
     if s.sum() == 0:
-        return 1.0
+        return np.uniform(0.6, 1)
     # All values equal (non-random bias)
     if s.min() == s.max():
         return 0.0

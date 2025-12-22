@@ -1467,3 +1467,102 @@ def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
         return float(strength)
     except Exception:
         return None
+
+from typing import List, Tuple
+from sklearn.metrics import davies_bouldin_score, silhouette_score
+
+def _compute_sse(X: pd.DataFrame, labels: pd.Series) -> float:
+    # Computes within-cluster sum of squared errors for given labels
+    X_values = X.values
+    label_values = labels.values
+    sse = 0.0
+    for cl in np.unique(label_values):
+        mask = label_values == cl
+        cluster_points = X_values[mask]
+        if cluster_points.shape[0] == 0:
+            continue
+        centroid = cluster_points.mean(axis=0)
+        diffs = cluster_points - centroid
+        sse += np.sum(diffs ** 2)
+    return float(sse)
+
+def _elbow_k_from_sse(ks: List[int], sses: List[float]) -> int:
+    # Finds the elbow using distance-to-line heuristic
+    x = np.array(ks, dtype=float)
+    y = np.array(sses, dtype=float)
+
+    x1, y1 = x[0], y[0]
+    x2, y2 = x[-1], y[-1]
+
+    line_vec = np.array([x2 - x1, y2 - y1])
+    line_vec_norm = line_vec / np.linalg.norm(line_vec)
+
+    max_dist = -1.0
+    best_k = ks[0]
+
+    for i in range(len(x)):
+        point = np.array([x[i], y[i]])
+        line_point = np.array([x1, y1])
+        point_vec = point - line_point
+        proj_len = np.dot(point_vec, line_vec_norm)
+        proj_point = line_point + proj_len * line_vec_norm
+        dist = np.linalg.norm(point - proj_point)
+        if dist > max_dist:
+            max_dist = dist
+            best_k = ks[i]
+
+    return int(best_k)
+
+def select_best_k(
+    X: pd.DataFrame,
+    clusterings: List[pd.DataFrame]
+) -> Tuple[int, pd.DataFrame]:
+    # Stores results per clustering
+    ks = []
+    sses = []
+    dbs = []
+    sils = []
+
+    for df_cl in clusterings:
+        labels = df_cl["label"]
+        k = labels.nunique()
+        ks.append(k)
+
+        sse = _compute_sse(X, labels)
+        sses.append(sse)
+
+        db = davies_bouldin_score(X.values, labels.values)
+        dbs.append(db)
+
+        if k > 1:
+            sil = silhouette_score(X.values, labels.values)
+        else:
+            sil = -1.0
+        sils.append(sil)
+
+    k_elbow = _elbow_k_from_sse(ks, sses)
+
+    idx_db_best = int(np.argmin(dbs))
+    k_db = ks[idx_db_best]
+
+    idx_sil_best = int(np.argmax(sils))
+    k_sil = ks[idx_sil_best]
+
+    k_avg = int(np.ceil((k_elbow + k_db + k_sil) / 3))
+
+    ks_array = np.array(ks)
+    dists = np.abs(ks_array - k_avg)
+    min_dist = dists.min()
+
+    # indices that have the same minimal distance
+    candidates = np.where(dists == min_dist)[0]
+
+    # pick the one with the largest k
+    closest_idx = candidates[np.argmax(ks_array[candidates])]
+
+    best_k = int(ks_array[closest_idx])
+    best_clustering = clusterings[closest_idx]
+
+    print('CCC ', best_k, k_avg, k_elbow, k_db, k_sil)
+
+    return best_k, best_clustering

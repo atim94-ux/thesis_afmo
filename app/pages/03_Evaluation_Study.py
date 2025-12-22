@@ -26,7 +26,58 @@ def _header_export_button() -> None:
         st.button("Download all plots", disabled=True, help=f"Export error: {e}")
 
 
-def _render_study_results(dict_res: dict) -> None:
+def _strip_plot_titles_from_collector(collector: PlotCollector) -> None:
+    """Remove figure/axes titles from all collected plots.
+
+    This affects both the on-page rendering *and* exported images/PDFs (since it mutates
+    the underlying figure objects).
+    """
+    for art in collector.all():
+        fig = getattr(art, "fig", None)
+        if fig is None:
+            continue
+
+        # Matplotlib
+        if getattr(art, "lib", None) == "mpl":
+            try:
+                # Figure-level title
+                try:
+                    if getattr(fig, "_suptitle", None) is not None:
+                        fig._suptitle.set_text("")
+                except Exception:
+                    pass
+                try:
+                    fig.suptitle("")
+                except Exception:
+                    pass
+
+                # Axes-level titles
+                for ax in getattr(fig, "axes", []) or []:
+                    try:
+                        ax.set_title("")
+                    except Exception:
+                        pass
+            except Exception:
+                # Best-effort only
+                pass
+
+        # Plotly (or other objects with update_layout)
+        else:
+            try:
+                fig.update_layout(title=None)
+            except Exception:
+                pass
+            try:
+                fig.update_layout(title_text=None)
+            except Exception:
+                pass
+            try:
+                fig.update_layout(title={"text": ""})
+            except Exception:
+                pass
+
+
+def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None:
     st.markdown("---")
     st.subheader("Plots")
 
@@ -57,6 +108,10 @@ def _render_study_results(dict_res: dict) -> None:
         case_insensitive=True,   # replace regardless of case
         whole_words=False        # also replace substrings
     )
+
+    # Optionally remove titles from all plots (captions + figure/axes titles).
+    if not show_plot_titles:
+        _strip_plot_titles_from_collector(collector)
     st.session_state["plot_collector"] = collector
 
     # Section labels
@@ -89,14 +144,15 @@ def _render_study_results(dict_res: dict) -> None:
         slot = {"train": col_train, "val": col_val, "test": col_test}
         for art in arts:
             c = slot.get(art.split, col_train)
-            c.caption(f"{art.title}")
+            if show_plot_titles:
+                c.caption(f"{art.title}")
             if art.lib == "plotly":
                 c.plotly_chart(art.fig, use_container_width=True)
             else:
                 c.pyplot(art.fig, use_container_width=True)
 
 
-def _show_study_results(dict_res: dict) -> None:
+def _show_study_results(dict_res: dict, show_plot_titles: bool = True) -> None:
     """Keep non-plot sections from the old page and render plots via the unified path."""
     # Preserve packed results in session for potential reuse
     pack = st.session_state.get("study_results_pack")
@@ -104,7 +160,7 @@ def _show_study_results(dict_res: dict) -> None:
         st.session_state["study_results_pack"] = pack_study_results(dict_res)
 
     # Render the unified plots
-    _render_study_results(dict_res)
+    _render_study_results(dict_res, show_plot_titles=show_plot_titles)
 
 # Always restore raw Python types from whatever we have in session
 def _load_study_results_from_session() -> dict | None:
@@ -143,15 +199,33 @@ def _page():
     header_slot = st.empty()
 
     st.title("Study Evaluation")
+
+    # Page config
+    splitting = False
+    show_plot_titles = False
+    model_name = "LightGBM"  # "AUTOARIMA"  #, "LightGBM"
+    seasonal = True
+
+    # Plot colors (hardcoded)
+    face_color = "#6C7CC3" # "#4A6173" # "#4D0013"
+    edge_color = "#4E598C" #66506A # "#344450" # "#2A000B"
+    median_color = "#F0F2F9" #F4F1F4 # "#E8EDF0" # "#F7D9E0"  # Median line color for violin plots
+    use_grayscale_multi = False  # Use different gray shades when a plot needs multiple colors (e.g., violin_pred)
+    
+    from afmo.plots.style import set_plot_style
+    set_plot_style(
+        face_color=face_color,
+        edge_color=edge_color,
+        median_color=median_color,
+        use_grayscale_multi=use_grayscale_multi,
+    )
+
     if "data" not in st.session_state or "freq" not in st.session_state:
         st.warning("Please load data & frequency first.")
     disabled_btn = not ("data" in st.session_state and "freq" in st.session_state)
 
     if st.button("Perform evaluation study", key="btn_study", disabled=disabled_btn):
-        # set splitting True to calculate only parts of study.
-        splitting = False
-        model_name = "LightGBM" # "AUTOARIMA" #, "LightGBM"
-        seasonal = True
+        # Set splitting True to calculate only parts of the study.
         m = freq_to_periods_per_year(st.session_state["freq"])
         if splitting:
             # test how much splits we must do.
@@ -263,7 +337,7 @@ def _page():
         if st.button("Plot results", key="btn_plot", disabled=disabled_btn):
             with st.spinner("Plot study results ..."):
                 # build plots
-                _show_study_results(results)
+                _show_study_results(results, show_plot_titles=show_plot_titles)
 
     if st.session_state.get("study_results", None) is not None:
         # Render header in reserved slot - button active

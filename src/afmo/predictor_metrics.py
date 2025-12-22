@@ -31,7 +31,7 @@ def abs_diff(x_true, x_pred, x_scale: tuple = (0, 1), **kwargs) -> dict:
     else:
         b = x_pred
     return np.abs(a - b)
-abs_diff.name = "Absolute Deviation"
+abs_diff.name = "Absolute Error"
 
 @register
 def mis(x_true: float,

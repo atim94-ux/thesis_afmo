@@ -10,7 +10,7 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
-from afmo.split import split_df_train_val_test, cut_last_non_na
+from afmo.split import split_df_train_val_test, cut_last_non_na, split_windows
 from afmo.core.registry import FEATURES, FC_MODELS, PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, PREDICTOR_METRICS
 from afmo.features import get_feature_values
 from afmo.fc_models import get_fc_result, get_fc_results
@@ -50,7 +50,7 @@ from afmo.core.registry import (
 )
 
 # payload helper must stay exactly as-is from a caller’s perspective
-def stash_simcv_payload(*, df_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, X_train=None, fc_train=None) -> str:
+def stash_simcv_payload(*, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train) -> str:
     """Serialize payload to a temp file and return its absolute path."""
     path = os.path.join(tempfile.gettempdir(), f"simcv_{uuid4().hex}.pkl")
     with open(path, "wb") as f:
@@ -73,11 +73,17 @@ def make_splits(df: pd.DataFrame, n: int, fc_horizon: int, freq: int) -> Dict[st
 def compute_fc_for_split(df_split: pd.DataFrame,
                          model_name: str,
                          model_params: dict,
-                         fc_horizon: int):
+                         fc_horizon: int,
+                         df_train):
     """
     Compute forecasts per series and return a dict keyed by series name (stringified).
     Uses registry implementation when available, else falls back to get_fc_result.
     """
+    # if model_name == "LightGBM": # if LightGBM, split first train data split once more and train on that to avoid data leakage
+    #     Y_train = split_windows(cut_last_non_na(df_train.loc[:, df_train.columns.str.endswith("_split1")], fc_horizon), n=5, window_length=fc_horizon)
+    #     dict_fc_results = get_fc_results(Y=cut_last_non_na(df_split, fc_horizon), name=model_name, steps=fc_horizon, Y_train=Y_train, **model_params)
+    # else:
+    #     dict_fc_results = get_fc_results(Y=cut_last_non_na(df_split, fc_horizon), name=model_name, steps=fc_horizon, **model_params)
     dict_fc_results = get_fc_results(Y=cut_last_non_na(df_split, fc_horizon), name=model_name, steps=fc_horizon, **model_params)
     return dict_fc_results
 
@@ -168,10 +174,10 @@ def get_features_selected(df_split: pd.DataFrame, fc_horizon: int, freq: int):
     feat_rows = {}
     for ts_name, series in df_train_part.items():
         feat_rows[ts_name] = get_feature_values(series, freq)  # keep original label
-        feat_rows[ts_name] = get_feature_values(series, freq)  # keep original label
     X = pd.DataFrame.from_dict(feat_rows, orient="index")
     X = _sanitize_features_df(X)
 
+    from .features import get_feature_names_by_group
     # Filter to only study group features
     study_features = get_feature_names_by_group('study')
     if study_features:
@@ -246,6 +252,8 @@ def make_predictions(df_split: pd.DataFrame,
             meta_dict = {"_simcv_payload_path": payload_path}
             if meta_model_path:
                 meta_dict["meta_model_path"] = meta_model_path
+
+            print('DEBUG-1 ', df_split[df_split.columns[0]].dropna())
             
             per_ts, dict_info = get_pred_values(
                         name=predictor_name,
@@ -332,9 +340,13 @@ def _rank_with_ties(values: Dict[str, float], reverse: bool) -> Dict[str, float]
     """
     Return average ranks (1 = best) with tie handling.
     reverse=True means higher values rank better.
+    Tie-breaking between equal values is deterministic by predictor name.
     """
     items = list(values.items())
-    items.sort(key=lambda kv: kv[1], reverse=reverse)
+    if reverse:
+        items.sort(key=lambda kv: (-kv[1], kv[0]))
+    else:
+        items.sort(key=lambda kv: (kv[1], kv[0]))
     ranks: Dict[str, float] = {}
     i = 0
     n = len(items)
@@ -348,6 +360,35 @@ def _rank_with_ties(values: Dict[str, float], reverse: bool) -> Dict[str, float]
             ranks[items[k][0]] = avg_rank
         i = j + 1
     return ranks
+
+
+def _dense_rank_with_ties(values: Dict[str, float], reverse: bool) -> Dict[str, int]:
+    """
+    Return dense integer ranks (1 = best) with tie handling.
+    reverse=True means higher values rank better.
+    Tie-breaking between equal values is deterministic by predictor name.
+    """
+    items = list(values.items())
+    if reverse:
+        items.sort(key=lambda kv: (-kv[1], kv[0]))
+    else:
+        items.sort(key=lambda kv: (kv[1], kv[0]))
+
+    ranks: Dict[str, int] = {}
+    current_rank = 1
+    i = 0
+    n = len(items)
+    while i < n:
+        j = i
+        v = items[i][1]
+        while j + 1 < n and items[j + 1][1] == v:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[items[k][0]] = int(current_rank)
+        current_rank += 1
+        i = j + 1
+    return ranks
+
 
 def _utilities_from_ranks(ranks: Dict[str, float]) -> Dict[str, float]:
     """
@@ -790,6 +831,7 @@ def compute_pred_ranks_from_neighbors_avg(*,
 
     comp_test = _composite_scores_per_ts(pred_eval_test, PREDICTOR_METRICS)
     real_ranks_test = {ts: _rank_with_ties(scores, reverse=True) for ts, scores in comp_test.items()}
+    real_best_method_by_ts = {ts: max(sorted(scores.keys()), key=lambda p: scores[p]) for ts, scores in comp_test.items() if scores}
 
     devs_per_ts: Dict[str, Dict[str, float]] = {}
     from collections import defaultdict as _dd
@@ -813,9 +855,394 @@ def compute_pred_ranks_from_neighbors_avg(*,
             "real_ranks": real_ranks_test,
             "pred_ranks": pred_ranks_by_ts,
             "deviations": devs_per_ts,
+            "real_best_method": real_best_method_by_ts,
         },
         "hist_int": full_hist,
     }
+
+
+def _try_import_lightgbm():
+    """Return the imported lightgbm module or None if unavailable."""
+    try:
+        import lightgbm as lgb  # type: ignore
+        return lgb
+    except Exception:
+        return None
+
+def _build_lgbm_rank_dataset(*,
+    pred_eval_val: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    X_val: pd.DataFrame,
+    PREDICTOR_METRICS: Dict[str, Any],
+) -> Tuple[pd.DataFrame, np.ndarray, list[int], list[str]]:
+    """
+    Build a learning-to-rank dataset from validation results.
+
+    Each time series forms one query group and each predictor is one item.
+    Features are the time-series feature vector plus a categorical method_id.
+    Labels are derived from the same rank-based aggregation used elsewhere.
+    """
+    predictors = list(pred_eval_val.keys())
+    if not predictors:
+        return pd.DataFrame(), np.array([], dtype=int), [], []
+
+    X_val_s = _sanitize_features_df(X_val)
+    feature_cols = list(X_val_s.columns)
+
+    comp_val = _composite_scores_per_ts(pred_eval_val, PREDICTOR_METRICS)  # {ts: {pred: score}}
+    P = len(predictors)
+
+    rows = []
+    labels = []
+    groups: list[int] = []
+    ts_included: list[str] = []
+
+    method_to_id = {p: i for i, p in enumerate(predictors)}
+
+    method_cols = [f"method__{p}" for p in predictors]
+
+    for ts_key, score_map in comp_val.items():
+        try:
+            x_row = _loc_flexible(X_val_s, ts_key)
+        except Exception:
+            continue
+
+        scores = {}
+        for p in predictors:
+            v = score_map.get(p, float("-inf"))
+            if v is None or (isinstance(v, float) and (math.isnan(v) or math.isinf(v))):
+                v = float("-1e9")
+            scores[p] = float(v)
+
+        ranks = _dense_rank_with_ties(scores, reverse=True)
+        ts_features = pd.Series(x_row, index=feature_cols).to_numpy(dtype=float, copy=False)
+
+        for p in predictors:
+            onehot = np.zeros(P, dtype=float)
+            onehot[method_to_id[p]] = 1.0
+            rows.append(np.concatenate([ts_features, onehot], axis=0))
+            r = ranks.get(p, P)
+            r_int = int(r)
+            labels.append(int(P - r_int))
+
+        groups.append(P)
+        ts_included.append(str(ts_key))
+
+    if not rows:
+        return pd.DataFrame(), np.array([], dtype=int), [], []
+
+    X_lr = pd.DataFrame(
+        np.vstack(rows),
+        columns=feature_cols + method_cols,
+    )
+    y_lr = np.asarray(labels, dtype=np.int32)
+
+    return X_lr, y_lr, groups, predictors
+
+def _fit_lgbm_ranker(*,
+    X_lr: pd.DataFrame,
+    y_lr: np.ndarray,
+    groups: list[int],
+    random_state: int = 42,
+):
+    """Fit a LightGBM ranker on the provided learning-to-rank dataset."""
+    lgb = _try_import_lightgbm()
+    if lgb is None:
+        return None
+
+    if X_lr is None or X_lr.empty or y_lr is None or y_lr.size == 0 or not groups:
+        return None
+
+    # LightGBM ranking expects integer labels
+    y_lr = np.asarray(y_lr, dtype=np.int32)
+
+    max_label = int(y_lr.max()) if y_lr.size else 0
+    label_gain = [int((1 << i) - 1) for i in range(max_label + 1)]
+
+    ranker = lgb.LGBMRanker(
+        objective="lambdarank",
+        metric="ndcg",
+        n_estimators=300,
+        learning_rate=0.05,
+        num_leaves=31,
+        min_data_in_leaf=1,
+        subsample=0.9,
+        colsample_bytree=0.9,
+        random_state=random_state,
+        label_gain=label_gain,
+        n_jobs=1,
+    )
+
+    ranker.fit(
+        X_lr,
+        y_lr,
+        group=groups,
+    )
+    return ranker
+
+def _predict_lgbm_scores(*,
+    ranker,
+    X_test: pd.DataFrame,
+    predictors: list[str],
+    train_cols: list[str],
+) -> Dict[str, Dict[str, float]]:
+    """
+    Predict method scores for each test time series.
+    Returns {ts_key: {predictor: score}}.
+    """
+    if ranker is None or X_test is None or X_test.empty or not predictors or not train_cols:
+        return {}
+
+    ts_feature_cols = [c for c in train_cols if not str(c).startswith("method__")]
+    method_cols = [c for c in train_cols if str(c).startswith("method__")]
+
+    X_test_s = _sanitize_features_df(X_test).reindex(columns=ts_feature_cols, fill_value=0.0)
+
+    method_to_id = {c[len("method__"):]: i for i, c in enumerate(method_cols)}
+    P = len(method_cols)
+
+    rows = []
+    ts_keys = []
+    for ts in X_test_s.index:
+        try:
+            x_row = _loc_flexible(X_test_s, ts)
+        except Exception:
+            continue
+        ts_features = pd.Series(x_row, index=ts_feature_cols).to_numpy(dtype=float, copy=False)
+        for p in predictors:
+            onehot = np.zeros(P, dtype=float)
+            idx = method_to_id.get(p)
+            if idx is not None:
+                onehot[idx] = 1.0
+            rows.append(np.concatenate([ts_features, onehot], axis=0))
+        ts_keys.append(str(ts))
+
+    if not rows or not ts_keys:
+        return {}
+
+    X_rows = pd.DataFrame(np.vstack(rows), columns=ts_feature_cols + method_cols)
+    X_rows = X_rows.reindex(columns=train_cols, fill_value=0.0)
+
+    scores = ranker.predict(X_rows)
+    scores = np.asarray(scores, dtype=float)
+
+    out_scores: Dict[str, Dict[str, float]] = {}
+    offset = 0
+    step = len(predictors)
+    for ts in ts_keys:
+        block = scores[offset:offset + step]
+        offset += step
+        out_scores[ts] = {p: float(block[i]) for i, p in enumerate(predictors)}
+
+    return out_scores
+
+def compute_best_method_eval_from_scores(*,
+    score_map_by_ts: Dict[str, Dict[str, float]],
+    best_method_test: Dict[str, str],
+) -> Dict[str, Any]:
+    """
+    Evaluate a score-based best-method selector against the oracle best_method_test.
+    """
+    by_ts: Dict[str, Any] = {}
+    n_test = 0
+    top1_hits = 0
+    mrr_sum = 0.0
+    hit_at_k_counts = {1: 0, 3: 0, 5: 0}
+
+    for ts_key, scores in score_map_by_ts.items():
+        ts_key = str(ts_key)
+        actual = best_method_test.get(ts_key)
+        if actual is None:
+            continue
+
+        ranked = sorted(scores.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)
+        detailed = []
+        first_match_rank = None
+        for rank, (pred_name, score) in enumerate(ranked, start=1):
+            agree = (pred_name == actual)
+            detailed.append({
+                "predictor": pred_name,
+                "rank": rank,
+                "score": float(score),
+                "agree": bool(agree),
+            })
+            if agree and first_match_rank is None:
+                first_match_rank = rank
+
+        top1_agree = detailed[0]["agree"] if detailed else False
+        rr = 1.0 / first_match_rank if isinstance(first_match_rank, int) and first_match_rank > 0 else 0.0
+
+        n_test += 1
+        if top1_agree:
+            top1_hits += 1
+        if rr > 0:
+            mrr_sum += rr
+        for K in hit_at_k_counts.keys():
+            if any(d["agree"] for d in detailed[:K]):
+                hit_at_k_counts[K] += 1
+
+        by_ts[ts_key] = {
+            "actual": actual,
+            "predicted_ranking": detailed,
+            "top1_agree": bool(top1_agree),
+            "first_match_rank": first_match_rank,
+        }
+
+    summary = {
+        "n_test": n_test,
+        "top1_accuracy": (top1_hits / n_test) if n_test else None,
+        "mrr": (mrr_sum / n_test) if n_test else None,
+        "hit_at_k": {str(k): (v / n_test) if n_test else None for k, v in hit_at_k_counts.items()},
+    }
+
+    return {"by_ts": by_ts, "summary": summary}
+
+def compute_rank_deviation_from_scores(*,
+    score_map_by_ts: Dict[str, Dict[str, float]],
+    pred_eval_test: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    PREDICTOR_METRICS: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Compare predicted ranks from score_map_by_ts to real composite ranks from pred_eval_test.
+    Returns a dict with per-series ranks and a histogram over integer deviations (pred − real).
+    """
+    predictors = list(pred_eval_test.keys())
+    P = len(predictors)
+    if not predictors:
+        return {"per_ts": {"real_ranks": {}, "pred_ranks": {}, "deviations": {}}, "hist_int": {}}
+
+    comp_test = _composite_scores_per_ts(pred_eval_test, PREDICTOR_METRICS)
+    real_ranks_test = {ts: _rank_with_ties(scores, reverse=True) for ts, scores in comp_test.items()}
+    real_best_method_by_ts = {ts: max(sorted(scores.keys()), key=lambda p: scores[p]) for ts, scores in comp_test.items() if scores}
+
+    pred_ranks_by_ts: Dict[str, Dict[str, float]] = {}
+    for ts, scores in score_map_by_ts.items():
+        s = {p: float(scores.get(p, float("-inf"))) for p in predictors}
+        pred_ranks_by_ts[str(ts)] = _rank_with_ties(s, reverse=True)
+
+    devs_per_ts: Dict[str, Dict[str, float]] = {}
+    from collections import defaultdict as _dd
+    hist_int = _dd(int)
+
+    default_rank = float(P)
+    for ts, real_ranks in real_ranks_test.items():
+        predr = pred_ranks_by_ts.get(str(ts), {})
+        inner: Dict[str, float] = {}
+        for m in predictors:
+            r_real = real_ranks.get(m)
+            if r_real is None:
+                continue
+            r_pred = float(predr.get(m, default_rank))
+            dev = r_pred - float(r_real)
+            inner[m] = dev
+            hist_int[str(int(np.rint(dev)))] += 1
+        devs_per_ts[str(ts)] = inner
+
+    full_hist = {str(k): int(hist_int.get(str(k), 0)) for k in range(-(P - 1), (P - 1) + 1)}
+    return {
+        "per_ts": {
+            "real_ranks": real_ranks_test,
+            "pred_ranks": pred_ranks_by_ts,
+            "deviations": devs_per_ts,
+            "real_best_method": real_best_method_by_ts,
+        },
+        "hist_int": full_hist,
+    }
+
+
+def _oracle_best_method_from_pred_eval(*,
+    pred_eval_split: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    PREDICTOR_METRICS: Dict[str, Any],
+) -> Dict[str, str]:
+    """
+    Compute the oracle best method per time series from pred_eval, using the same composite scoring.
+    Tie-breaking is deterministic by predictor name.
+    """
+    if not pred_eval_split:
+        return {}
+
+    comp = _composite_scores_per_ts(pred_eval_split, PREDICTOR_METRICS)
+    out: Dict[str, str] = {}
+    for ts_key, scores in comp.items():
+        if not scores:
+            continue
+        items = []
+        for p, v in scores.items():
+            try:
+                fv = float(v)
+            except Exception:
+                fv = float("-1e9")
+            if math.isnan(fv) or math.isinf(fv):
+                fv = float("-1e9")
+            items.append((p, fv))
+        if not items:
+            continue
+        items.sort(key=lambda kv: (-kv[1], kv[0]))
+        out[str(ts_key)] = items[0][0]
+    return out
+
+def compute_best_method_lightgbm_for_test(*,
+    X_val: pd.DataFrame,
+    pred_eval_val: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    X_test: pd.DataFrame,
+    best_method_test: Dict[str, str],
+    pred_eval_test: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
+    PREDICTOR_METRICS: Dict[str, Any],
+    random_state: int = 42,
+) -> Tuple[Dict[str, str], Dict[str, Any], Dict[str, Any]]:
+    """
+    Train a LightGBM ranker on the validation split and predict the best method for the test split.
+    Returns (best_method_lightgbm, best_method_lightgbm_eval, rank_deviation_lightgbm).
+    """
+    lgb = _try_import_lightgbm()
+    if lgb is None:
+        return {}, {"error": "lightgbm_not_available"}, {"error": "lightgbm_not_available"}
+
+    X_lr, y_lr, groups, predictors = _build_lgbm_rank_dataset(
+        pred_eval_val=pred_eval_val,
+        X_val=X_val,
+        PREDICTOR_METRICS=PREDICTOR_METRICS,
+    )
+    if X_lr.empty or y_lr.size == 0 or not groups or not predictors:
+        return {}, {"error": "no_training_data"}, {"error": "no_training_data"}
+
+    train_cols = list(X_lr.columns)
+
+    ranker = _fit_lgbm_ranker(X_lr=X_lr, y_lr=y_lr, groups=groups, random_state=random_state)
+    if ranker is None:
+        return {}, {"error": "ranker_fit_failed"}, {"error": "ranker_fit_failed"}
+
+    score_map_by_ts = _predict_lgbm_scores(
+        ranker=ranker,
+        X_test=X_test,
+        predictors=predictors,
+        train_cols=train_cols,
+    )
+
+    best_map: Dict[str, str] = {}
+    for ts_key, scores in score_map_by_ts.items():
+        if not scores:
+            continue
+        best_map[str(ts_key)] = sorted(scores.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[0][0]
+
+    oracle_best_method_test = _oracle_best_method_from_pred_eval(
+        pred_eval_split=pred_eval_test,
+        PREDICTOR_METRICS=PREDICTOR_METRICS,
+    )
+    eval_dict = compute_best_method_eval_from_scores(
+        score_map_by_ts=score_map_by_ts,
+        best_method_test=oracle_best_method_test,
+    )
+    rank_dev = compute_rank_deviation_from_scores(
+        score_map_by_ts=score_map_by_ts,
+        pred_eval_test=pred_eval_test,
+        PREDICTOR_METRICS=PREDICTOR_METRICS,
+    )
+
+    return best_map, eval_dict, rank_dev
+
+
+
+
 
 
 # Associations: Spearman & Partial Spearman (rank-residualization)
@@ -1460,7 +1887,6 @@ def run_experiment_split(df: pd.DataFrame,
                 df_split=df_split,
                 df_train=out["splits"]["train"]["df"],
                 X_train=out["splits"]["train"]["X_train"], #X,
-                X_train=out["splits"]["train"]["X_train"], #X,
                 X_raw=out["splits"]["train"]["X_raw"],
                 X_reduced=out["splits"]["train"]["X_reduced"],
                 pca_pipe=out["splits"]["train"]["pca_pipe"],
@@ -1551,6 +1977,20 @@ def run_experiment_split(df: pd.DataFrame,
             
         out["splits"]["test"]["rank_deviation"] = rank_dev
 
+
+        # LightGBM ranking model for best-method selection
+        with timed("best_method_lightgbm"):
+            best_method_lgbm, best_method_lgbm_eval, rank_dev_lgbm = compute_best_method_lightgbm_for_test(
+                X_val=out["splits"]["val"]["X_target"],
+                pred_eval_val=out["splits"]["val"]["pred_eval"],
+                X_test=out["splits"]["test"]["X_target"],
+                best_method_test=out["splits"]["test"]["best_method"],
+                pred_eval_test=out["splits"]["test"]["pred_eval"],
+                PREDICTOR_METRICS=PREDICTOR_METRICS,
+            )
+        out["splits"]["test"]["best_method_lightgbm"] = best_method_lgbm
+        out["splits"]["test"]["best_method_lightgbm_eval"] = best_method_lgbm_eval
+        out["splits"]["test"]["rank_deviation_lightgbm"] = rank_dev_lgbm
     return out
 
 
@@ -1635,7 +2075,7 @@ def run_experiment(df: pd.DataFrame,
         
         _notify(split_name.upper(), f"Computing forecasts ({n_split_series} series)", base_progress)
         with timed(f"{split_name}: fc"):
-            fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon)
+            fc = compute_fc_for_split(df_split, model_name, model_params, fc_horizon, splits['train'])
         with timed(f"{split_name}: fc_eval"):
             fc_eval = evaluate_fc(df_split, fc, METRICS, fc_horizon)
         
@@ -1661,36 +2101,36 @@ def run_experiment(df: pd.DataFrame,
                 "X_sel": X_sel,
             }
         
-        # Train meta-learning model on TRAIN split (to avoid data leakage)
-        if split_name == "train":
-            _notify("TRAIN", "Training meta-learning model", 0.10)
-            with timed(f"{split_name}: meta_learning_train"):
-                from afmo.meta_trainer import train_and_save_meta_model
+        # # Train meta-learning model on TRAIN split (to avoid data leakage)
+        # if split_name == "train":
+        #     _notify("TRAIN", "Training meta-learning model", 0.10)
+        #     with timed(f"{split_name}: meta_learning_train"):
+        #         from afmo.meta_trainer import train_and_save_meta_model
                 
-                # Create a temporary file for the model
-                with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp:
-                    meta_model_path = tmp.name
+        #         # Create a temporary file for the model
+        #         with tempfile.NamedTemporaryFile(suffix='.pkl', delete=False) as tmp:
+        #             meta_model_path = tmp.name
                 
-                print(f"\n[META-LEARNING] Training on TRAIN split ({n_split_series} series)...")
-                training_results = train_and_save_meta_model(
-                    data=df_split,
-                    target_model_family=model_name,
-                    target_output_name="meta_model",
-                    horizon=fc_horizon,
-                    ground_truth_mode="fast",
-                    n_windows=5,
-                    model_path=meta_model_path,
-                    n_jobs=-1
-                )
+        #         print(f"\n[META-LEARNING] Training on TRAIN split ({n_split_series} series)...")
+        #         training_results = train_and_save_meta_model(
+        #             data=df_split,
+        #             target_model_family=model_name,
+        #             target_output_name="meta_model",
+        #             horizon=fc_horizon,
+        #             ground_truth_mode="fast",
+        #             n_windows=5,
+        #             model_path=meta_model_path,
+        #             n_jobs=-1
+        #         )
                 
-                # Store the model path for VAL/TEST splits
-                if training_results.get('model_path'):
-                    out["meta_model_path"] = training_results['model_path']
-                    print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
-                else:
-                    error_msg = training_results.get('error', 'Unknown error')
-                    print(f"[META-LEARNING] Warning: Training failed - {error_msg}")
-                    out["meta_model_path"] = None
+        #         # Store the model path for VAL/TEST splits
+        #         if training_results.get('model_path'):
+        #             out["meta_model_path"] = training_results['model_path']
+        #             print(f"[META-LEARNING] Model saved to: {out['meta_model_path']}")
+        #         else:
+        #             error_msg = training_results.get('error', 'Unknown error')
+        #             print(f"[META-LEARNING] Warning: Training failed - {error_msg}")
+        #             out["meta_model_path"] = None
         
         # for val and test only
         if split_name != "train":
@@ -1791,7 +2231,7 @@ def run_experiment(df: pd.DataFrame,
             dict_nearest_ts[str(ts)] = find_nearest_series_euclidean(
                 feat_val,
                 x_ts,
-                k=len(out["splits"]["val"]["df"].columns),
+                k=max(4, min(30, int(np.ceil(len(out["splits"]["val"]["df"].columns) * 0.1)))), # len(out["splits"]["val"]["df"].columns)
             )
     out["splits"]["test"]["nearest_ts_val"] = dict_nearest_ts
 
@@ -1815,6 +2255,20 @@ def run_experiment(df: pd.DataFrame,
         
     out["splits"]["test"]["rank_deviation"] = rank_dev
 
+
+    # LightGBM ranking model for best-method selection
+    with timed("best_method_lightgbm"):
+        best_method_lgbm, best_method_lgbm_eval, rank_dev_lgbm = compute_best_method_lightgbm_for_test(
+            X_val=out["splits"]["val"]["X_target"],
+            pred_eval_val=out["splits"]["val"]["pred_eval"],
+            X_test=out["splits"]["test"]["X_target"],
+            best_method_test=out["splits"]["test"]["best_method"],
+            pred_eval_test=out["splits"]["test"]["pred_eval"],
+            PREDICTOR_METRICS=PREDICTOR_METRICS,
+        )
+    out["splits"]["test"]["best_method_lightgbm"] = best_method_lgbm
+    out["splits"]["test"]["best_method_lightgbm_eval"] = best_method_lgbm_eval
+    out["splits"]["test"]["rank_deviation_lightgbm"] = rank_dev_lgbm
     # Final summary
     total_elapsed = time.perf_counter() - experiment_start
     _notify("DONE", f"Completed in {total_elapsed:.1f}s", 1.0)
@@ -1832,4 +2286,11 @@ def run_experiment(df: pd.DataFrame,
             print(f"[EVAL STUDY]   {method}: {count} ({pct:.1f}%)")
     print(f"{'='*60}\n")
 
+    # make dict thinner
+    # for train, val and test
+    for count_split, (split_name, df_split) in enumerate(splits.items()):
+        ts_keys = list(out["splits"][split_name]["fc"].keys())
+        for ts_key in ts_keys:
+            del out["splits"][split_name]["fc"][ts_key]["model"]
+        
     return out
