@@ -265,12 +265,162 @@ def split_windows(
 #     return pd.concat(blocks, axis=1)
 
 
+# def split_df_train_val_test(
+#     df: pd.DataFrame,
+#     n: int = 5,
+#     fc_horizon: int = 26,
+#     freq: int = 52,
+#     n_freq: float = 2.75, # 2.5,
+# ):
+#     """
+#     Build rolling-like train/val/test windows from a single time series such that:
+#       - windows may overlap within train/val/test,
+#       - but the final `fc_horizon` points (target horizon) of Train/Val/Test do NOT overlap in time.
+
+#     Window length is fixed via frequency:
+#         L = round(freq * n_freq)
+
+#     NEW (requested): Only the TRAIN windows are adjusted to use the full available history:
+#       - the OLDEST train window starts at index 0,
+#       - the NEWEST train window stays unchanged (same end index as before),
+#       - intermediate train windows are evenly spaced by their start indices between these two.
+#     Validation and Test windows remain unchanged.
+
+#     Parameters
+#     ----------
+#     df : pd.DataFrame
+#         Input time series as a dataframe.
+#     n : int
+#         Number of rolling windows per split (train/val/test).
+#     fc_horizon : int
+#         Forecast horizon; last `fc_horizon` points of each window are the target horizon.
+#     freq : int
+#         Base frequency (e.g., 52 for weekly seasonality).
+#     n_freq : float
+#         Number of frequencies included in each window. Window length is round(freq * n_freq).
+
+#     Returns
+#     -------
+#     df_train, df_val, df_test : pd.DataFrame
+#         Concatenated windows for train/val/test; each window is suffixed by `_split{i}`.
+#         Note: split numbering follows the internal end-index ordering (split1 = newest).
+#     """
+#     T = len(df)
+#     if T == 0:
+#         raise ValueError("Empty dataframe.")
+#     if n <= 0:
+#         raise ValueError("n must be positive.")
+#     if fc_horizon <= 0:
+#         raise ValueError("fc_horizon must be positive.")
+#     if freq <= 0:
+#         raise ValueError("freq must be positive.")
+#     if n_freq <= 0:
+#         raise ValueError("n_freq must be positive.")
+
+#     # Fixed window length from frequency specification
+#     ts_length = int(round(freq * n_freq))
+#     if ts_length <= 0:
+#         raise ValueError("Computed window length must be at least 1.")
+#     if ts_length > T:
+#         raise ValueError(f"Computed window length {ts_length} exceeds series length T={T}.")
+
+#     # Remaining room after one window plus two safety gaps (train->val, val->test),
+#     # each safety gap is exactly fc_horizon to prevent overlap of target horizons across splits.
+#     remaining = T - ts_length - 2 * fc_horizon
+#     if remaining <= 0:
+#         raise ValueError("Time series too short: need T > window_length + 2*fc_horizon.")
+
+#     # Choose the largest feasible inner step such that we can place n windows in each split.
+#     if n == 1:
+#         step = 1
+#     else:
+#         step = remaining // (3 * (n - 1))
+#         if step < 1:
+#             raise ValueError("Time series too short to place the requested number of windows.")
+#         step = int(step)
+
+#     # Build end indices (exclusive) for test windows (newest -> oldest)
+#     test_ends = [T - i * step for i in range(n)]
+#     earliest_test_end = test_ends[-1]
+
+#     # Validation ends at least fc_horizon earlier than the earliest test end
+#     val_first_end = earliest_test_end - fc_horizon
+#     val_ends = [val_first_end - i * step for i in range(n)]
+#     earliest_val_end = val_ends[-1]
+
+#     # Train ends at least fc_horizon earlier than the earliest validation end
+#     train_first_end = earliest_val_end - fc_horizon
+#     train_ends = [train_first_end - i * step for i in range(n)]  # newest -> oldest
+
+#     # ---- NEW: adjust ONLY the training windows to use full history ----
+#     def adjust_train_ends_to_use_full_history(train_ends_list, L, n_windows):
+#         """
+#         Adjust ONLY training windows so that:
+#           - oldest train window starts at 0,
+#           - newest train window stays unchanged,
+#           - intermediate starts are evenly spaced between them.
+
+#         Input/Output end indices are 0-based and exclusive, ordered newest -> oldest.
+#         """
+#         if n_windows <= 1:
+#             return train_ends_list
+
+#         newest_end = train_ends_list[0]
+#         newest_start = newest_end - L
+#         if newest_start <= 0:
+#             # Newest window already starts at 0 (or cannot be shifted earlier).
+#             return train_ends_list
+
+#         # Evenly space start indices from 0 (oldest) to newest_start (newest).
+#         starts_oldest_to_newest = [
+#             int(round((newest_start) * i / (n_windows - 1))) for i in range(n_windows)
+#         ]
+#         starts_oldest_to_newest[0] = 0
+#         starts_oldest_to_newest[-1] = newest_start
+
+#         # Ensure monotonicity after rounding (overlaps are allowed).
+#         for i in range(1, n_windows):
+#             if starts_oldest_to_newest[i] < starts_oldest_to_newest[i - 1]:
+#                 starts_oldest_to_newest[i] = starts_oldest_to_newest[i - 1]
+
+#         ends_oldest_to_newest = [s + L for s in starts_oldest_to_newest]
+#         return list(reversed(ends_oldest_to_newest))  # newest -> oldest
+
+#     train_ends = adjust_train_ends_to_use_full_history(train_ends, ts_length, n)
+
+#     def make_window(end_idx: int, length: int) -> pd.DataFrame:
+#         start_idx = end_idx - length
+#         if start_idx < 0:
+#             raise ValueError("Computed window start is negative. Time series too short.")
+#         win = df.iloc[start_idx:end_idx].copy()
+#         return win.ffill().bfill()
+
+#     df_train = pd.DataFrame()
+#     df_val = pd.DataFrame()
+#     df_test = pd.DataFrame()
+
+#     for i, e in enumerate(train_ends, start=1):
+#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
+#         df_train = pd.concat([df_train, win], axis=1)
+
+#     for i, e in enumerate(val_ends, start=1):
+#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
+#         df_val = pd.concat([df_val, win], axis=1)
+
+#     for i, e in enumerate(test_ends, start=1):
+#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
+#         df_test = pd.concat([df_test, win], axis=1)
+
+#     return df_train, df_val, df_test
+
+
+
 def split_df_train_val_test(
     df: pd.DataFrame,
     n: int = 5,
     fc_horizon: int = 26,
     freq: int = 52,
-    n_freq: float = 2.75, # 2.5,
+    n_freq: float = 2.75,
 ):
     """
     Build rolling-like train/val/test windows from a single time series such that:
@@ -280,11 +430,15 @@ def split_df_train_val_test(
     Window length is fixed via frequency:
         L = round(freq * n_freq)
 
-    NEW (requested): Only the TRAIN windows are adjusted to use the full available history:
+    Training windows are adjusted to use the full available history:
       - the OLDEST train window starts at index 0,
-      - the NEWEST train window stays unchanged (same end index as before),
+      - the NEWEST train window remains unchanged (same end index as before),
       - intermediate train windows are evenly spaced by their start indices between these two.
-    Validation and Test windows remain unchanged.
+    Validation and Test windows are unchanged.
+
+    IMPORTANT CHANGE (requested):
+      - Split numbering is now chronological: `_split1` is the OLDEST window,
+        `_split{n}` is the NEWEST window (for train/val/test respectively).
 
     Parameters
     ----------
@@ -302,8 +456,8 @@ def split_df_train_val_test(
     Returns
     -------
     df_train, df_val, df_test : pd.DataFrame
-        Concatenated windows for train/val/test; each window is suffixed by `_split{i}`.
-        Note: split numbering follows the internal end-index ordering (split1 = newest).
+        Concatenated windows for train/val/test; each window is suffixed by `_split{i}` where
+        i increases with recency (split1 = oldest, split{n} = newest).
     """
     T = len(df)
     if T == 0:
@@ -341,23 +495,23 @@ def split_df_train_val_test(
 
     # Build end indices (exclusive) for test windows (newest -> oldest)
     test_ends = [T - i * step for i in range(n)]
-    earliest_test_end = test_ends[-1]
+    earliest_test_end = test_ends[-1]  # oldest test window end
 
     # Validation ends at least fc_horizon earlier than the earliest test end
     val_first_end = earliest_test_end - fc_horizon
     val_ends = [val_first_end - i * step for i in range(n)]
-    earliest_val_end = val_ends[-1]
+    earliest_val_end = val_ends[-1]  # oldest val window end
 
     # Train ends at least fc_horizon earlier than the earliest validation end
     train_first_end = earliest_val_end - fc_horizon
     train_ends = [train_first_end - i * step for i in range(n)]  # newest -> oldest
 
-    # ---- NEW: adjust ONLY the training windows to use full history ----
+    # ---- Adjust ONLY the training windows to use full history ----
     def adjust_train_ends_to_use_full_history(train_ends_list, L, n_windows):
         """
         Adjust ONLY training windows so that:
-          - oldest train window starts at 0,
-          - newest train window stays unchanged,
+          - the oldest train window starts at 0,
+          - the newest train window stays unchanged,
           - intermediate starts are evenly spaced between them.
 
         Input/Output end indices are 0-based and exclusive, ordered newest -> oldest.
@@ -373,7 +527,7 @@ def split_df_train_val_test(
 
         # Evenly space start indices from 0 (oldest) to newest_start (newest).
         starts_oldest_to_newest = [
-            int(round((newest_start) * i / (n_windows - 1))) for i in range(n_windows)
+            int(round(newest_start * i / (n_windows - 1))) for i in range(n_windows)
         ]
         starts_oldest_to_newest[0] = 0
         starts_oldest_to_newest[-1] = newest_start
@@ -384,7 +538,7 @@ def split_df_train_val_test(
                 starts_oldest_to_newest[i] = starts_oldest_to_newest[i - 1]
 
         ends_oldest_to_newest = [s + L for s in starts_oldest_to_newest]
-        return list(reversed(ends_oldest_to_newest))  # newest -> oldest
+        return list(reversed(ends_oldest_to_newest))  # back to newest -> oldest
 
     train_ends = adjust_train_ends_to_use_full_history(train_ends, ts_length, n)
 
@@ -395,123 +549,21 @@ def split_df_train_val_test(
         win = df.iloc[start_idx:end_idx].copy()
         return win.ffill().bfill()
 
-    df_train = pd.DataFrame()
-    df_val = pd.DataFrame()
-    df_test = pd.DataFrame()
+    def concat_windows_chronological(ends_newest_to_oldest, length: int) -> pd.DataFrame:
+        """
+        Create windows and suffix them so that:
+          - split1 = oldest
+          - split{n} = newest
+        """
+        out_df = pd.DataFrame()
+        ends_oldest_to_newest = list(reversed(ends_newest_to_oldest))
+        for i, e in enumerate(ends_oldest_to_newest, start=1):
+            win = make_window(e, length).add_suffix(f"_split{i}")
+            out_df = pd.concat([out_df, win], axis=1)
+        return out_df
 
-    for i, e in enumerate(train_ends, start=1):
-        win = make_window(e, ts_length).add_suffix(f"_split{i}")
-        df_train = pd.concat([df_train, win], axis=1)
-
-    for i, e in enumerate(val_ends, start=1):
-        win = make_window(e, ts_length).add_suffix(f"_split{i}")
-        df_val = pd.concat([df_val, win], axis=1)
-
-    for i, e in enumerate(test_ends, start=1):
-        win = make_window(e, ts_length).add_suffix(f"_split{i}")
-        df_test = pd.concat([df_test, win], axis=1)
+    df_train = concat_windows_chronological(train_ends, ts_length)
+    df_val   = concat_windows_chronological(val_ends, ts_length)
+    df_test  = concat_windows_chronological(test_ends, ts_length)
 
     return df_train, df_val, df_test
-
-
-# def split_df_train_val_test(
-#     df: pd.DataFrame,
-#     n: int = 5,
-#     fc_horizon: int = 26,
-#     step_unit: int = 52,
-#     base_blocks: int = 4,
-# ):
-#     """
-#     Build rolling-like train/val/test windows from a single time series
-#     such that:
-#       - windows themselves may overlap (within train, within val, within test),
-#       - but the final fc_horizon points (the backtest target part) of train,
-#         val and test do not overlap in time.
-#     The function tries to keep the window length as large as possible,
-#     starting from base_blocks * step_unit, and reduces it in step_unit
-#     increments if there is not enough room.
-#     """
-#     T = len(df)
-#     if T == 0:
-#         raise ValueError("Empty dataframe.")
-
-#     # start from the largest candidate window length
-#     ts_length = min(base_blocks * step_unit, T)
-
-#     chosen_len = None
-#     chosen_step = None
-
-#     # search for a window length and an inner step that fit into the series
-#     # layout idea:
-#     #   [ ... train windows ... ][ ... val windows ... ][ ... test windows ... ]
-#     # test windows are at the very end, val is fc_horizon before the earliest test,
-#     # train is fc_horizon before the earliest val
-#     while ts_length > 0 and chosen_len is None:
-#         # remaining space after one window and two safety gaps train->val, val->test
-#         remaining = T - ts_length - 2 * fc_horizon
-#         if remaining <= 0:
-#             ts_length -= step_unit
-#             continue
-
-#         if n == 1:
-#             # if we only want one window per split, we can always step by 1
-#             chosen_len = ts_length
-#             chosen_step = 1
-#             break
-
-#         # we need room to shift n windows in each of the 3 splits
-#         # with step = s this costs 3 * (n-1) * s
-#         max_step = remaining // (3 * (n - 1))
-#         if max_step >= 1:
-#             chosen_len = ts_length
-#             chosen_step = max_step
-#             break
-
-#         ts_length -= step_unit
-
-#     if chosen_len is None:
-#         raise ValueError("Time series too short for the requested setup.")
-
-#     ts_length = chosen_len
-#     step = chosen_step
-
-#     # build end indices (exclusive) for test windows
-#     test_ends = [T - i * step for i in range(n)]
-#     earliest_test_end = test_ends[-1]
-
-#     # val windows must end at least fc_horizon earlier than the earliest test window
-#     val_first_end = earliest_test_end - fc_horizon
-#     val_ends = [val_first_end - i * step for i in range(n)]
-#     earliest_val_end = val_ends[-1]
-
-#     # train windows must end at least fc_horizon earlier than the earliest val window
-#     train_first_end = earliest_val_end - fc_horizon
-#     train_ends = [train_first_end - i * step for i in range(n)]
-
-#     def make_window(end_idx: int, length: int) -> pd.DataFrame:
-#         start_idx = end_idx - length
-#         win = df.iloc[start_idx:end_idx].copy() # .reset_index(drop=True)
-#         # forward/backward fill to avoid NaNs if there are any
-#         return win.ffill().bfill()
-
-#     df_train = pd.DataFrame()
-#     df_val = pd.DataFrame()
-#     df_test = pd.DataFrame()
-
-#     for i, e in enumerate(train_ends, start=1):
-#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
-#         df_train = pd.concat([df_train, win], axis=1)
-
-#     for i, e in enumerate(val_ends, start=1):
-#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
-#         df_val = pd.concat([df_val, win], axis=1)
-
-#     for i, e in enumerate(test_ends, start=1):
-#         win = make_window(e, ts_length).add_suffix(f"_split{i}")
-#         df_test = pd.concat([df_test, win], axis=1)
-
-#     # for dfx in (df_train, df_val, df_test):
-#     #     dfx.columns = [f"ts{i+1}" for i in range(dfx.shape[1])]
-
-#     return df_train, df_val, df_test
-

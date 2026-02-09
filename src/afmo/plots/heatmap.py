@@ -581,8 +581,8 @@ def assoc(out: dict, split: Split) -> Iterable[PlotArtifact]:
     sp = assoc.get("spearman") or {}
     # Baselines
     fc_eval_vs_features(sp, "Spearman")
-    pred_vs_features(sp, "Spearman")
-    pred_vs_fc(sp, "Spearman")
+    #pred_vs_features(sp, "Spearman")
+    #pred_vs_fc(sp, "Spearman")
     predictor_vs_features_from_pred_eval(sp, "Spearman")
     predictor_vs_fc_eval_from_pred_eval(sp, "Spearman")
     # aggregated variants
@@ -963,7 +963,7 @@ def _collect_pred_long(out: dict, split: Split) -> pd.DataFrame:
 def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
     Grouped violin plots of predicted FC scores by predictor.
-    One figure per fc_metric; within each predictor draw 3 violins: mean, lower, upper.
+    One figure per fc_metric; within each predictor draw 3 violins: point, int. low, int. upper.
     """
     arts: list[PlotArtifact] = []
 
@@ -977,8 +977,14 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
         if df_long.empty:
             return []
 
+        stat_label_map = {
+            "mean": "point",
+            "lower": "int. low",
+            "upper": "int. upper",
+        }
+
         # Base font size for all text elements in these plots
-        BASE_FONTSIZE = 12
+        BASE_FONTSIZE = 14 # 12
 
         fc_metrics = [m for m in df_long["fc_metric"].unique().tolist() if isinstance(m, str)]
         for fc in fc_metrics:
@@ -1007,12 +1013,14 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                 if HAS_SNS:
                     import seaborn as sns
 
+                    stat_order_raw = ["mean", "lower", "upper"]
+
                     sns.violinplot(
                         data=df_fc,
                         x="predictor",
                         y="value",
                         hue="stat",
-                        hue_order=["mean", "lower", "upper"],
+                        hue_order=stat_order_raw,
                         dodge=True,
                         cut=0,
                         scale="width",
@@ -1021,8 +1029,10 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         ax=ax,
                     )
 
-                    # Place legend below the plot (avoid undefined "handles" -> use existing legend handles)
+                    # Place legend below the plot and map raw stat labels to display labels
                     handles, labels = ax.get_legend_handles_labels()
+                    labels = [stat_label_map.get(lbl, lbl) for lbl in labels]
+
                     leg = ax.get_legend()
                     if leg is not None:
                         leg.remove()
@@ -1037,25 +1047,8 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     )
                     fig.subplots_adjust(bottom=0.28)
 
-                    # sns.boxplot(
-                    #     data=df_fc,
-                    #     x="predictor",
-                    #     y="value",
-                    #     hue="stat",
-                    #     hue_order=["mean", "lower", "upper"],
-                    #     dodge=True,
-                    #     showcaps=False,
-                    #     boxprops={"facecolor": "none", "edgecolor": "none"},
-                    #     whiskerprops={"linewidth": 0},
-                    #     showfliers=True,
-                    #     ax=ax,
-                    #     legend=False,
-                    # )
-
                 else:
-                    # Fallback: draw violins grouped by stat (mean/lower/upper)
-                    # and use predictors as legend entries.
-
+                    # Fallback: draw violins grouped by stat and use predictors as legend entries.
                     from afmo.core.registry import PREDICTORS
 
                     predictors = list(PREDICTORS.keys())
@@ -1065,14 +1058,14 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     # Only keep predictors that actually appear in df_fc
                     preds = [p for p in predictors if (df_fc["predictor"] == p).any()]
                     if not preds:
-                        # fallback to whatever is in df_fc if registry does not match
+                        # Fallback to whatever is in df_fc if registry does not match
                         preds = sorted(df_fc["predictor"].unique(), key=str)
 
-                    # Keep the original order of stats
-                    stat_order = ["mean", "lower", "upper"]
+                    stat_order_raw = ["mean", "lower", "upper"]
+                    stat_order_display = [stat_label_map[s] for s in stat_order_raw]
 
                     # x-axis: one group per stat
-                    centers = np.arange(len(stat_order), dtype=float)
+                    centers = np.arange(len(stat_order_raw), dtype=float)
 
                     # Total horizontal span per group (all predictors within one stat)
                     group_spread = 0.7
@@ -1107,7 +1100,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     # For each predictor, draw one violin per stat at shifted positions
                     for j, p in enumerate(preds):
                         data_p = []
-                        for s in stat_order:
+                        for s in stat_order_raw:
                             arr = df_fc[
                                 (df_fc["predictor"] == p) &
                                 (df_fc["stat"] == s)
@@ -1130,11 +1123,11 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                             body.set_edgecolor("black")
                             body.set_alpha(0.7)
 
-                    # x-axis now shows the stats
+                    # x-axis now shows the mapped stat labels
                     ax.set_xticks(centers)
-                    ax.set_xticklabels(stat_order)
+                    ax.set_xticklabels(stat_order_display)
 
-                    # Legend now shows predictors, in the same order as used for colors
+                    # Legend shows predictors
                     from matplotlib.patches import Patch
                     handles = [Patch(facecolor=pred_colors[p], alpha=0.7, label=p) for p in preds]
                     ax.legend(
@@ -1154,7 +1147,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     ax.yaxis.set_major_locator(mticker.AutoLocator())
                     ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
 
-                # Labels and title (font sizes are controlled via rc_context above)
+                # Labels and title
                 ax.set_title(f"{fc} ({out['config']['model_name']})")
                 ax.set_xlabel("Predicted level")
                 ax.set_ylabel(f"Predicted {fc}")
@@ -1171,6 +1164,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
         pass
 
     return arts
+
 
 def pred_eval_violins(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
@@ -1641,8 +1635,8 @@ def pred_interval_quality(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
                         arts.append(
                             PlotArtifact(
-                                id=f"bar_pred_interval_coverage_{metric_id}_{split}",
-                                title=f"Prediction intervals: coverage of realized values ({metric_label})",
+                                id=f"bar_pred_interval_non-coverage_{metric_id}_{split}",
+                                title=f"Prediction intervals: Non-coverage of realized values ({metric_label})",
                                 kind="violin/pred_eval_detail",
                                 split=split,
                                 fig=fig3,

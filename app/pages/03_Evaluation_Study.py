@@ -87,6 +87,8 @@ def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None
         PlotKind.PRED_HIST,
         PlotKind.SCATTER_FEATURES,
         PlotKind.SCATTER_CLUSTER,
+        PlotKind.SCATTER_PRED,
+        PlotKind.SCATTER_PRED_EVAL,
         PlotKind.HIST_CLUSTER,
         PlotKind.LINE_FEATURES,
         PlotKind.VIOLIN_PRED,
@@ -121,6 +123,8 @@ def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None
         PlotKind.PRED_HIST: "Prediction histograms",
         PlotKind.SCATTER_FEATURES: "Scatter of Features",
         PlotKind.SCATTER_CLUSTER: "Clustering assignment",
+        PlotKind.SCATTER_PRED: "Scatter of Predictions",
+        PlotKind.SCATTER_PRED_EVAL: "Scatter of Predictions vs. Eval",
         PlotKind.HIST_CLUSTER: "Histogram of clusters",
         PlotKind.LINE_FEATURES: "Line plots of octant time series",
         PlotKind.VIOLIN_PRED: "Prediction violins (mean/lower/upper)",
@@ -203,7 +207,7 @@ def _page():
     # Page config
     splitting = False
     show_plot_titles = False
-    model_name = "LightGBM"  # "AUTOARIMA"  #, "LightGBM"
+    model_name = "AUTOARIMA"  # "AUTOARIMA"  #, "LightGBM"
     seasonal = True
 
     # Plot colors (hardcoded)
@@ -283,13 +287,15 @@ def _page():
                     progress_bar.progress(min(progress, 1.0))
                 
                 status_container.text("Initializing...")
+                # set dir for evaluation summary (plots will be saved there)
+                save_dir = r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
                 dict_res = run_experiment(
                     df=st.session_state["data"],
                     freq=m,
                     fc_horizon=26,
                     n=5,
                     model_name=model_name,
-                    model_params={'m': m, 'seasonal': seasonal},
+                    model_params={'m': m, 'seasonal': seasonal, '_fc_eval_summary_dir': save_dir},
                     progress_callback=update_progress
                 )
                 

@@ -11,9 +11,12 @@ from typing import Optional
 from functools import lru_cache
 import pickle
 from pathlib import Path
+import re
+import json
+import hashlib
+from itertools import product
 import numpy as np
 import pandas as pd
-from joblib import Parallel, delayed
 from joblib import Parallel, delayed
 
 from .core.registry import PREDICTORS, register_predictor as register
@@ -21,6 +24,7 @@ from .core.registry import FC_METRICS_SCORES
 from .core.registry import FEATURES
 from afmo.features import get_feature_values
 from afmo.fc_metrics_scores import get_metric_value
+from afmo.predictor_metrics import get_pred_metric_value
 from afmo.fc_models import get_fc_result, get_fc_results
 from afmo.split import split_windows, cut_last_non_na
 from afmo.split import split_windows, cut_last_non_na
@@ -30,9 +34,6 @@ import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
 
-# ============================================================
-# MODEL CACHING (Optimization #5: LRU Cache for loaded models)
-# ============================================================
 
 @lru_cache(maxsize=8)
 def _load_meta_model_cached(path: str) -> dict:
@@ -883,6 +884,1113 @@ def rolling_cv(Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_
     return out, {}
 rolling_cv.name = "RollingCV"
 
+
+
+_TUNED_PREDICTOR_CACHE = {
+    "sim_cv": {},
+    "cl_kmeans_cv": {},
+    "cl_hier_cv": {},
+    "cl_density_cv": {},
+    "meta_lightgbm": {},
+}
+
+
+def _safe_float(x):
+    try:
+        v = float(x)
+    except Exception:
+        return np.nan
+    return v if np.isfinite(v) else np.nan
+
+
+
+def _parse_split_idx(name) -> int | None:
+    s = str(name)
+    patterns = [
+        r"_feat_(\d+)$",
+        r"_split(\d+)$",
+        r"_window_(\d+)$",
+        r"_(\d+)$",
+    ]
+    for pat in patterns:
+        m = re.search(pat, s)
+        if m:
+            try:
+                return int(m.group(1))
+            except Exception:
+                continue
+    return None
+
+
+def _split_train_opt_keys(keys, train_frac: float = 2.0 / 3.0):
+    key_list = [str(k) for k in list(keys)]
+    parsed = [(k, _parse_split_idx(k)) for k in key_list]
+    idx_vals = [i for _k, i in parsed if i is not None]
+
+    if not idx_vals:
+        n = len(key_list)
+        if n <= 1:
+            return key_list, []
+        cut = max(1, int(np.floor(n * train_frac)))
+        cut = min(cut, n - 1)
+        return key_list[:cut], key_list[cut:]
+
+    unique_idx = sorted(set(idx_vals))
+    if len(unique_idx) <= 1:
+        return key_list, []
+
+    cut_count = int(np.floor(len(unique_idx) * train_frac))
+    cut_count = max(1, min(cut_count, len(unique_idx) - 1))
+
+    train_idx = set(unique_idx[:cut_count])
+    opt_idx = set(unique_idx[cut_count:])
+
+    train = [k for k, i in parsed if i in train_idx]
+    opt = [k for k, i in parsed if i in opt_idx]
+
+    if not train or not opt:
+        n = len(key_list)
+        if n <= 1:
+            return key_list, []
+        cut = max(1, int(np.floor(n * train_frac)))
+        cut = min(cut, n - 1)
+        return key_list[:cut], key_list[cut:]
+
+    return train, opt
+
+
+def _cache_key(predictor_name: str, Y_train: pd.DataFrame, fc_horizon: int, model_name: str, model_params: dict):
+    payload = {
+        "predictor": str(predictor_name),
+        "columns": [str(c) for c in list(Y_train.columns)],
+        "shape": [int(Y_train.shape[0]), int(Y_train.shape[1])],
+        "fc_horizon": int(fc_horizon),
+        "model_name": str(model_name),
+        "model_params": model_params,
+    }
+    digest = hashlib.md5(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    return digest
+
+
+def _sanitize_feature_df(X: pd.DataFrame) -> pd.DataFrame:
+    Xn = X.copy()
+    for c in Xn.columns:
+        Xn[c] = pd.to_numeric(Xn[c], errors="coerce")
+    Xn = Xn.replace([np.inf, -np.inf], np.nan)
+    med = Xn.median(axis=0, numeric_only=True)
+    med = med.fillna(0.0)
+    Xn = Xn.fillna(med)
+    return Xn
+
+
+def _extract_neighbor_names(neigh_obj):
+    if neigh_obj is None:
+        return []
+
+    if isinstance(neigh_obj, pd.DataFrame):
+        if neigh_obj.empty:
+            return []
+        if len(neigh_obj.index) > 0:
+            return [str(k) for k in list(neigh_obj.index)]
+        if neigh_obj.shape[1] > 0:
+            return [str(v) for v in neigh_obj.iloc[:, 0].tolist()]
+        return []
+
+    if isinstance(neigh_obj, pd.Series):
+        return [str(k) for k in list(neigh_obj.index)]
+
+    if isinstance(neigh_obj, dict):
+        return [str(k) for k in neigh_obj.keys()]
+
+    if isinstance(neigh_obj, (list, tuple, np.ndarray, pd.Index)):
+        out = []
+        for it in list(neigh_obj):
+            if isinstance(it, dict):
+                key = it.get("ts") or it.get("series") or it.get("name") or it.get("key") or it.get("id")
+                if key is not None:
+                    out.append(str(key))
+                continue
+            if isinstance(it, (list, tuple)) and len(it) >= 1:
+                out.append(str(it[0]))
+            else:
+                out.append(str(it))
+        return out
+
+    return [str(neigh_obj)]
+
+
+def _empty_cluster_target(index_like):
+    return pd.DataFrame(index=list(index_like), columns=["label"], dtype=float)
+
+
+def _compute_train_fc_dict(*, Y_train: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, fc_train, n_windows: int = 10):
+    if fc_train is None:
+        dict_df_fc = {}
+        for window in range(int(n_windows)):
+            part = Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")]
+            if part.empty:
+                continue
+            dict_df_fc.update(
+                get_fc_results(
+                    Y=cut_last_non_na(part, fc_horizon),
+                    name=model_name,
+                    steps=int(fc_horizon),
+                    **model_params,
+                )
+            )
+        return dict_df_fc
+
+    pretrained = None
+    try:
+        first_key = list(fc_train.keys())[0]
+        if isinstance(fc_train[first_key], dict):
+            pretrained = fc_train[first_key].get("model")
+    except Exception:
+        pretrained = None
+
+    if pretrained is not None:
+        return get_fc_results(
+            name=model_name,
+            Y=cut_last_non_na(Y_train, fc_horizon),
+            steps=fc_horizon,
+            **model_params,
+            pretrained=pretrained,
+        )
+
+    return get_fc_results(
+        Y=cut_last_non_na(Y_train, fc_horizon),
+        name=model_name,
+        steps=int(fc_horizon),
+        **model_params,
+    )
+
+
+def _ensure_forecast_df(df_fc_candidate, y_past, fc_horizon):
+    df_fc = None
+    try:
+        if isinstance(df_fc_candidate, dict) and "forecast" in df_fc_candidate:
+            df_fc = df_fc_candidate["forecast"]
+        elif isinstance(df_fc_candidate, pd.DataFrame):
+            df_fc = df_fc_candidate
+    except Exception:
+        df_fc = None
+
+    if df_fc is None:
+        from .helpers import make_df_fc_meanfill
+        fallback = make_df_fc_meanfill(y_past, fc_horizon)
+        if isinstance(fallback, dict) and "forecast" in fallback:
+            return fallback["forecast"]
+        if isinstance(fallback, pd.DataFrame):
+            return fallback
+        return None
+
+    return df_fc
+
+
+def _series_metric_profile(ts_name: str, Y_train: pd.DataFrame, dict_df_fc: dict, fc_horizon: int, metric_names: list[str]):
+    if ts_name not in Y_train.columns:
+        return None
+    s = Y_train[ts_name].dropna()
+    if len(s) <= fc_horizon:
+        return None
+
+    y_past = s.iloc[:-fc_horizon]
+    y_true = s.iloc[-fc_horizon:]
+    if len(y_past) == 0 or len(y_true) != fc_horizon:
+        return None
+
+    df_fc_raw = dict_df_fc.get(ts_name)
+    df_fc = _ensure_forecast_df(df_fc_raw, y_past, fc_horizon)
+    if df_fc is None or "mean" not in df_fc.columns:
+        return None
+
+    y_pred = pd.to_numeric(df_fc["mean"], errors="coerce").iloc[-fc_horizon:]
+    if len(y_pred) != fc_horizon or y_pred.isna().all():
+        return None
+
+    if "lower" in df_fc.columns:
+        y_low = pd.to_numeric(df_fc["lower"], errors="coerce").iloc[-fc_horizon:]
+    else:
+        y_low = y_pred.copy()
+
+    if "upper" in df_fc.columns:
+        y_high = pd.to_numeric(df_fc["upper"], errors="coerce").iloc[-fc_horizon:]
+    else:
+        y_high = y_pred.copy()
+
+    out = {}
+    for mname in metric_names:
+        try:
+            d = get_metric_value(mname, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high)
+        except Exception:
+            continue
+        for subname, val in (d or {}).items():
+            fv = _safe_float(val)
+            if np.isfinite(fv):
+                out[str(subname)] = fv
+    return out if out else None
+
+
+def _build_profiles(Y_train: pd.DataFrame, dict_df_fc: dict, fc_horizon: int):
+    metric_names = list(FC_METRICS_SCORES.keys())
+    profiles = {}
+    for ts in Y_train.columns:
+        p = _series_metric_profile(ts, Y_train, dict_df_fc, fc_horizon, metric_names)
+        if p:
+            profiles[str(ts)] = p
+    return profiles
+
+
+def _aggregate_profiles_to_pred(profile_map: dict, series_names: list[str]):
+    vals = {}
+    for ts in series_names:
+        p = profile_map.get(str(ts))
+        if not p:
+            continue
+        for subname, v in p.items():
+            fv = _safe_float(v)
+            if np.isfinite(fv):
+                vals.setdefault(str(subname), []).append(fv)
+
+    out = {}
+    for subname, arr in vals.items():
+        a = np.asarray(arr, dtype=float)
+        a = a[np.isfinite(a)]
+        if a.size == 0:
+            continue
+        df_val = pd.DataFrame(
+            [[float(np.nanmean(a)), float(np.nanquantile(a, 0.025)), float(np.nanquantile(a, 0.975))]],
+            columns=["mean", "lower", "upper"],
+        )
+        out[subname] = np.around(df_val, 4)
+    return out
+
+
+def _profile_triples(pred_obj: dict):
+    triples = {}
+    for subname, val in (pred_obj or {}).items():
+        if isinstance(val, pd.DataFrame) and not val.empty:
+            row = val.iloc[0]
+            m = _safe_float(row.get("mean"))
+            l = _safe_float(row.get("lower"))
+            u = _safe_float(row.get("upper"))
+            if np.isfinite(m):
+                if not np.isfinite(l):
+                    l = m
+                if not np.isfinite(u):
+                    u = m
+                if l > u:
+                    l, u = u, l
+                triples[str(subname)] = (m, l, u)
+    return triples
+
+
+def _metric_scale_map(true_profiles: dict):
+    by_metric = {}
+    for _ts, mp in (true_profiles or {}).items():
+        for subname, v in (mp or {}).items():
+            fv = _safe_float(v)
+            if np.isfinite(fv):
+                by_metric.setdefault(str(subname), []).append(fv)
+
+    out = {}
+    for subname, arr in by_metric.items():
+        a = np.asarray(arr, dtype=float)
+        a = a[np.isfinite(a)]
+        if a.size == 0:
+            out[subname] = (0.0, 1.0)
+            continue
+        lo = float(np.nanmin(a))
+        hi = float(np.nanmax(a))
+        if not np.isfinite(lo) or not np.isfinite(hi):
+            out[subname] = (0.0, 1.0)
+        elif hi <= lo:
+            out[subname] = (lo - 1.0, hi + 1.0)
+        else:
+            out[subname] = (lo, hi)
+    return out
+
+
+def _evaluate_candidate(pred_by_ts: dict, true_profiles: dict, scale_map: dict):
+    abs_vals = []
+    mis_vals = []
+    for ts, pred_obj in (pred_by_ts or {}).items():
+        true_map = (true_profiles or {}).get(str(ts))
+        if not true_map:
+            continue
+        triples = _profile_triples(pred_obj)
+        for subname, (m, l, u) in triples.items():
+            x_true = _safe_float(true_map.get(subname))
+            if not np.isfinite(x_true):
+                continue
+
+            ae = get_pred_metric_value("abs_diff", x_true=x_true, x_pred=m)
+            ae = _safe_float(ae)
+            if np.isfinite(ae):
+                abs_vals.append(ae)
+
+            scale = scale_map.get(subname, (0.0, 1.0))
+            mis = get_pred_metric_value("mis", x_true=x_true, x_interval=(l, u), x_scale=scale)
+            mis = _safe_float(mis)
+            if np.isfinite(mis):
+                mis_vals.append(mis)
+
+    abs_mean = float(np.nanmean(abs_vals)) if len(abs_vals) else np.inf
+    mis_mean = float(np.nanmean(mis_vals)) if len(mis_vals) else np.inf
+    return abs_mean, mis_mean
+
+
+def _rank_values(values: dict):
+    items = [(k, v) for k, v in values.items() if np.isfinite(v)]
+    if not items:
+        return {k: np.inf for k in values.keys()}
+
+    items.sort(key=lambda kv: (kv[1], str(kv[0])))
+    ranks = {}
+    i = 0
+    n = len(items)
+    while i < n:
+        j = i
+        while j + 1 < n and items[j + 1][1] == items[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[items[k][0]] = float(avg_rank)
+        i = j + 1
+
+    fallback = float(len(items) + 1)
+    for k in values.keys():
+        ranks.setdefault(k, fallback)
+    return ranks
+
+
+def _select_best_by_rank(candidate_scores: dict):
+    if not candidate_scores:
+        return None
+
+    abs_dict = {k: float(v.get("abs", np.inf)) for k, v in candidate_scores.items()}
+    mis_dict = {k: float(v.get("mis", np.inf)) for k, v in candidate_scores.items()}
+
+    abs_ranks = _rank_values(abs_dict)
+    finite_mis = any(np.isfinite(v) for v in mis_dict.values())
+    mis_ranks = _rank_values(mis_dict) if finite_mis else {k: 0.0 for k in mis_dict.keys()}
+
+    best_key = None
+    best_tuple = None
+    for k in candidate_scores.keys():
+        score = (abs_ranks[k] + mis_ranks[k]) / (2.0 if finite_mis else 1.0)
+
+        if finite_mis:
+            tie_tuple = (score, mis_dict[k], str(k))
+        else:
+            tie_tuple = (score, abs_dict[k], str(k))
+
+        if best_tuple is None or tie_tuple < best_tuple:
+            best_tuple = tie_tuple
+            best_key = k
+
+    return best_key
+
+
+def _fit_dbscan_target_clusters(X_arr: np.ndarray, target_clusters: int):
+    from sklearn.cluster import DBSCAN
+    from sklearn.neighbors import NearestNeighbors
+
+    n = int(X_arr.shape[0])
+    if n <= 1:
+        return np.zeros(n, dtype=int)
+
+    min_samples = max(2, min(5, n))
+    nn = NearestNeighbors(n_neighbors=min_samples, metric="euclidean").fit(X_arr)
+    dists, _ = nn.kneighbors(X_arr)
+    kdist = np.sort(dists[:, -1])
+
+    eps = float(np.quantile(kdist, 0.90))
+    eps = max(eps, 1e-6)
+
+    best_labels = None
+    best_diff = np.inf
+
+    for _ in range(80):
+        labels = DBSCAN(eps=eps, min_samples=min_samples, metric="euclidean").fit_predict(X_arr)
+        unique = np.unique(labels)
+        n_clusters = int(np.sum(unique != -1))
+        diff = abs(n_clusters - int(target_clusters))
+
+        if n_clusters > 0 and diff < best_diff:
+            best_diff = diff
+            best_labels = labels.copy()
+
+        if n_clusters < int(target_clusters):
+            eps *= 0.90
+        elif n_clusters > int(target_clusters):
+            eps *= 1.10
+        else:
+            break
+
+    if best_labels is None:
+        best_labels = np.zeros(n, dtype=int)
+    return best_labels
+
+
+def _predict_with_cluster_state(y_name: str, X_target: pd.DataFrame, X_fit: pd.DataFrame, df_labels: pd.DataFrame, profile_map: dict):
+    from sklearn.metrics.pairwise import euclidean_distances
+
+    if y_name not in X_target.index or X_fit.empty or df_labels.empty:
+        return {}, {"nearest_ts": pd.Series(dtype=float), "label": np.nan}
+
+    x_row = pd.to_numeric(X_target.loc[y_name], errors="coerce")
+    x_row = x_row.reindex(X_fit.columns).fillna(X_fit.median(axis=0, numeric_only=True).fillna(0.0))
+
+    dist = euclidean_distances(X_fit.to_numpy(dtype=float), x_row.to_numpy(dtype=float).reshape(1, -1))
+    idx = int(np.argmin(dist[:, 0]))
+    lbl = df_labels.iloc[idx, 0]
+
+    members = df_labels.index[df_labels["label"].eq(lbl)].tolist()
+    members = [str(m) for m in members if str(m) in profile_map]
+
+    if not members:
+        fallback = [str(df_labels.index[idx])]
+        members = [m for m in fallback if m in profile_map]
+
+    pred = _aggregate_profiles_to_pred(profile_map, members)
+    nearest_ts = pd.Series(index=members, data=np.zeros(len(members)), name=y_name)
+    return pred, {"nearest_ts": nearest_ts, "label": lbl}
+
+
+def _resolve_payload_inputs(
+    *,
+    model_params: dict,
+    kwargs: dict,
+    Y_train,
+    X_raw_train,
+    X_reduced_train,
+    pca_pipe_train,
+    meta,
+    X_train,
+    X_target,
+    fc_train,
+):
+    _mp_meta = (model_params or {}).get("__meta__", {})
+    user = (model_params or {}).get("__user__", model_params or {})
+
+    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
+    if payload_path and os.path.exists(payload_path):
+        with open(payload_path, "rb") as f:
+            bundle = pickle.load(f)
+        if isinstance(bundle, dict):
+            if Y_train is None and "Y_train" in bundle:
+                Y_train = bundle["Y_train"]
+            if X_train is None and "X_train" in bundle:
+                X_train = bundle["X_train"]
+            if X_raw_train is None and "X_raw_train" in bundle:
+                X_raw_train = bundle["X_raw_train"]
+            if X_reduced_train is None and "X_reduced_train" in bundle:
+                X_reduced_train = bundle["X_reduced_train"]
+            if pca_pipe_train is None and "pca_pipe_train" in bundle:
+                pca_pipe_train = bundle["pca_pipe_train"]
+            if meta is None and "meta" in bundle:
+                meta = bundle["meta"]
+            if X_target is None and "X_target" in bundle:
+                X_target = bundle["X_target"]
+            if fc_train is None:
+                if "fc_train" in bundle:
+                    fc_train = bundle["fc_train"]
+                elif "list_fc" in bundle:
+                    fc_train = bundle["list_fc"]
+
+    if X_train is None:
+        X_train = kwargs.get("X_train") or kwargs.get("x_train") or kwargs.get("features")
+    if X_raw_train is None:
+        X_raw_train = kwargs.get("X_raw_train") or kwargs.get("x_raw_train")
+    if X_reduced_train is None:
+        X_reduced_train = kwargs.get("X_reduced_train") or kwargs.get("x_reduced_train")
+    if pca_pipe_train is None:
+        pca_pipe_train = kwargs.get("pca_pipe_train", pca_pipe_train)
+    if meta is None:
+        meta = kwargs.get("meta", meta)
+    if X_target is None:
+        X_target = kwargs.get("X_target", X_target)
+    if fc_train is None:
+        fc_train = kwargs.get("fc_train") or kwargs.get("list_fc")
+
+    return user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train
+
+
+# @register
+# def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, **kwargs):
+#     """Similarity-based predictor with split-aware K optimization."""
+#     n = 10
+
+#     user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train = _resolve_payload_inputs(
+#         model_params=model_params,
+#         kwargs=kwargs,
+#         Y_train=Y_train,
+#         X_raw_train=X_raw_train,
+#         X_reduced_train=X_reduced_train,
+#         pca_pipe_train=pca_pipe_train,
+#         meta=meta,
+#         X_train=X_train,
+#         X_target=X_target,
+#         fc_train=fc_train,
+#     )
+
+#     if Y_train is None:
+#         Y_train = split_windows(
+#             Y,
+#             n,
+#             int(user["m"] * 2 + 2 * fc_horizon * (fc_horizon / user["m"])),
+#             sep="_feat_",
+#         )
+
+#     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+#         from .helpers import prep_X
+#         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
+
+#     if X_target is None:
+#         from .helpers import prep_x
+#         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
+
+#     fc_params = user
+#     dict_df_fc = _compute_train_fc_dict(
+#         Y_train=Y_train,
+#         model_name=model_name,
+#         model_params=fc_params,
+#         fc_horizon=fc_horizon,
+#         fc_train=fc_train,
+#         n_windows=n,
+#     )
+
+#     cache_key = _cache_key("sim_cv", Y_train, fc_horizon, model_name, fc_params)
+#     state = _TUNED_PREDICTOR_CACHE["sim_cv"].get(cache_key)
+
+#     if state is None:
+#         X_train_s = _sanitize_feature_df(X_train.copy())
+#         X_train_s.index = X_train_s.index.map(str)
+
+#         profiles = _build_profiles(Y_train, dict_df_fc, fc_horizon)
+#         all_keys = [str(c) for c in Y_train.columns]
+#         train_keys, opt_keys = _split_train_opt_keys(all_keys, train_frac=2.0 / 3.0)
+
+#         fit_keys = [k for k in train_keys if k in set(X_train_s.index) and k in profiles]
+#         opt_eval_keys = [k for k in opt_keys if k in set(X_train_s.index) and k in profiles]
+
+#         if not fit_keys:
+#             fit_keys = [k for k in all_keys if k in set(X_train_s.index) and k in profiles]
+#         if not opt_eval_keys:
+#             opt_eval_keys = [k for k in fit_keys if k in profiles]
+
+#         X_fit = X_train_s.loc[fit_keys].copy()
+
+#         max_k = max(1, min(30, len(X_fit.index)))
+#         k_candidates = list(range(1, max_k + 1))
+
+#         true_opt_profiles = {k: profiles[k] for k in opt_eval_keys if k in profiles}
+#         scale_map = _metric_scale_map(true_opt_profiles)
+
+#         nearest_full = {}
+#         for ts in opt_eval_keys:
+#             x_ts = X_train_s.loc[ts]
+#             nearest_full[ts] = find_nearest_series_euclidean(X_fit, x_ts, k=max_k)
+
+#         cand_scores = {}
+#         for k in k_candidates:
+#             pred_opt = {}
+#             for ts, neigh in nearest_full.items():
+#                 neigh_names = _extract_neighbor_names(neigh)[:k]
+#                 neigh_names = [nm for nm in neigh_names if nm in profiles]
+#                 pred_opt[ts] = _aggregate_profiles_to_pred(profiles, neigh_names)
+#             abs_mean, mis_mean = _evaluate_candidate(pred_opt, true_opt_profiles, scale_map)
+#             cand_scores[k] = {"abs": abs_mean, "mis": mis_mean}
+
+#         best_k = _select_best_by_rank(cand_scores)
+#         if best_k is None:
+#             best_k = max(1, min(4, len(X_fit.index)))
+
+#         state = {
+#             "k_best": int(best_k),
+#             "X_fit": X_fit,
+#             "profiles": {k: v for k, v in profiles.items() if k in set(X_fit.index)},
+#             "train_keys": fit_keys,
+#             "opt_keys": opt_eval_keys,
+#             "candidate_scores": cand_scores,
+#         }
+#         _TUNED_PREDICTOR_CACHE["sim_cv"][cache_key] = state
+
+#     X_fit = state["X_fit"]
+#     profiles_fit = state["profiles"]
+#     k_best = int(state["k_best"])
+
+#     dict_info = {
+#         "X_train": X_train,
+#         "X_target": X_target,
+#         "tuning": {
+#             "k_best": k_best,
+#             "train_splits": state.get("train_keys", []),
+#             "opt_splits": state.get("opt_keys", []),
+#             "candidate_scores": state.get("candidate_scores", {}),
+#         },
+#     }
+
+#     def _predict_one(y_name: str):
+#         if y_name not in X_target.index:
+#             return {}, {"nearest_ts": pd.Series(dtype=float)}
+
+#         x_row = pd.to_numeric(X_target.loc[y_name], errors="coerce")
+#         x_row = x_row.reindex(X_fit.columns).fillna(X_fit.median(axis=0, numeric_only=True).fillna(0.0))
+
+#         nearest_ts = find_nearest_series_euclidean(X_fit, x_row, k=max(1, min(k_best, len(X_fit.index))))
+#         neigh_names = _extract_neighbor_names(nearest_ts)
+#         neigh_names = [nm for nm in neigh_names if nm in profiles_fit]
+
+#         pred_obj = _aggregate_profiles_to_pred(profiles_fit, neigh_names)
+#         return pred_obj, {"nearest_ts": nearest_ts}
+
+#     list_results = Parallel(n_jobs=-1)(
+#         delayed(lambda yn: _predict_one(yn))(str(y_name)) for y_name in Y_to_pred.columns
+#     )
+
+#     out = {y_name: list_results[i][0] for i, y_name in enumerate(Y_to_pred.columns)}
+#     dict_info["per_ts"] = {y_name: list_results[i][1] for i, y_name in enumerate(Y_to_pred.columns)}
+#     return out, dict_info
+# sim_cv.name = "Nearest Neighbour"
+
+
+# @register
+# def cl_kmeans_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
+#     """KMeans clustering predictor with split-aware cluster-count optimization."""
+#     n = 10
+
+#     user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train = _resolve_payload_inputs(
+#         model_params=model_params,
+#         kwargs=kwargs,
+#         Y_train=Y_train,
+#         X_raw_train=X_raw_train,
+#         X_reduced_train=X_reduced_train,
+#         pca_pipe_train=pca_pipe_train,
+#         meta=meta,
+#         X_train=X_train,
+#         X_target=X_target,
+#         fc_train=fc_train,
+#     )
+
+#     if Y_train is None:
+#         Y_train = split_windows(
+#             Y,
+#             n,
+#             int(user["m"] * 2 + 2 * fc_horizon * (fc_horizon / user["m"])),
+#             sep="_feat_",
+#         )
+
+#     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+#         from .helpers import prep_X
+#         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
+
+#     if X_target is None:
+#         from .helpers import prep_x
+#         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
+
+#     fc_params = user
+#     dict_df_fc = _compute_train_fc_dict(
+#         Y_train=Y_train,
+#         model_name=model_name,
+#         model_params=fc_params,
+#         fc_horizon=fc_horizon,
+#         fc_train=fc_train,
+#         n_windows=n,
+#     )
+
+#     cache_key = _cache_key("cl_kmeans_cv", Y_train, fc_horizon, model_name, fc_params)
+#     state = _TUNED_PREDICTOR_CACHE["cl_kmeans_cv"].get(cache_key)
+
+#     if state is None:
+#         from sklearn.cluster import KMeans
+
+#         X_train_s = _sanitize_feature_df(X_train.copy())
+#         X_train_s.index = X_train_s.index.map(str)
+#         profiles = _build_profiles(Y_train, dict_df_fc, fc_horizon)
+
+#         all_keys = [str(c) for c in Y_train.columns]
+#         train_keys, opt_keys = _split_train_opt_keys(all_keys, train_frac=2.0 / 3.0)
+
+#         fit_keys = [k for k in train_keys if k in set(X_train_s.index) and k in profiles]
+#         opt_eval_keys = [k for k in opt_keys if k in set(X_train_s.index) and k in profiles]
+
+#         if not fit_keys:
+#             fit_keys = [k for k in all_keys if k in set(X_train_s.index) and k in profiles]
+#         if not opt_eval_keys:
+#             opt_eval_keys = [k for k in fit_keys if k in profiles]
+
+#         X_fit = X_train_s.loc[fit_keys].copy()
+
+#         min_c = 2
+#         max_c = max(2, min(30, len(X_fit.index) - 1))
+#         cands = list(range(min_c, max_c + 1)) if len(X_fit.index) >= 3 else [1]
+
+#         true_opt_profiles = {k: profiles[k] for k in opt_eval_keys if k in profiles}
+#         scale_map = _metric_scale_map(true_opt_profiles)
+
+#         cand_scores = {}
+#         for c in cands:
+#             try:
+#                 km = KMeans(n_clusters=int(c), random_state=42, n_init=10)
+#                 labels = km.fit_predict(X_fit.to_numpy(dtype=float))
+#             except Exception:
+#                 continue
+
+#             df_lbl = pd.DataFrame(index=X_fit.index, data=labels, columns=["label"])
+#             pred_opt = {}
+#             for ts in opt_eval_keys:
+#                 pred_opt[ts], _info = _predict_with_cluster_state(ts, X_train_s, X_fit, df_lbl, profiles)
+
+#             abs_mean, mis_mean = _evaluate_candidate(pred_opt, true_opt_profiles, scale_map)
+#             cand_scores[int(c)] = {"abs": abs_mean, "mis": mis_mean}
+
+#         c_best = _select_best_by_rank(cand_scores)
+#         if c_best is None:
+#             c_best = 1
+
+#         if len(X_fit.index) >= 2 and int(c_best) >= 2:
+#             km = KMeans(n_clusters=int(c_best), random_state=42, n_init=10)
+#             labels_final = km.fit_predict(X_fit.to_numpy(dtype=float))
+#             df_labels = pd.DataFrame(index=X_fit.index, data=labels_final, columns=["label"])
+#         else:
+#             df_labels = pd.DataFrame(index=X_fit.index, data=np.zeros(len(X_fit.index), dtype=int), columns=["label"])
+
+#         state = {
+#             "n_clusters_best": int(c_best),
+#             "X_fit": X_fit,
+#             "profiles": {k: v for k, v in profiles.items() if k in set(X_fit.index)},
+#             "df_cluster_train": df_labels,
+#             "train_keys": fit_keys,
+#             "opt_keys": opt_eval_keys,
+#             "candidate_scores": cand_scores,
+#         }
+#         _TUNED_PREDICTOR_CACHE["cl_kmeans_cv"][cache_key] = state
+
+#     X_fit = state["X_fit"]
+#     profiles_fit = state["profiles"]
+#     df_cluster_final = state["df_cluster_train"]
+
+#     dict_info = {
+#         "X_train": X_train,
+#         "X_target": X_target,
+#         "df_cluster_train": df_cluster_final,
+#         "tuning": {
+#             "n_clusters_best": int(state.get("n_clusters_best", 1)),
+#             "train_splits": state.get("train_keys", []),
+#             "opt_splits": state.get("opt_keys", []),
+#             "candidate_scores": state.get("candidate_scores", {}),
+#         },
+#     }
+
+#     list_results = Parallel(n_jobs=-1)(
+#         delayed(lambda yn: _predict_with_cluster_state(str(yn), X_target, X_fit, df_cluster_final, profiles_fit))(y_name)
+#         for y_name in Y_to_pred.columns
+#     )
+
+#     out = {y_name: list_results[i][0] for i, y_name in enumerate(Y_to_pred.columns)}
+#     dict_info["per_ts"] = {y_name: list_results[i][1] for i, y_name in enumerate(Y_to_pred.columns)}
+
+#     df_cluster_target = _empty_cluster_target(Y_to_pred.columns)
+#     for i, y_name in enumerate(Y_to_pred.columns):
+#         info = list_results[i][1]
+#         if isinstance(info, dict) and "label" in info:
+#             df_cluster_target.at[y_name, "label"] = info["label"]
+#     dict_info["df_cluster_target"] = df_cluster_target
+
+#     return out, dict_info
+# cl_kmeans_cv.name = "KMeans"
+
+
+# @register
+# def cl_hier_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
+#     """Hierarchical clustering predictor with split-aware cluster-count optimization."""
+#     n = 10
+
+#     user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train = _resolve_payload_inputs(
+#         model_params=model_params,
+#         kwargs=kwargs,
+#         Y_train=Y_train,
+#         X_raw_train=X_raw_train,
+#         X_reduced_train=X_reduced_train,
+#         pca_pipe_train=pca_pipe_train,
+#         meta=meta,
+#         X_train=X_train,
+#         X_target=X_target,
+#         fc_train=fc_train,
+#     )
+
+#     if Y_train is None:
+#         Y_train = split_windows(
+#             Y,
+#             n,
+#             int(user["m"] * 2 + 2 * fc_horizon * (fc_horizon / user["m"])),
+#             sep="_feat_",
+#         )
+
+#     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+#         from .helpers import prep_X
+#         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
+
+#     if X_target is None:
+#         from .helpers import prep_x
+#         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
+
+#     fc_params = user
+#     dict_df_fc = _compute_train_fc_dict(
+#         Y_train=Y_train,
+#         model_name=model_name,
+#         model_params=fc_params,
+#         fc_horizon=fc_horizon,
+#         fc_train=fc_train,
+#         n_windows=n,
+#     )
+
+#     cache_key = _cache_key("cl_hier_cv", Y_train, fc_horizon, model_name, fc_params)
+#     state = _TUNED_PREDICTOR_CACHE["cl_hier_cv"].get(cache_key)
+
+#     if state is None:
+#         from sklearn.cluster import AgglomerativeClustering
+
+#         X_train_s = _sanitize_feature_df(X_train.copy())
+#         X_train_s.index = X_train_s.index.map(str)
+#         profiles = _build_profiles(Y_train, dict_df_fc, fc_horizon)
+
+#         all_keys = [str(c) for c in Y_train.columns]
+#         train_keys, opt_keys = _split_train_opt_keys(all_keys, train_frac=2.0 / 3.0)
+
+#         fit_keys = [k for k in train_keys if k in set(X_train_s.index) and k in profiles]
+#         opt_eval_keys = [k for k in opt_keys if k in set(X_train_s.index) and k in profiles]
+
+#         if not fit_keys:
+#             fit_keys = [k for k in all_keys if k in set(X_train_s.index) and k in profiles]
+#         if not opt_eval_keys:
+#             opt_eval_keys = [k for k in fit_keys if k in profiles]
+
+#         X_fit = X_train_s.loc[fit_keys].copy()
+
+#         min_c = 2
+#         max_c = max(2, min(30, len(X_fit.index) - 1))
+#         cands = list(range(min_c, max_c + 1)) if len(X_fit.index) >= 3 else [1]
+
+#         true_opt_profiles = {k: profiles[k] for k in opt_eval_keys if k in profiles}
+#         scale_map = _metric_scale_map(true_opt_profiles)
+
+#         cand_scores = {}
+#         for c in cands:
+#             try:
+#                 model = AgglomerativeClustering(n_clusters=int(c))
+#                 labels = model.fit_predict(X_fit.to_numpy(dtype=float))
+#             except Exception:
+#                 continue
+
+#             df_lbl = pd.DataFrame(index=X_fit.index, data=labels, columns=["label"])
+#             pred_opt = {}
+#             for ts in opt_eval_keys:
+#                 pred_opt[ts], _info = _predict_with_cluster_state(ts, X_train_s, X_fit, df_lbl, profiles)
+
+#             abs_mean, mis_mean = _evaluate_candidate(pred_opt, true_opt_profiles, scale_map)
+#             cand_scores[int(c)] = {"abs": abs_mean, "mis": mis_mean}
+
+#         c_best = _select_best_by_rank(cand_scores)
+#         if c_best is None:
+#             c_best = 1
+
+#         if len(X_fit.index) >= 2 and int(c_best) >= 2:
+#             labels_final = AgglomerativeClustering(n_clusters=int(c_best)).fit_predict(X_fit.to_numpy(dtype=float))
+#             df_labels = pd.DataFrame(index=X_fit.index, data=labels_final, columns=["label"])
+#         else:
+#             df_labels = pd.DataFrame(index=X_fit.index, data=np.zeros(len(X_fit.index), dtype=int), columns=["label"])
+
+#         state = {
+#             "n_clusters_best": int(c_best),
+#             "X_fit": X_fit,
+#             "profiles": {k: v for k, v in profiles.items() if k in set(X_fit.index)},
+#             "df_cluster_train": df_labels,
+#             "train_keys": fit_keys,
+#             "opt_keys": opt_eval_keys,
+#             "candidate_scores": cand_scores,
+#         }
+#         _TUNED_PREDICTOR_CACHE["cl_hier_cv"][cache_key] = state
+
+#     X_fit = state["X_fit"]
+#     profiles_fit = state["profiles"]
+#     df_cluster_final = state["df_cluster_train"]
+
+#     dict_info = {
+#         "X_train": X_train,
+#         "X_target": X_target,
+#         "df_cluster_train": df_cluster_final,
+#         "tuning": {
+#             "n_clusters_best": int(state.get("n_clusters_best", 1)),
+#             "train_splits": state.get("train_keys", []),
+#             "opt_splits": state.get("opt_keys", []),
+#             "candidate_scores": state.get("candidate_scores", {}),
+#         },
+#     }
+
+#     list_results = Parallel(n_jobs=-1)(
+#         delayed(lambda yn: _predict_with_cluster_state(str(yn), X_target, X_fit, df_cluster_final, profiles_fit))(y_name)
+#         for y_name in Y_to_pred.columns
+#     )
+
+#     out = {y_name: list_results[i][0] for i, y_name in enumerate(Y_to_pred.columns)}
+#     dict_info["per_ts"] = {y_name: list_results[i][1] for i, y_name in enumerate(Y_to_pred.columns)}
+
+#     df_cluster_target = _empty_cluster_target(Y_to_pred.columns)
+#     for i, y_name in enumerate(Y_to_pred.columns):
+#         info = list_results[i][1]
+#         if isinstance(info, dict) and "label" in info:
+#             df_cluster_target.at[y_name, "label"] = info["label"]
+#     dict_info["df_cluster_target"] = df_cluster_target
+
+#     return out, dict_info
+# cl_hier_cv.name = "Hierarchy"
+
+
+# @register
+# def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train=None, **kwargs):
+#     """Density clustering predictor with split-aware target cluster-count optimization."""
+#     n = 10
+
+#     user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train = _resolve_payload_inputs(
+#         model_params=model_params,
+#         kwargs=kwargs,
+#         Y_train=Y_train,
+#         X_raw_train=X_raw_train,
+#         X_reduced_train=X_reduced_train,
+#         pca_pipe_train=pca_pipe_train,
+#         meta=meta,
+#         X_train=X_train,
+#         X_target=X_target,
+#         fc_train=fc_train,
+#     )
+
+#     if Y_train is None:
+#         Y_train = split_windows(
+#             Y,
+#             n,
+#             int(user["m"] * 2 + 2 * fc_horizon * (fc_horizon / user["m"])),
+#             sep="_feat_",
+#         )
+
+#     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
+#         from .helpers import prep_X
+#         X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
+
+#     if X_target is None:
+#         from .helpers import prep_x
+#         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
+
+#     fc_params = user
+#     dict_df_fc = _compute_train_fc_dict(
+#         Y_train=Y_train,
+#         model_name=model_name,
+#         model_params=fc_params,
+#         fc_horizon=fc_horizon,
+#         fc_train=fc_train,
+#         n_windows=n,
+#     )
+
+#     cache_key = _cache_key("cl_density_cv", Y_train, fc_horizon, model_name, fc_params)
+#     state = _TUNED_PREDICTOR_CACHE["cl_density_cv"].get(cache_key)
+
+#     if state is None:
+#         X_train_s = _sanitize_feature_df(X_train.copy())
+#         X_train_s.index = X_train_s.index.map(str)
+#         profiles = _build_profiles(Y_train, dict_df_fc, fc_horizon)
+
+#         all_keys = [str(c) for c in Y_train.columns]
+#         train_keys, opt_keys = _split_train_opt_keys(all_keys, train_frac=2.0 / 3.0)
+
+#         fit_keys = [k for k in train_keys if k in set(X_train_s.index) and k in profiles]
+#         opt_eval_keys = [k for k in opt_keys if k in set(X_train_s.index) and k in profiles]
+
+#         if not fit_keys:
+#             fit_keys = [k for k in all_keys if k in set(X_train_s.index) and k in profiles]
+#         if not opt_eval_keys:
+#             opt_eval_keys = [k for k in fit_keys if k in profiles]
+
+#         X_fit = X_train_s.loc[fit_keys].copy()
+
+#         min_c = 2
+#         max_c = max(2, min(30, len(X_fit.index) - 1))
+#         cands = list(range(min_c, max_c + 1)) if len(X_fit.index) >= 3 else [1]
+
+#         true_opt_profiles = {k: profiles[k] for k in opt_eval_keys if k in profiles}
+#         scale_map = _metric_scale_map(true_opt_profiles)
+
+#         cand_scores = {}
+#         for c in cands:
+#             try:
+#                 labels = _fit_dbscan_target_clusters(X_fit.to_numpy(dtype=float), int(c))
+#             except Exception:
+#                 continue
+
+#             df_lbl = pd.DataFrame(index=X_fit.index, data=labels, columns=["label"])
+#             pred_opt = {}
+#             for ts in opt_eval_keys:
+#                 pred_opt[ts], _info = _predict_with_cluster_state(ts, X_train_s, X_fit, df_lbl, profiles)
+
+#             abs_mean, mis_mean = _evaluate_candidate(pred_opt, true_opt_profiles, scale_map)
+#             cand_scores[int(c)] = {"abs": abs_mean, "mis": mis_mean}
+
+#         c_best = _select_best_by_rank(cand_scores)
+#         if c_best is None:
+#             c_best = 1
+
+#         if len(X_fit.index) >= 2 and int(c_best) >= 2:
+#             labels_final = _fit_dbscan_target_clusters(X_fit.to_numpy(dtype=float), int(c_best))
+#             df_labels = pd.DataFrame(index=X_fit.index, data=labels_final, columns=["label"])
+#         else:
+#             df_labels = pd.DataFrame(index=X_fit.index, data=np.zeros(len(X_fit.index), dtype=int), columns=["label"])
+
+#         state = {
+#             "n_clusters_best": int(c_best),
+#             "X_fit": X_fit,
+#             "profiles": {k: v for k, v in profiles.items() if k in set(X_fit.index)},
+#             "df_cluster_train": df_labels,
+#             "train_keys": fit_keys,
+#             "opt_keys": opt_eval_keys,
+#             "candidate_scores": cand_scores,
+#         }
+#         _TUNED_PREDICTOR_CACHE["cl_density_cv"][cache_key] = state
+
+#     X_fit = state["X_fit"]
+#     profiles_fit = state["profiles"]
+#     df_cluster_final = state["df_cluster_train"]
+
+#     dict_info = {
+#         "X_train": X_train,
+#         "X_target": X_target,
+#         "df_cluster_train": df_cluster_final,
+#         "tuning": {
+#             "n_clusters_best": int(state.get("n_clusters_best", 1)),
+#             "train_splits": state.get("train_keys", []),
+#             "opt_splits": state.get("opt_keys", []),
+#             "candidate_scores": state.get("candidate_scores", {}),
+#         },
+#     }
+
+#     list_results = Parallel(n_jobs=-1)(
+#         delayed(lambda yn: _predict_with_cluster_state(str(yn), X_target, X_fit, df_cluster_final, profiles_fit))(y_name)
+#         for y_name in Y_to_pred.columns
+#     )
+
+#     out = {y_name: list_results[i][0] for i, y_name in enumerate(Y_to_pred.columns)}
+#     dict_info["per_ts"] = {y_name: list_results[i][1] for i, y_name in enumerate(Y_to_pred.columns)}
+
+#     df_cluster_target = _empty_cluster_target(Y_to_pred.columns)
+#     for i, y_name in enumerate(Y_to_pred.columns):
+#         info = list_results[i][1]
+#         if isinstance(info, dict) and "label" in info:
+#             df_cluster_target.at[y_name, "label"] = info["label"]
+#     dict_info["df_cluster_target"] = df_cluster_target
+
+#     return out, dict_info
+# cl_density_cv.name = "Density"
+
 @register
 def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_params: dict, fc_horizon: int, *, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, **kwargs):
     """SimCV."""
@@ -1003,7 +2111,9 @@ def sim_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, model_para
         # transform to dict
         dict_features_y = {feature: X_target.loc[y.name][feature].squeeze() for feature in X_target.columns}
         # nearest series
-        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k=max(4, min(30, int(np.ceil(len(Y_train.columns) * 0.1)))))
+        #k = min(len(Y_train.columns), 10)
+        k=max(4, min(30, int(np.ceil(len(Y_train.columns) * 0.1))))
+        nearest_ts = find_nearest_series_euclidean(X_train, dict_features_y, k)
         # fc results
         y_sets = []
         for ts in list(nearest_ts.index):
@@ -1955,9 +3065,6 @@ def cl_density_cv(Y: pd.DataFrame, Y_to_pred: pd.DataFrame, model_name: str, mod
     return out, dict_info
 cl_density_cv.name = "Density"
 
-from joblib import Parallel, delayed
-import numpy as np
-import pandas as pd
 
 @register
 def meta_lightgbm(
@@ -1977,377 +3084,331 @@ def meta_lightgbm(
     fc_train=None,
     **kwargs,
 ):
-    """
-    Meta-model predictor (LightGBM).
-
-    Output format:
-      out[y_name][metric_subname] = DataFrame([[mean, lower, upper]], columns=["mean","lower","upper"])
-
-    Save/load mechanism:
-      - stores trained meta-model in dict_info["meta_model"] (if enabled)
-      - can reuse a previously trained meta-model passed via kwargs/model_params/__meta__/payload
-    """
+    """LightGBM meta predictor with split-aware rank-based hyperparameter tuning."""
     try:
         import lightgbm as lgb
     except Exception as e:
-        raise ImportError(
-            "lightgbm is required for meta_lightgbm. Install via `pip install lightgbm`."
-        ) from e
+        raise ImportError("lightgbm is required for meta_lightgbm. Install via `pip install lightgbm`.") from e
 
     n = 10
 
-    _mp_meta = (model_params or {}).get("__meta__", {})
-    user = (model_params or {}).get("__user__", model_params or {})
-
-    import os
-    payload_path = _mp_meta.get("_simcv_payload_path") or kwargs.get("_simcv_payload_path")
-
-    # Accept pretrained meta-model from various places
-    pretrained_meta_model = (
-        kwargs.get("meta_model")
-        or kwargs.get("pretrained_meta_model")
-        or _mp_meta.get("meta_model")
-        or _mp_meta.get("pretrained_meta_model")
+    user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train = _resolve_payload_inputs(
+        model_params=model_params,
+        kwargs=kwargs,
+        Y_train=Y_train,
+        X_raw_train=X_raw_train,
+        X_reduced_train=X_reduced_train,
+        pca_pipe_train=pca_pipe_train,
+        meta=meta,
+        X_train=X_train,
+        X_target=X_target,
+        fc_train=fc_train,
     )
 
-    # Load payload bundle
-    if payload_path and os.path.exists(payload_path):
-        import pickle
-
-        with open(payload_path, "rb") as f:
-            bundle = pickle.load(f)
-
-        if isinstance(bundle, dict):
-            if X_train is None and "X_train" in bundle:
-                X_train = bundle["X_train"]
-            if X_raw_train is None and "X_raw_train" in bundle:
-                X_raw_train = bundle["X_raw_train"]
-            if X_reduced_train is None and "X_reduced_train" in bundle:
-                X_reduced_train = bundle["X_reduced_train"]
-            if pca_pipe_train is None and "pca_pipe_train" in bundle:
-                pca_pipe_train = bundle["pca_pipe_train"]
-            if meta is None and "meta" in bundle:
-                meta = bundle["meta"]
-            if X_target is None and "X_target" in bundle:
-                X_target = bundle["X_target"]
-            if fc_train is None:
-                if "fc_train" in bundle:
-                    fc_train = bundle["fc_train"]
-                elif "list_fc" in bundle:
-                    fc_train = bundle["list_fc"]
-
-            # Also allow the pretrained meta-model to come from payload
-            if pretrained_meta_model is None:
-                pretrained_meta_model = (
-                    bundle.get("meta_model")
-                    or bundle.get("meta_random_forest_model")
-                    or bundle.get("meta_lightgbm_model")
-                )
-
-    # Also accept synonyms forwarded via kwargs
-    if X_train is None:
-        v = kwargs.get("X_train")
-        if v is None:
-            v = kwargs.get("x_train")
-        if v is None:
-            v = kwargs.get("features")
-        X_train = v
-    if X_raw_train is None:
-        v = kwargs.get("X_raw_train")
-        if v is None:
-            v = kwargs.get("x_raw_train")
-        X_raw_train = v
-    if X_reduced_train is None:
-        v = kwargs.get("X_reduced_train")
-        if v is None:
-            v = kwargs.get("x_reduced_train")
-        X_reduced_train = v
-    if pca_pipe_train is None:
-        pca_pipe_train = kwargs.get("pca_pipe_train", pca_pipe_train)
-    if meta is None:
-        meta = kwargs.get("meta", meta)
-    if X_target is None:
-        X_target = kwargs.get("X_target", X_target)
-    if fc_train is None:
-        v = kwargs.get("fc_train")
-        if v is None:
-            v = kwargs.get("list_fc")
-        fc_train = v
-
-    # Keep forecast params "clean"
-    fc_params = user
+    ml_meta = (_mp_meta or {}).get("ml", {})
+    random_state = int(ml_meta.get("random_state", 0))
+    q_low = float(ml_meta.get("q_low", 0.025))
+    q_high = float(ml_meta.get("q_high", 0.975))
+    store_meta_model = bool(ml_meta.get("store_meta_model", True))
 
     if Y_train is None:
         Y_train = split_windows(
             Y,
             n,
-            int(fc_params["m"] * 2 + 2 * fc_horizon * (fc_horizon / fc_params["m"])),
+            int(user["m"] * 2 + 2 * fc_horizon * (fc_horizon / user["m"])),
             sep="_feat_",
         )
 
     if X_train is None or X_raw_train is None or X_reduced_train is None or pca_pipe_train is None:
         from .helpers import prep_X
-        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(
-            cut_last_non_na(Y_train, fc_horizon)
-        )
+        X_raw_train, X_reduced_train, pca_pipe_train, X_train, meta = prep_X(cut_last_non_na(Y_train, fc_horizon))
 
     if X_target is None:
         from .helpers import prep_x
         X_target = prep_x(Y_to_pred, pca_pipe_train, meta)
 
-    dict_info = {"X_train": X_train, "X_target": X_target}
+    fc_params = user
+    dict_df_fc = _compute_train_fc_dict(
+        Y_train=Y_train,
+        model_name=model_name,
+        model_params=fc_params,
+        fc_horizon=fc_horizon,
+        fc_train=fc_train,
+        n_windows=n,
+    )
 
-    if fc_train is None:
-        dict_df_fc = {}
-        for window in range(n):
-            dict_df_fc.update(
-                get_fc_results(
-                    Y=cut_last_non_na(
-                        Y_train.loc[:, Y_train.columns.str.contains(f"_feat_{window}")],
-                        fc_horizon,
-                    ),
-                    name=model_name,
-                    steps=int(fc_horizon),
-                    **fc_params,
-                )
-            )
-    else:
-        dict_df_fc = get_fc_results(
-            name=model_name,
-            Y=cut_last_non_na(Y_train, fc_horizon),
-            steps=fc_horizon,
-            **fc_params,
-            pretrained=fc_train[list(fc_train.keys())[0]]["model"],
-        )
+    cache_key = _cache_key("meta_lightgbm", Y_train, fc_horizon, model_name, fc_params)
+    state = _TUNED_PREDICTOR_CACHE["meta_lightgbm"].get(cache_key)
 
-    ml_meta = (_mp_meta or {}).get("ml", {})
+    X_train_s = _sanitize_feature_df(X_train.copy())
+    X_train_s.index = X_train_s.index.map(str)
+    X_target_s = _sanitize_feature_df(X_target.copy())
+    X_target_s.index = X_target_s.index.map(str)
 
-    random_state = int(ml_meta.get("random_state", 0))
-    q_low = float(ml_meta.get("q_low", 0.025))
-    q_high = float(ml_meta.get("q_high", 0.975))
+    if state is None:
+        profiles = _build_profiles(Y_train, dict_df_fc, fc_horizon)
+        all_keys = [str(c) for c in Y_train.columns]
+        train_keys, opt_keys = _split_train_opt_keys(all_keys, train_frac=2.0 / 3.0)
 
-    # If True: ignore pretrained meta-model and retrain
-    force_retrain = bool(ml_meta.get("force_retrain", False))
+        fit_keys = [k for k in train_keys if k in set(X_train_s.index) and k in profiles]
+        opt_eval_keys = [k for k in opt_keys if k in set(X_train_s.index) and k in profiles]
 
-    # If True: include trained model in dict_info (can be large)
-    store_meta_model = bool(ml_meta.get("store_meta_model", True))
+        if not fit_keys:
+            fit_keys = [k for k in all_keys if k in set(X_train_s.index) and k in profiles]
+        if not opt_eval_keys:
+            opt_eval_keys = [k for k in fit_keys if k in profiles]
 
-    # LightGBM params (you can override via model_params["__meta__"]["ml"]["lgb_params_*"])
-    lgb_mean_params = dict(ml_meta.get("lgb_params_mean", {}))
-    lgb_mean_params.setdefault("n_estimators", 800)
-    lgb_mean_params.setdefault("learning_rate", 0.03)
-    lgb_mean_params.setdefault("num_leaves", 31)
-    lgb_mean_params.setdefault("subsample", 0.8)
-    lgb_mean_params.setdefault("colsample_bytree", 0.8)
-    lgb_mean_params.setdefault("min_child_samples", 20)
-    lgb_mean_params.setdefault("random_state", random_state)
-    lgb_mean_params.setdefault("n_jobs", int(ml_meta.get("n_jobs", -1)))
+        X_fit = X_train_s.loc[fit_keys].copy()
+        col_means = X_fit.mean(axis=0, numeric_only=True).fillna(0.0)
+        X_fit = X_fit.fillna(col_means)
 
-    lgb_quant_params = dict(ml_meta.get("lgb_params_quantile", {}))
-    # if not set, inherit from mean
-    for k, v in lgb_mean_params.items():
-        lgb_quant_params.setdefault(k, v)
-    # quantile objective specifics
-    lgb_quant_params.setdefault("objective", "quantile")
+        true_opt_profiles = {k: profiles[k] for k in opt_eval_keys if k in profiles}
+        scale_map = _metric_scale_map(true_opt_profiles)
 
-    X_train_ml = X_train.copy().apply(pd.to_numeric, errors="coerce")
-    X_target_ml = X_target.copy().apply(pd.to_numeric, errors="coerce")
+        y_fit_df = pd.DataFrame([profiles[k] for k in fit_keys if k in profiles], index=[k for k in fit_keys if k in profiles])
+        y_fit_df = y_fit_df.dropna(axis=1, how="all")
 
-    meta_model = None
-    if pretrained_meta_model is not None and not force_retrain:
-        meta_model = pretrained_meta_model
-        dict_info["meta_model_source"] = "pretrained"
-    else:
-        dict_info["meta_model_source"] = "trained"
+        if y_fit_df.empty or len(X_fit.index) < 2:
+            state = {
+                "meta_model": {"models": {}, "feature_columns": list(X_fit.columns), "col_means": col_means.to_dict(), "settings": {"q_low": q_low, "q_high": q_high}},
+                "train_keys": fit_keys,
+                "opt_keys": opt_eval_keys,
+                "best_params": {},
+                "candidate_scores": {},
+            }
+            _TUNED_PREDICTOR_CACHE["meta_lightgbm"][cache_key] = state
+        else:
+            rng = np.random.RandomState(random_state)
+            trial_grid = {
+                "n_estimators": [300, 500, 800],
+                "learning_rate": [0.01, 0.03, 0.05, 0.1],
+                "num_leaves": [15, 31, 63, 127],
+                "min_child_samples": [10, 20, 50],
+                "subsample": [0.6, 0.8, 1.0],
+                "colsample_bytree": [0.6, 0.8, 1.0],
+                "reg_alpha": [0.0, 0.01, 0.1, 1.0],
+                "reg_lambda": [0.0, 0.01, 0.1, 1.0],
+            }
+            keys = list(trial_grid.keys())
+            combos = list(product(*[trial_grid[k] for k in keys]))
+            rng.shuffle(combos)
+            combos = combos[: min(24, len(combos))]
 
-        # Use train means for imputation (same as before)
-        col_means = X_train_ml.mean(axis=0)
-        X_train_ml = X_train_ml.fillna(col_means)
-        X_target_ml = X_target_ml.fillna(col_means)
+            base_common = {
+                "random_state": random_state,
+                "n_jobs": int(ml_meta.get("n_jobs", -1)),
+                "verbose": -1,
+            }
 
-        names_fc_metric_scores = list(FC_METRICS_SCORES.keys())
+            min_samples_per_metric = max(1, int(ml_meta.get("min_samples_per_metric", 2)))
 
-        def _metrics_for_ts(ts: str):
-            if ts not in Y_train.columns or ts not in X_train_ml.index:
-                return ts, None
+            def _fit_models_for_params(params: dict):
+                models = {}
+                X_mat = X_fit.loc[y_fit_df.index].to_numpy(dtype=float)
+                for target_col in y_fit_df.columns:
+                    yv = pd.to_numeric(y_fit_df[target_col], errors="coerce").to_numpy(dtype=float)
+                    mask = np.isfinite(yv)
+                    n_obs = int(mask.sum())
+                    if n_obs < min_samples_per_metric:
+                        if n_obs >= 1:
+                            ys = yv[mask]
+                            m_const = float(np.nanmean(ys))
+                            l_const = float(np.nanquantile(ys, q_low))
+                            u_const = float(np.nanquantile(ys, q_high))
+                            if l_const > u_const:
+                                l_const, u_const = u_const, l_const
+                            models[target_col] = {
+                                "kind": "const",
+                                "mean": m_const,
+                                "low": l_const,
+                                "high": u_const,
+                                "n_train": n_obs,
+                            }
+                        continue
 
-            s = Y_train[ts].dropna()
-            if len(s) <= fc_horizon:
-                return ts, None
+                    X_sub = X_mat[mask]
+                    y_sub = yv[mask]
 
-            y_past = s.iloc[:-fc_horizon]
-            y_true = s.iloc[-fc_horizon:]
-            if len(y_past) == 0 or len(y_true) != fc_horizon:
-                return ts, None
+                    p_mean = dict(base_common)
+                    p_mean.update(params)
+                    p_low = dict(p_mean)
+                    p_low.update({"objective": "quantile", "alpha": float(q_low)})
+                    p_high = dict(p_mean)
+                    p_high.update({"objective": "quantile", "alpha": float(q_high)})
 
-            try:
-                df_fc = dict_df_fc[ts]["forecast"]
-            except Exception:
-                from .helpers import make_df_fc_meanfill
-                df_fc = make_df_fc_meanfill(y_past, fc_horizon)["forecast"]
+                    try:
+                        m_mean = lgb.LGBMRegressor(objective="regression", **p_mean)
+                        m_low = lgb.LGBMRegressor(**p_low)
+                        m_high = lgb.LGBMRegressor(**p_high)
 
-            if "mean" not in df_fc.columns:
-                return ts, None
+                        m_mean.fit(X_sub, y_sub)
+                        m_low.fit(X_sub, y_sub)
+                        m_high.fit(X_sub, y_sub)
 
-            y_pred = df_fc["mean"].dropna()
-            y_low_s = df_fc["lower"].dropna() if "lower" in df_fc.columns else y_pred.copy()
-            y_high_s = df_fc["upper"].dropna() if "upper" in df_fc.columns else y_pred.copy()
-            if len(y_pred) != fc_horizon:
-                return ts, None
+                        models[target_col] = {
+                            "kind": "lgb",
+                            "lgb_mean": m_mean,
+                            "lgb_low": m_low,
+                            "lgb_high": m_high,
+                            "n_train": n_obs,
+                        }
+                    except Exception:
+                        ys = y_sub
+                        if ys.size >= 1:
+                            m_const = float(np.nanmean(ys))
+                            l_const = float(np.nanquantile(ys, q_low))
+                            u_const = float(np.nanquantile(ys, q_high))
+                            if l_const > u_const:
+                                l_const, u_const = u_const, l_const
+                            models[target_col] = {
+                                "kind": "const",
+                                "mean": m_const,
+                                "low": l_const,
+                                "high": u_const,
+                                "n_train": n_obs,
+                            }
+                return models
 
-            d = {}
-            for name in names_fc_metric_scores:
-                try:
-                    dv = get_metric_value(
-                        name,
-                        y_true,
-                        y_pred=y_pred,
-                        y_past=y_past,
-                        y_low=y_low_s,
-                        y_high=y_high_s,
-                    )
-                    for k, v in dv.items():
+            def _predict_profiles(models: dict, X_df: pd.DataFrame):
+                out_profiles = {}
+                if not models or X_df.empty:
+                    return out_profiles
+                for ts in X_df.index:
+                    Xp = X_df.loc[[ts]].to_numpy(dtype=float)
+                    pred = {}
+                    for tname, mm in models.items():
                         try:
-                            d[k] = float(v)
+                            if mm.get("kind", "lgb") == "const":
+                                m = float(mm["mean"])
+                                l = float(mm["low"])
+                                u = float(mm["high"])
+                            else:
+                                m = float(mm["lgb_mean"].predict(Xp)[0])
+                                l = float(mm["lgb_low"].predict(Xp)[0])
+                                u = float(mm["lgb_high"].predict(Xp)[0])
+                            if l > u:
+                                l, u = u, l
+                            pred[tname] = pd.DataFrame([[m, l, u]], columns=["mean", "lower", "upper"])
                         except Exception:
-                            d[k] = np.nan
+                            continue
+                    out_profiles[str(ts)] = pred
+                return out_profiles
+
+
+            X_opt = X_train_s.loc[[k for k in opt_eval_keys if k in set(X_train_s.index)]].copy()
+            X_opt = X_opt.fillna(col_means)
+
+            candidate_scores = {}
+
+            for combo in combos:
+                params = dict(zip(keys, combo))
+                try:
+                    models = _fit_models_for_params(params)
                 except Exception:
                     continue
 
-            if len(d) == 0:
-                return ts, None
-            return ts, d
+                pred_opt = _predict_profiles(models, X_opt)
+                abs_mean, mis_mean = _evaluate_candidate(pred_opt, true_opt_profiles, scale_map)
+                pkey = json.dumps(params, sort_keys=True)
+                candidate_scores[pkey] = {"abs": abs_mean, "mis": mis_mean, "params": params}
 
-        ts_list = list(X_train_ml.index.intersection(Y_train.columns))
-        metric_rows = Parallel(n_jobs=-1)(delayed(_metrics_for_ts)(ts) for ts in ts_list)
+            best_key = _select_best_by_rank(candidate_scores)
+            if best_key is not None:
+                best_params = candidate_scores[best_key]["params"]
+            else:
+                best_params = {
+                    "n_estimators": 500,
+                    "learning_rate": 0.03,
+                    "num_leaves": 31,
+                    "min_child_samples": 20,
+                    "subsample": 0.8,
+                    "colsample_bytree": 0.8,
+                    "reg_alpha": 0.0,
+                    "reg_lambda": 0.0,
+                }
 
-        x_table, y_table, ts_used = [], [], []
-        for ts, d in metric_rows:
-            if d is None:
-                continue
-            x_table.append(X_train_ml.loc[ts].to_numpy(dtype=float))
-            y_table.append(d)
-            ts_used.append(ts)
+            best_models = _fit_models_for_params(best_params)
 
-        if len(x_table) < 5:
-            out = {y_name: {} for y_name in Y_to_pred.columns}
-            dict_info["per_ts"] = {
-                y_name: {"reason": "not_enough_training_samples", "n_train": len(x_table)}
-                for y_name in Y_to_pred.columns
-            }
-            if store_meta_model:
-                dict_info["meta_model"] = None
-            return out, dict_info
-
-        X_mat = np.vstack(x_table)
-        df_y = pd.DataFrame(y_table, index=ts_used).dropna(axis=1, how="all")
-
-        def _fit_one_target(tname: str, y_vec: np.ndarray):
-            mask = np.isfinite(y_vec)
-            if int(mask.sum()) < 5:
-                return tname, None
-
-            X_sub = X_mat[mask]
-            y_sub = y_vec[mask]
-
-            # Mean model
-            lgb_mean = lgb.LGBMRegressor(objective="regression", **lgb_mean_params)
-            lgb_mean.fit(X_sub, y_sub)
-
-            # Quantile models
-            lgb_low = lgb.LGBMRegressor(alpha=float(q_low), **lgb_quant_params)
-            lgb_high = lgb.LGBMRegressor(alpha=float(q_high), **lgb_quant_params)
-
-            lgb_low.fit(X_sub, y_sub)
-            lgb_high.fit(X_sub, y_sub)
-
-            return tname, {
-                "lgb_mean": lgb_mean,
-                "lgb_low": lgb_low,
-                "lgb_high": lgb_high,
-                "n_train": int(mask.sum()),
+            meta_model = {
+                "models": best_models,
+                "feature_columns": list(X_fit.columns),
+                "col_means": col_means.to_dict(),
+                "settings": {
+                    "q_low": q_low,
+                    "q_high": q_high,
+                    "random_state": random_state,
+                    "best_params": best_params,
+                },
             }
 
-        fitted = Parallel(n_jobs=-1)(
-            delayed(_fit_one_target)(col, df_y[col].to_numpy(dtype=float)) for col in df_y.columns
-        )
-        models = {tname: m for tname, m in fitted if m is not None}
+            state = {
+                "meta_model": meta_model,
+                "train_keys": fit_keys,
+                "opt_keys": opt_eval_keys,
+                "best_params": best_params,
+                "candidate_scores": candidate_scores,
+            }
+            _TUNED_PREDICTOR_CACHE["meta_lightgbm"][cache_key] = state
 
-        meta_model = {
-            "models": models,
-            "feature_columns": list(X_train_ml.columns),
-            "col_means": col_means.to_dict(),
-            "settings": {
-                "q_low": q_low,
-                "q_high": q_high,
-                "random_state": random_state,
-                "lgb_params_mean": lgb_mean_params,
-                "lgb_params_quantile": lgb_quant_params,
-            },
-        }
+    meta_model = state.get("meta_model", {})
+    models = meta_model.get("models", {}) if isinstance(meta_model, dict) else {}
+    feature_columns = list(meta_model.get("feature_columns", list(X_target_s.columns))) if isinstance(meta_model, dict) else list(X_target_s.columns)
+    col_means = pd.Series(meta_model.get("col_means", {})) if isinstance(meta_model, dict) else pd.Series(dtype=float)
 
-    def _align_features(df: pd.DataFrame, feature_columns, col_means_dict):
-        df_num = df.copy().apply(pd.to_numeric, errors="coerce")
-        for c in feature_columns:
-            if c not in df_num.columns:
-                df_num[c] = np.nan
-        df_num = df_num[feature_columns]
-        means = pd.Series(col_means_dict)
-        df_num = df_num.fillna(means)
-        return df_num
+    X_target_aligned = X_target_s.copy()
+    for c in feature_columns:
+        if c not in X_target_aligned.columns:
+            X_target_aligned[c] = np.nan
+    X_target_aligned = X_target_aligned[feature_columns]
+    if not col_means.empty:
+        X_target_aligned = X_target_aligned.fillna(col_means)
+    else:
+        X_target_aligned = X_target_aligned.fillna(X_target_aligned.median(axis=0, numeric_only=True).fillna(0.0))
 
-    feature_columns = meta_model.get("feature_columns", list(X_target_ml.columns))
-    col_means_dict = meta_model.get("col_means", {})
+    def _predict_one(ts_name: str):
+        if ts_name not in X_target_aligned.index:
+            return ts_name, {}, {"reason": "missing_features"}
 
-    X_target_aligned = _align_features(X_target_ml, feature_columns, col_means_dict)
-
-    models = meta_model.get("models", {}) or {}
-    settings = meta_model.get("settings", {}) or {}
-    ql = float(settings.get("q_low", q_low))
-    qh = float(settings.get("q_high", q_high))
-
-    def _predict_one_series(y_name: str):
-        if y_name not in X_target_aligned.index:
-            return y_name, {}, {"reason": "missing_features"}
-
-        Xp = X_target_aligned.loc[[y_name]].to_numpy(dtype=float)
+        Xp = X_target_aligned.loc[[ts_name]].to_numpy(dtype=float)
         res = {}
-
-        for tname, m in models.items():
+        for tname, mm in (models or {}).items():
             try:
-                # New LightGBM structure
-                if "lgb_mean" in m and "lgb_low" in m and "lgb_high" in m:
-                    mean = m["lgb_mean"].predict(Xp)
-                    low = m["lgb_low"].predict(Xp)
-                    high = m["lgb_high"].predict(Xp)
-                # (Optional) backwards-compatible: if you accidentally pass an old RF/GB meta_model
-                elif "gbr_mean" in m and "gbr_low" in m and "gbr_high" in m:
-                    mean = m["gbr_mean"].predict(Xp)
-                    low = m["gbr_low"].predict(Xp)
-                    high = m["gbr_high"].predict(Xp)
+                if mm.get("kind", "lgb") == "const":
+                    m = float(mm["mean"])
+                    l = float(mm["low"])
+                    u = float(mm["high"])
                 else:
-                    continue
-
-                df_val = pd.DataFrame(
-                    [[float(mean[0]), float(low[0]), float(high[0])]],
-                    columns=["mean", "lower", "upper"],
-                )
-                res[tname] = np.around(df_val, 4)
+                    m = float(mm["lgb_mean"].predict(Xp)[0])
+                    l = float(mm["lgb_low"].predict(Xp)[0])
+                    u = float(mm["lgb_high"].predict(Xp)[0])
+                if l > u:
+                    l, u = u, l
+                res[tname] = np.around(pd.DataFrame([[m, l, u]], columns=["mean", "lower", "upper"]), 4)
             except Exception:
                 continue
+        return ts_name, res, {"predicted_metrics": list(res.keys()), "n_models": len(models or {})}
 
-        info = {"predicted_metrics": list(res.keys()), "n_models": len(models)}
-        return y_name, res, info
+    pred_list = Parallel(n_jobs=-1)(delayed(_predict_one)(str(y_name)) for y_name in Y_to_pred.columns)
+    out = {y_name: rr for (y_name, rr, _info) in pred_list}
 
-    pred_list = Parallel(n_jobs=-1)(delayed(_predict_one_series)(y_name) for y_name in Y_to_pred.columns)
-    out = {y_name: r for (y_name, r, _) in pred_list}
-    dict_info["per_ts"] = {y_name: info for (y_name, _, info) in pred_list}
+    dict_info = {
+        "X_train": X_train,
+        "X_target": X_target,
+        "per_ts": {y_name: info for (y_name, _rr, info) in pred_list},
+        "tuning": {
+            "train_splits": state.get("train_keys", []),
+            "opt_splits": state.get("opt_keys", []),
+            "best_params": state.get("best_params", {}),
+            "candidate_scores": state.get("candidate_scores", {}),
+        },
+    }
 
     if store_meta_model:
         dict_info["meta_model"] = meta_model
 
     return out, dict_info
 meta_lightgbm.name = "Meta LightGBM"
+
 
 
 from joblib import Parallel, delayed

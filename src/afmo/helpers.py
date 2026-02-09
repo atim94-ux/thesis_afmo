@@ -3,6 +3,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 import re
+from pathlib import Path
+
 
 from typing import Iterable, Optional, Tuple, Literal, Dict, Any
 
@@ -224,6 +226,20 @@ def fill_beginner_zeros(df, columns=None):
 #     # Return signature unchanged
 #     return x_scaled
 
+def minmax_per_series_wide(df_wide: pd.DataFrame) -> pd.DataFrame:
+        d = df_wide.apply(pd.to_numeric, errors="coerce")
+        row_min = d.min(axis=1, skipna=True)
+        row_max = d.max(axis=1, skipna=True)
+        row_range = (row_max - row_min).replace(0.0, np.nan)
+
+        scaled = d.sub(row_min, axis=0).div(row_range, axis=0)
+
+        const_rows = row_range.isna()
+        if const_rows.any():
+            idx = const_rows[const_rows].index
+            scaled.loc[idx] = d.loc[idx].where(d.loc[idx].isna(), 0.0)
+
+        return scaled
 
 def prep_X(df):
     """
@@ -233,6 +249,8 @@ def prep_X(df):
 
     # if time series begin with zeros, set these zeros to nan
     df_adapted = fill_beginner_zeros(df)
+    # new scaling
+    #df_adapted = minmax_per_series_wide(df_adapted)
     # extract features
     X_raw = extract_efficient_tsfresh_features(df_adapted)
     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
@@ -1005,6 +1023,85 @@ def fit_pca_feature_reducer(
         "random_state": random_state,
         "feature_names_fit": pipe.feature_names_fit_,
     }
+
+    # Export per-PC feature contributions (normalized to %) as CSV files ---
+    pca_fitted = pipe.named_steps["pca"]
+    components = pca_fitted.components_  # shape: (n_components, n_features)
+    feature_names = pipe.feature_names_fit_
+
+    out_dir = Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\PCA")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _next_free_path(base_path: Path) -> Path:
+        """If file exists, append _1, _2, ... instead of overwriting."""
+        if not base_path.exists():
+            return base_path
+        i = 1
+        while True:
+            candidate = base_path.with_name(f"{base_path.stem}_{i}{base_path.suffix}")
+            if not candidate.exists():
+                return candidate
+            i += 1
+
+    n_export = min(3, components.shape[0])  # expected: 3 PCs; robust if fewer are available
+
+    feature_contrib_tables = {}
+    pc_top5_tables = {}
+
+    for pc_idx in range(n_export):
+        loadings = components[pc_idx, :]
+        contrib_pct = (loadings ** 2)
+        contrib_pct = contrib_pct / contrib_pct.sum() * 100.0  # normalize to 100% per PC
+
+        clean_feature_names = (
+            pd.Series(feature_names, dtype="string")
+            .str.replace(r"^value__", "", regex=True)
+        )
+
+        df_pc = (
+            pd.DataFrame({
+                "feature": clean_feature_names,
+                "feature_contribution_percent": contrib_pct
+            })
+            .sort_values("feature_contribution_percent", ascending=False)
+            .reset_index(drop=True)
+        )
+
+        # Keep full table in memory (unchanged behavior)
+        pc_name = f"PC{pc_idx + 1}"
+        feature_contrib_tables[pc_name] = df_pc
+
+        # Keep top 5 rows for export
+        df_pc_top5 = (
+            df_pc.head(5)
+            .rename(columns={"feature_contribution_percent": "contribution"})
+            [["feature", "contribution"]]
+            .reset_index(drop=True)
+        )
+        pc_top5_tables[pc_name] = df_pc_top5
+
+    # Build one combined table with a MultiIndex column header:
+    # level 0: PC1, PC2, PC3
+    # level 1: feature, contribution
+    all_pcs = ["PC1", "PC2", "PC3"]
+    for pc in all_pcs:
+        if pc not in pc_top5_tables:
+            # Create empty placeholders if fewer than 3 PCs are available
+            pc_top5_tables[pc] = pd.DataFrame({
+                "feature": [pd.NA] * 5,
+                "contribution": [pd.NA] * 5
+            })
+
+    df_top5_multi = pd.concat({pc: pc_top5_tables[pc] for pc in all_pcs}, axis=1)
+
+    # Save a single CSV (no overwrite)
+    base_file = out_dir / "PC1_PC2_PC3_feature_contributions_top5.csv"
+    save_file = _next_free_path(base_file)
+    df_top5_multi.to_csv(save_file, index=False, encoding="utf-8-sig")
+
+    # Optional: add contribution tables to metadata
+    meta["feature_contributions_pct"] = feature_contrib_tables
+
 
     return X_reduced, pipe, meta
 

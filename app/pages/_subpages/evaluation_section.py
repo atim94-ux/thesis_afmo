@@ -145,7 +145,7 @@ def run_evaluation_section():
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
-                    name='sim_cv_global_quantiles',
+                    name='baseline',
                     Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),
@@ -163,7 +163,7 @@ def run_evaluation_section():
                 h, series_name = _parse_model_key(model)
                 y = data[series_name]
                 dict_res, _ = get_pred_value(
-                    name='sim_cv',
+                    name='nearest_neighbours',
                     Y=data,
                     y=y,
                     model_name=model_name_map.get(model, ""),

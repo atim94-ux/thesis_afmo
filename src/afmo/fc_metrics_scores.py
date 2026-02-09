@@ -35,7 +35,7 @@ def effectiveness(y_true, y_pred, **kwargs) -> dict:
     dict_effectiveness_metrics = {metric: np.nan for metric in list(FC_METRICS_EFFECTIVENESS.keys())}
     for metric in list(dict_effectiveness_metrics.keys()):
         dict_effectiveness_metrics[metric] = get_fc_metric_predictability(metric, y_true, y_pred, **kwargs)
-    effectiveness = np.mean(list(dict_effectiveness_metrics.values()))
+    effectiveness = 1 - np.mean(list(dict_effectiveness_metrics.values()))
     dict_effectiveness_metrics = {"effectiveness": np.around(effectiveness, 4), **dict_effectiveness_metrics}
     return dict_effectiveness_metrics
 effectiveness.greater_is_better = True
