@@ -555,9 +555,8 @@ def scatter_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
 #     return arts
 
-
-
 def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
+    from matplotlib.ticker import PercentFormatter  # local import for minimal changes
 
     arts: list[PlotArtifact] = []
 
@@ -571,8 +570,11 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             counts = labels.value_counts().sort_index()
 
             scale = 0.9
-            fig, ax = plt.subplots(figsize=(scale*6.4, scale*4.8))
-            ys_perc = counts.values / counts.values.sum() * 100
+            fig, ax = plt.subplots(figsize=(scale * 6.4, scale * 4.8))
+
+            total = counts.values.sum()
+            ys_perc = counts.values / total * 100 if total > 0 else counts.values.astype(float)
+
             n_categories = len(counts)
 
             # x positions for bars
@@ -592,17 +594,20 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             ax.set_xticklabels(tick_labels, rotation=90, ha="right")
 
             ax.set_xlabel("Cluster label")
-            ax.set_ylabel("Count")
+            ax.set_ylabel("Percentage (%)")
+            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
             ax.set_title(f"Cluster assignment for {predictor} (Train)")
 
-            arts.append(PlotArtifact(
-                id=f"{split}_hist_cluster_train_{predictor}".replace(" ", "_"),
-                title=f"Histogram cluster assignment train for {predictor}",
-                kind="hist/cluster",
-                split=split,
-                fig=fig,
-                lib="mpl",
-            ))
+            arts.append(
+                PlotArtifact(
+                    id=f"{split}_hist_cluster_train_{predictor}".replace(" ", "_"),
+                    title=f"Histogram cluster assignment train for {predictor}",
+                    kind="hist/cluster",
+                    split=split,
+                    fig=fig,
+                    lib="mpl",
+                )
+            )
     except Exception:
         pass
 
@@ -626,7 +631,10 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             # else: keep target_counts as is
 
             fig, ax = plt.subplots()
-            ys_perc = target_counts.values / target_counts.values.sum() * 100
+
+            total = target_counts.values.sum()
+            ys_perc = target_counts.values / total * 100 if total > 0 else target_counts.values.astype(float)
+
             n_categories = len(target_counts)
 
             # x positions for bars
@@ -646,21 +654,130 @@ def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
             ax.set_xticklabels(tick_labels, rotation=90, ha="right")
 
             ax.set_xlabel("Cluster label")
-            ax.set_ylabel("Count")
+            ax.set_ylabel("Percentage (%)")
+            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
             ax.set_title(f"Cluster assignment for {predictor} (Test)")
 
-            arts.append(PlotArtifact(
-                id=f"{split}_hist_cluster_target_{predictor}".replace(" ", "_"),
-                title=f"Histogram Cluster Assignment target for {predictor}",
-                kind="hist/cluster",
-                split=split,
-                fig=fig,
-                lib="mpl",
-            ))
+            arts.append(
+                PlotArtifact(
+                    id=f"{split}_hist_cluster_target_{predictor}".replace(" ", "_"),
+                    title=f"Histogram Cluster Assignment target for {predictor}",
+                    kind="hist/cluster",
+                    split=split,
+                    fig=fig,
+                    lib="mpl",
+                )
+            )
     except Exception:
         pass
 
     return arts
+
+
+# def hist_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
+
+#     arts: list[PlotArtifact] = []
+
+#     # train histograms (only if we are actually on train split)
+#     try:
+#         if split != "train":
+#             raise Exception()
+#         df_cluster_train_dict = out["splits"][split]["df_cluster_train"]
+#         for predictor, df_cluster_train in df_cluster_train_dict.items():
+#             labels = df_cluster_train["label"]
+#             counts = labels.value_counts().sort_index()
+
+#             scale = 0.9
+#             fig, ax = plt.subplots(figsize=(scale*6.4, scale*4.8))
+#             ys_perc = counts.values / counts.values.sum() * 100
+#             n_categories = len(counts)
+
+#             # x positions for bars
+#             x_positions = range(n_categories)
+#             ax.bar(x_positions, ys_perc, **_mpl_bar_style_kwargs())
+
+#             # decide which x tick labels to show
+#             if n_categories > 20:
+#                 # show only every second category
+#                 tick_positions = list(range(0, n_categories, 2))
+#                 tick_labels = [str(counts.index[i]) for i in tick_positions]
+#             else:
+#                 tick_positions = list(range(n_categories))
+#                 tick_labels = [str(x) for x in counts.index]
+
+#             ax.set_xticks(tick_positions)
+#             ax.set_xticklabels(tick_labels, rotation=90, ha="right")
+
+#             ax.set_xlabel("Cluster label")
+#             ax.set_ylabel("Count")
+#             ax.set_title(f"Cluster assignment for {predictor} (Train)")
+
+#             arts.append(PlotArtifact(
+#                 id=f"{split}_hist_cluster_train_{predictor}".replace(" ", "_"),
+#                 title=f"Histogram cluster assignment train for {predictor}",
+#                 kind="hist/cluster",
+#                 split=split,
+#                 fig=fig,
+#                 lib="mpl",
+#             ))
+#     except Exception:
+#         pass
+
+#     # target histograms, but make sure we show all train labels
+#     try:
+#         df_cluster_target_dict = out["splits"][split]["df_cluster_target"]
+
+#         # try to get the train dict for label reference
+#         train_cluster_by_pred = out["splits"].get("train", {}).get("df_cluster_train", {})
+
+#         for predictor, df_cluster_target in df_cluster_target_dict.items():
+#             target_labels = df_cluster_target["label"]
+#             target_counts = target_labels.value_counts().sort_index()
+
+#             # get train labels for this predictor (if available)
+#             if predictor in train_cluster_by_pred:
+#                 train_labels = train_cluster_by_pred[predictor]["label"]
+#                 train_label_index = train_labels.value_counts().sort_index().index
+#                 # reindex target counts to include all train labels
+#                 target_counts = target_counts.reindex(train_label_index, fill_value=0)
+#             # else: keep target_counts as is
+
+#             fig, ax = plt.subplots()
+#             ys_perc = target_counts.values / target_counts.values.sum() * 100
+#             n_categories = len(target_counts)
+
+#             # x positions for bars
+#             x_positions = range(n_categories)
+#             ax.bar(x_positions, ys_perc, **_mpl_bar_style_kwargs())
+
+#             # decide which x tick labels to show
+#             if n_categories > 20:
+#                 # show only every second category
+#                 tick_positions = list(range(0, n_categories, 2))
+#                 tick_labels = [str(target_counts.index[i]) for i in tick_positions]
+#             else:
+#                 tick_positions = list(range(n_categories))
+#                 tick_labels = [str(x) for x in target_counts.index]
+
+#             ax.set_xticks(tick_positions)
+#             ax.set_xticklabels(tick_labels, rotation=90, ha="right")
+
+#             ax.set_xlabel("Cluster label")
+#             ax.set_ylabel("Count")
+#             ax.set_title(f"Cluster assignment for {predictor} (Test)")
+
+#             arts.append(PlotArtifact(
+#                 id=f"{split}_hist_cluster_target_{predictor}".replace(" ", "_"),
+#                 title=f"Histogram Cluster Assignment target for {predictor}",
+#                 kind="hist/cluster",
+#                 split=split,
+#                 fig=fig,
+#                 lib="mpl",
+#             ))
+#     except Exception:
+#         pass
+
+#     return arts
 
 def lineplot_clustering(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
@@ -1075,7 +1192,6 @@ def scatter_clustering_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
 
     return arts
 
-
 def scatter_clustering_pred_eval(out: dict, split: Split) -> Iterable[PlotArtifact]:
     """
     Create 3D scatter plots similar to scatter_clustering(),
@@ -1126,6 +1242,19 @@ def scatter_clustering_pred_eval(out: dict, split: Split) -> Iterable[PlotArtifa
         if not isinstance(pm_block, dict):
             return []
         return sorted([str(k) for k in pm_block.keys()], key=str)
+
+    def _use_unit_interval_color_scale(pred_metric_name: str) -> bool:
+        """
+        Force colorbar to [0, 1] for absolute-error-like metrics.
+        """
+        m = str(pred_metric_name).strip().lower().replace("_", " ").replace("-", " ")
+        return (
+            "absolute error" in m
+            or "abs error" in m
+            or "mean absolute error" in m
+            or "median absolute error" in m
+            or "mae" in m
+        )
 
     def extract_pred_eval_series(predictor: str, pred_metric: str, fc_metric: str | None = None) -> pd.Series:
         """
@@ -1196,15 +1325,19 @@ def scatter_clustering_pred_eval(out: dict, split: Split) -> Iterable[PlotArtifa
         cmap = plt.cm.get_cmap("plasma").copy()
         cmap.set_bad(color=(0.75, 0.75, 0.75, 1.0))
 
-        if np.any(finite_mask):
-            vmin = float(np.nanmin(v_[finite_mask]))
-            vmax = float(np.nanmax(v_[finite_mask]))
-            if np.isclose(vmin, vmax):
-                delta = 1e-9 if vmin == 0 else abs(vmin) * 1e-9
-                vmin -= delta
-                vmax += delta
-        else:
+        # Force [0, 1] colorbar for absolute-error-like metrics, otherwise use data range.
+        if _use_unit_interval_color_scale(pred_metric):
             vmin, vmax = 0.0, 1.0
+        else:
+            if np.any(finite_mask):
+                vmin = float(np.nanmin(v_[finite_mask]))
+                vmax = float(np.nanmax(v_[finite_mask]))
+                if np.isclose(vmin, vmax):
+                    delta = 1e-9 if vmin == 0 else abs(vmin) * 1e-9
+                    vmin -= delta
+                    vmax += delta
+            else:
+                vmin, vmax = 0.0, 1.0
 
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
 
@@ -1350,3 +1483,279 @@ def scatter_clustering_pred_eval(out: dict, split: Split) -> Iterable[PlotArtifa
                     pass
 
     return arts
+
+
+# def scatter_clustering_pred_eval(out: dict, split: Split) -> Iterable[PlotArtifact]:
+#     """
+#     Create 3D scatter plots similar to scatter_clustering(),
+#     but color points by pred_eval values.
+
+#     For each predictor/pred_metric combination, create:
+#     - one aggregated plot across all fc_metrics
+#     - one plot per fc_metric
+#     """
+#     try:
+#         import matplotlib.colors as mcolors
+#         from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+#     except Exception:
+#         return []
+
+#     arts: list[PlotArtifact] = []
+#     FIGSIZE_WIDE = (5.5, 4.8)
+
+#     split_block = ((out or {}).get("splits") or {}).get(split, {}) or {}
+#     pred_eval_dict = split_block.get("pred_eval", {}) or {}
+#     df_cluster_train_dict = split_block.get("df_cluster_train", {}) or {}
+#     df_cluster_target_dict = split_block.get("df_cluster_target", {}) or {}
+
+#     if not isinstance(pred_eval_dict, dict) or not pred_eval_dict:
+#         return []
+
+#     def get_xyz_and_index(out_: dict, split_: Split):
+#         if split_ == "train":
+#             X = out_["splits"][split_]["X_train"]
+#         else:
+#             X = out_["splits"][split_]["X_target"]
+
+#         if hasattr(X, "iloc"):
+#             x_ = X.iloc[:, 0].to_numpy()
+#             y_ = X.iloc[:, 1].to_numpy()
+#             z_ = X.iloc[:, 2].to_numpy()
+#             feature_index_ = X.index
+#         else:
+#             X = np.asarray(X)
+#             x_ = X[:, 0]
+#             y_ = X[:, 1]
+#             z_ = X[:, 2]
+#             feature_index_ = None
+#         return x_, y_, z_, feature_index_
+
+#     def list_fc_metrics_for_pred_eval(predictor: str, pred_metric: str) -> list[str]:
+#         pm_block = ((pred_eval_dict.get(predictor) or {}).get(pred_metric)) or {}
+#         if not isinstance(pm_block, dict):
+#             return []
+#         return sorted([str(k) for k in pm_block.keys()], key=str)
+
+#     def extract_pred_eval_series(predictor: str, pred_metric: str, fc_metric: str | None = None) -> pd.Series:
+#         """
+#         Return one value per time series for predictor/pred_metric.
+#         If fc_metric is None, aggregate across fc_metrics by mean.
+#         If fc_metric is set, only use that fc_metric.
+#         """
+#         pm_block = ((pred_eval_dict.get(predictor) or {}).get(pred_metric)) or {}
+#         if not isinstance(pm_block, dict) or not pm_block:
+#             return pd.Series(dtype=float)
+
+#         ts_values: dict[object, list[float]] = {}
+
+#         if fc_metric is None:
+#             fc_items = pm_block.items()
+#         else:
+#             fc_items = [(fc_metric, pm_block.get(fc_metric, {}))]
+
+#         for _, ts_map in fc_items:
+#             if not isinstance(ts_map, dict):
+#                 continue
+
+#             for ts_key, value in ts_map.items():
+#                 try:
+#                     fv = float(value)
+#                 except Exception:
+#                     continue
+#                 if np.isfinite(fv):
+#                     ts_values.setdefault(ts_key, []).append(fv)
+
+#         if not ts_values:
+#             return pd.Series(dtype=float)
+
+#         return pd.Series({k: float(np.mean(vs)) for k, vs in ts_values.items()}, dtype=float)
+
+#     def aligned_values(series: pd.Series, feature_index) -> np.ndarray:
+#         if feature_index is not None and hasattr(series, "reindex"):
+#             return series.reindex(feature_index).to_numpy(dtype=float)
+#         return series.to_numpy(dtype=float)
+
+#     def draw_pred_eval_scatter(
+#         x_vals: np.ndarray,
+#         y_vals: np.ndarray,
+#         z_vals: np.ndarray,
+#         feature_index,
+#         predictor: str,
+#         pred_metric: str,
+#         source_tag: str,
+#         fc_metric: str | None,
+#     ) -> None:
+#         series = extract_pred_eval_series(predictor, pred_metric, fc_metric=fc_metric)
+#         if series.empty:
+#             return
+
+#         pred_eval_vals = aligned_values(series, feature_index)
+#         n = min(len(x_vals), len(y_vals), len(z_vals), len(pred_eval_vals))
+#         if n <= 0:
+#             return
+
+#         x_ = x_vals[:n]
+#         y_ = y_vals[:n]
+#         z_ = z_vals[:n]
+#         v_ = pred_eval_vals[:n]
+
+#         finite_mask = np.isfinite(v_)
+#         masked_values = np.ma.masked_invalid(v_)
+
+#         cmap = plt.cm.get_cmap("plasma").copy()
+#         cmap.set_bad(color=(0.75, 0.75, 0.75, 1.0))
+
+#         if np.any(finite_mask):
+#             vmin = float(np.nanmin(v_[finite_mask]))
+#             vmax = float(np.nanmax(v_[finite_mask]))
+#             if np.isclose(vmin, vmax):
+#                 delta = 1e-9 if vmin == 0 else abs(vmin) * 1e-9
+#                 vmin -= delta
+#                 vmax += delta
+#         else:
+#             vmin, vmax = 0.0, 1.0
+
+#         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+
+#         if fc_metric is None:
+#             fc_suffix = "aggregated"
+#             fc_tag = "agg"
+#             cbar_label = f"{pred_metric} (aggregated)"
+#         else:
+#             fc_suffix = str(fc_metric)
+#             fc_tag = f"fc_{str(fc_metric)}"
+#             cbar_label = f"{pred_metric} ({fc_suffix})"
+
+#         fig = plt.figure(figsize=FIGSIZE_WIDE, facecolor="white")
+#         ax = fig.add_subplot(111, projection="3d")
+#         sc = ax.scatter(x_, y_, z_, c=masked_values, cmap=cmap, norm=norm, s=15)
+
+#         cbar = fig.colorbar(sc, ax=ax, shrink=0.72, pad=0.08)
+#         cbar.set_label(cbar_label)
+
+#         ax.set_xlabel("Principal Comp. 1")
+#         ax.set_ylabel("Principal Comp. 2")
+#         ax.set_title(f"{pred_metric} for {predictor} ({split}, {source_tag}, {fc_suffix})")
+
+#         ax.set_zlabel("")
+#         ax.text2D(
+#             1.03, 0.5,
+#             "Principal Comp. 3",
+#             transform=ax.transAxes,
+#             rotation=90,
+#             va="center",
+#             ha="left",
+#         )
+
+#         fig.subplots_adjust(left=0.0, right=0.84, bottom=0.0, top=0.95)
+
+#         ax.set_xlim(0, 1)
+#         ax.set_ylim(0, 1)
+#         ax.set_zlim(0, 1)
+#         ax.auto_scale_xyz([0, 1], [0, 1], [0, 1])
+
+#         try:
+#             ax.set_box_aspect((1, 1, 1))
+#         except Exception:
+#             pass
+
+#         arts.append(
+#             PlotArtifact(
+#                 id=f"scatter_pred_eval_{source_tag}_{predictor}_{pred_metric}_{fc_tag}_{split}".replace(" ", "_"),
+#                 title=f"{pred_metric} ({source_tag}, {fc_suffix}) for {predictor}",
+#                 kind="scatter/pred_eval",
+#                 split=split,
+#                 fig=fig,
+#                 lib="mpl",
+#             )
+#         )
+
+#     x, y, z, feature_index = get_xyz_and_index(out, split)
+
+#     try:
+#         fig = plt.figure(figsize=FIGSIZE_WIDE, facecolor="white")
+#         ax = fig.add_subplot(111, projection="3d")
+#         ax.scatter(x, y, z, s=15)
+
+#         ax.set_xlabel("Principal Comp. 1")
+#         ax.set_ylabel("Principal Comp. 2")
+#         ax.set_title(f"Scatter (no pred_eval coloring) ({split})")
+
+#         ax.set_zlabel("")
+#         ax.text2D(
+#             1.03, 0.5,
+#             "Principal Comp. 3",
+#             transform=ax.transAxes,
+#             rotation=90,
+#             va="center",
+#             ha="left",
+#         )
+
+#         fig.subplots_adjust(left=0.0, right=0.8, bottom=0.0, top=0.95)
+
+#         ax.set_xlim(0, 1)
+#         ax.set_ylim(0, 1)
+#         ax.set_zlim(0, 1)
+#         ax.auto_scale_xyz([0, 1], [0, 1], [0, 1])
+
+#         try:
+#             ax.set_box_aspect((1, 1, 1))
+#         except Exception:
+#             pass
+
+#         arts.append(
+#             PlotArtifact(
+#                 id=f"scatter_pred_eval_plain_{split}".replace(" ", "_"),
+#                 title=f"Scatter without pred_eval coloring ({split})",
+#                 kind="scatter/pred_eval",
+#                 split=split,
+#                 fig=fig,
+#                 lib="mpl",
+#             )
+#         )
+#     except Exception:
+#         pass
+
+#     train_predictors = list(df_cluster_train_dict.keys()) if isinstance(df_cluster_train_dict, dict) else []
+#     target_predictors = list(df_cluster_target_dict.keys()) if isinstance(df_cluster_target_dict, dict) else []
+
+#     if not train_predictors and not target_predictors:
+#         target_predictors = list(pred_eval_dict.keys())
+
+#     for predictor in train_predictors:
+#         predictor = str(predictor)
+#         pred_metrics = sorted(list((pred_eval_dict.get(predictor) or {}).keys()), key=str)
+#         for pred_metric in pred_metrics:
+#             pred_metric = str(pred_metric)
+#             fc_metrics = list_fc_metrics_for_pred_eval(predictor, pred_metric)
+
+#             try:
+#                 draw_pred_eval_scatter(x, y, z, feature_index, predictor, pred_metric, "train", fc_metric=None)
+#             except Exception:
+#                 pass
+
+#             for fc_metric in fc_metrics:
+#                 try:
+#                     draw_pred_eval_scatter(x, y, z, feature_index, predictor, pred_metric, "train", fc_metric=fc_metric)
+#                 except Exception:
+#                     pass
+
+#     for predictor in target_predictors:
+#         predictor = str(predictor)
+#         pred_metrics = sorted(list((pred_eval_dict.get(predictor) or {}).keys()), key=str)
+#         for pred_metric in pred_metrics:
+#             pred_metric = str(pred_metric)
+#             fc_metrics = list_fc_metrics_for_pred_eval(predictor, pred_metric)
+
+#             try:
+#                 draw_pred_eval_scatter(x, y, z, feature_index, predictor, pred_metric, "target", fc_metric=None)
+#             except Exception:
+#                 pass
+
+#             for fc_metric in fc_metrics:
+#                 try:
+#                     draw_pred_eval_scatter(x, y, z, feature_index, predictor, pred_metric, "target", fc_metric=fc_metric)
+#                 except Exception:
+#                     pass
+
+#     return arts

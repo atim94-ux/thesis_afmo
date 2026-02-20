@@ -972,6 +972,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
         import numpy as np
 
         HAS_SNS = False
+        SHOW_LEGEND = False  # <- Legende global aus
 
         df_long = _collect_pred_long(out, split)
         if df_long.empty:
@@ -983,8 +984,7 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
             "upper": "int. upper",
         }
 
-        # Base font size for all text elements in these plots
-        BASE_FONTSIZE = 14 # 12
+        BASE_FONTSIZE = 14
 
         fc_metrics = [m for m in df_long["fc_metric"].unique().tolist() if isinstance(m, str)]
         for fc in fc_metrics:
@@ -992,11 +992,9 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
             if df_fc.empty:
                 continue
 
-            # Reasonable width scaling based on number of predictors
             n_pred = int(df_fc["predictor"].nunique())
             width = min(12, 4 + 0.6 * n_pred)
 
-            # Use a local rc_context so that all text in this figure is larger
             with plt.rc_context({
                 "font.size": BASE_FONTSIZE,
                 "axes.titlesize": BASE_FONTSIZE + 2,
@@ -1029,56 +1027,49 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                         ax=ax,
                     )
 
-                    # Place legend below the plot and map raw stat labels to display labels
-                    handles, labels = ax.get_legend_handles_labels()
-                    labels = [stat_label_map.get(lbl, lbl) for lbl in labels]
-
+                    # Seaborn-Default-Legende entfernen
                     leg = ax.get_legend()
                     if leg is not None:
                         leg.remove()
 
-                    fig.legend(
-                        handles,
-                        labels,
-                        loc="lower center",
-                        bbox_to_anchor=(0.5, 0.02),
-                        ncol=3,
-                        frameon=False,
-                    )
-                    fig.subplots_adjust(bottom=0.28)
+                    # Nur falls gewünscht, eigene Legende unten einfügen
+                    if SHOW_LEGEND:
+                        handles, labels = ax.get_legend_handles_labels()
+                        labels = [stat_label_map.get(lbl, lbl) for lbl in labels]
+                        fig.legend(
+                            handles,
+                            labels,
+                            loc="lower center",
+                            bbox_to_anchor=(0.5, 0.02),
+                            ncol=3,
+                            frameon=False,
+                        )
+                        fig.subplots_adjust(bottom=0.28)
 
                 else:
-                    # Fallback: draw violins grouped by stat and use predictors as legend entries.
                     from afmo.core.registry import PREDICTORS
 
                     predictors = list(PREDICTORS.keys())
                     if "best_method" in predictors:
                         predictors.remove("best_method")
 
-                    # Only keep predictors that actually appear in df_fc
                     preds = [p for p in predictors if (df_fc["predictor"] == p).any()]
                     if not preds:
-                        # Fallback to whatever is in df_fc if registry does not match
                         preds = sorted(df_fc["predictor"].unique(), key=str)
 
                     stat_order_raw = ["mean", "lower", "upper"]
                     stat_order_display = [stat_label_map[s] for s in stat_order_raw]
 
-                    # x-axis: one group per stat
                     centers = np.arange(len(stat_order_raw), dtype=float)
-
-                    # Total horizontal span per group (all predictors within one stat)
                     group_spread = 0.7
                     offsets = np.linspace(-group_spread / 2, group_spread / 2, len(preds))
                     violin_width = group_spread / (len(preds) + 0.5)
 
-                    # Colors for predictors (use Matplotlib default color cycle)
                     try:
                         cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [])
                     except Exception:
                         cycle = []
                     if len(cycle) < len(preds):
-                        # Simple extension if there are more predictors than colors
                         base_cycle = cycle or ["C0"]
                         reps = int(np.ceil(len(preds) / len(base_cycle)))
                         cycle = (base_cycle * reps)[:len(preds)]
@@ -1086,18 +1077,14 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                     pred_colors = {p: cycle[i] for i, p in enumerate(preds)}
 
                     def _safe_vals(vals: np.ndarray) -> np.ndarray:
-                        """Ensure violinplot gets at least two finite numbers for KDE stability."""
                         vals = np.asarray(vals, dtype=float)
                         vals = vals[np.isfinite(vals)]
                         if vals.size == 0:
-                            # Give two NaNs; violinplot will skip drawing for that position
                             return np.array([np.nan, np.nan])
                         if vals.size == 1:
-                            # Duplicate singletons so KDE does not break or look degenerate
                             return np.repeat(vals, 2)
                         return vals
 
-                    # For each predictor, draw one violin per stat at shifted positions
                     for j, p in enumerate(preds):
                         data_p = []
                         for s in stat_order_raw:
@@ -1123,31 +1110,28 @@ def violin_pred(out: dict, split: Split) -> Iterable[PlotArtifact]:
                             body.set_edgecolor("black")
                             body.set_alpha(0.7)
 
-                    # x-axis now shows the mapped stat labels
                     ax.set_xticks(centers)
                     ax.set_xticklabels(stat_order_display)
 
-                    # Legend shows predictors
-                    from matplotlib.patches import Patch
-                    handles = [Patch(facecolor=pred_colors[p], alpha=0.7, label=p) for p in preds]
-                    ax.legend(
-                        handles=handles,
-                        title="Predictor",
-                        loc="upper left",
-                        bbox_to_anchor=(1.02, 1.0),
-                        borderaxespad=0.0,
-                        frameon=False,
-                    )
+                    # Legende nur anzeigen, wenn gewünscht
+                    if SHOW_LEGEND:
+                        from matplotlib.patches import Patch
+                        handles = [Patch(facecolor=pred_colors[p], alpha=0.7, label=p) for p in preds]
+                        ax.legend(
+                            handles=handles,
+                            title="Predictor",
+                            loc="upper left",
+                            bbox_to_anchor=(1.02, 1.0),
+                            borderaxespad=0.0,
+                            frameon=False,
+                        )
 
-                    # Slightly tighten horizontal margins
                     ax.margins(x=0.05)
 
-                    # Ensure y ticks use a standard locator
                     import matplotlib.ticker as mticker
                     ax.yaxis.set_major_locator(mticker.AutoLocator())
                     ax.yaxis.set_minor_locator(mticker.AutoMinorLocator())
 
-                # Labels and title
                 ax.set_title(f"{fc} ({out['config']['model_name']})")
                 ax.set_xlabel("Predicted level")
                 ax.set_ylabel(f"Predicted {fc}")

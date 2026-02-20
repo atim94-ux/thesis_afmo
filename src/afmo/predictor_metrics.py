@@ -111,19 +111,85 @@ def _to_float_scalar(x: Any, default: float = math.nan) -> float:
 
 
 @register
-def abs_diff(x_true, x_pred, x_scale: tuple = (0, 1), **kwargs):
-    a = np.asarray(x_true.squeeze() if isinstance(x_true, pd.Series) else x_true, dtype=float)
-    b = np.asarray(x_pred.squeeze() if isinstance(x_pred, pd.Series) else x_pred, dtype=float)
+def abs_diff(
+    x_true,
+    x_pred,
+    x_scale: tuple = (0, 1),
+    *,
+    normalize: bool = False,
+    invalid_fallback: float = 1e12,
+    eps: float = 1e-12,
+    **kwargs
+):
+    # finite fallback absichern
+    try:
+        fb = float(invalid_fallback)
+    except Exception:
+        fb = 1e12
+    if not np.isfinite(fb):
+        fb = 1e12
 
-    err = np.abs(a - b)
+    def _to_arr(x):
+        if isinstance(x, pd.Series):
+            x = x.to_numpy()
+        return np.asarray(x, dtype=float)
 
-    # Force finite output
-    err = np.nan_to_num(err, nan=0.0, posinf=1e12, neginf=1e12)
+    # sichere Konvertierung
+    try:
+        a = _to_arr(x_true)
+        b = _to_arr(x_pred)
+    except Exception:
+        return fb
 
-    # scalar stays scalar, arrays stay arrays
-    return float(err) if np.ndim(err) == 0 else err
+    # Form robust machen:
+    # - Skalar gegen Array: Skalar aufblasen
+    # - sonst bei Konflikt auf gemeinsame Länge kürzen
+    if a.ndim == 0 and b.ndim > 0:
+        a = np.full(b.shape, float(a), dtype=float)
+    elif b.ndim == 0 and a.ndim > 0:
+        b = np.full(a.shape, float(b), dtype=float)
+    elif a.shape != b.shape:
+        a = a.ravel()
+        b = b.ravel()
+        n = min(a.size, b.size)
+        if n == 0:
+            return fb
+        a = a[:n]
+        b = b[:n]
+
+    # Jetzt ggf. broadcasten
+    try:
+        a, b = np.broadcast_arrays(a, b)
+    except Exception:
+        a = np.ravel(a)
+        b = np.ravel(b)
+        n = min(a.size, b.size)
+        if n == 0:
+            return fb
+        a, b = a[:n], b[:n]
+
+    # Fehler finite-first: ungültige Paare bekommen Penalty, nicht 0
+    err = np.full(a.shape, fb, dtype=float)
+    valid = np.isfinite(a) & np.isfinite(b)
+    if np.any(valid):
+        err[valid] = np.abs(a[valid] - b[valid])
+
+    # optionale Normalisierung
+    if normalize and isinstance(x_scale, (tuple, list)) and len(x_scale) == 2:
+        xmin = float(np.asarray(x_scale[0], dtype=float))
+        xmax = float(np.asarray(x_scale[1], dtype=float))
+        rng = xmax - xmin
+        if np.isfinite(rng) and rng > eps:
+            err = err / rng
+        # sonst: unnormalisiert lassen (aber weiterhin finite)
+
+    # letzter finite guard
+    err = np.nan_to_num(err, nan=fb, posinf=fb, neginf=fb)
+
+    return float(err) if err.ndim == 0 else err
 
 abs_diff.name = "Absolute Error"
+
 
 
 @register

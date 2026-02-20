@@ -49,7 +49,7 @@ smape.greater_is_better = False
 smape.name = 'sMAPE'
 
 @register
-def rpa(y_true: pd.Series,
+def rpe(y_true: pd.Series,
         y_pred: pd.Series,
         y_past: pd.Series,
         *,
@@ -121,12 +121,12 @@ def rpa(y_true: pd.Series,
         print('ZZZ rpe is None ', scale, eps, len(err), len(y_true), len(y_pred), len(yt), len(yp), common_idx, yt.isna().any(), yp.isna().any(), past.isna().any()) # , yt, yp, past
         rpe = 1.0
 
-    return 1 - np.around(rpe, 4)
-rpa.greater_is_better = True
-rpa.name = 'RPA'
+    return np.around(rpe, 4)
+rpe.greater_is_better = False
+rpe.name = 'Percentage E.'
 
 @register
-def rqa(y_true: pd.Series,
+def rqe(y_true: pd.Series,
         y_pred: pd.Series,
         y_past: pd.Series,
         *,
@@ -194,11 +194,99 @@ def rqa(y_true: pd.Series,
         print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
         return 1.0
 
-    return 1 - float(np.around(rqe_val, 4))
-rqa.greater_is_better = True
-rqa.name = 'RQA'
+    return float(np.around(rqe_val, 4))
+rqe.greater_is_better = False
+rqe.name = 'Quantity E.'
+
+from typing import Optional
 
 @register
+def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
+    """
+    Relative Mean Interval Width (RMIW) auf voller Past-Data-Skala (inkl. Ausreißer).
+
+    Definition:
+        RMIW = mean(y_high - y_low) / (max(past_data) - min(past_data))
+
+    Erwartete kwargs (eines davon):
+        - y_past
+        - past_data
+        - y_train
+        - train_series
+
+    Hinweis:
+        Falls keine Past Data übergeben wird, wird auf y_true zurückgefallen.
+    """
+    # --- Inputs robust in Series konvertieren ---
+    yt = y_true if isinstance(y_true, pd.Series) else pd.Series(y_true)
+    yl = y_low if isinstance(y_low, pd.Series) else pd.Series(y_low)
+    yh = y_high if isinstance(y_high, pd.Series) else pd.Series(y_high)
+
+    # Auf gemeinsame Länge kürzen
+    n = min(len(yt), len(yl), len(yh))
+    if n == 0:
+        return None
+
+    df = pd.DataFrame({
+        "y": yt.reset_index(drop=True).iloc[:n],
+        "low": yl.reset_index(drop=True).iloc[:n],
+        "high": yh.reset_index(drop=True).iloc[:n],
+    })
+
+    # Nur gültige Intervallgrenzen behalten
+    df = df.dropna(subset=["low", "high"])
+    if df.empty:
+        return None
+
+    # Falls low > high, tauschen
+    flipped = df["low"] > df["high"]
+    if flipped.any():
+        low_fixed = df.loc[flipped, "high"].to_numpy()
+        high_fixed = df.loc[flipped, "low"].to_numpy()
+        df.loc[flipped, "low"] = low_fixed
+        df.loc[flipped, "high"] = high_fixed
+
+    # Mean Interval Width
+    widths = (df["high"] - df["low"]).clip(lower=0)
+    miw = widths.mean()
+    if not np.isfinite(miw):
+        return None
+
+    # --- Past Data aus kwargs lesen ---
+    past = kwargs.get("y_past")
+    if past is None:
+        past = kwargs.get("past_data")
+    if past is None:
+        past = kwargs.get("y_train")
+    if past is None:
+        past = kwargs.get("train_series")
+    if past is None:
+        # Fallback, falls nichts übergeben wurde
+        past = y_true
+
+    p = past if isinstance(past, pd.Series) else pd.Series(past)
+    p = p.dropna()
+    if p.empty:
+        return None
+
+    # --- Volle Skala inkl. Ausreißern ---
+    scale = p.max() - p.min()
+
+    # Bei degenerierter Skala ist Metrik nicht definiert
+    if (not np.isfinite(scale)) or (scale <= 0):
+        return None
+
+    rmiw = float(miw / scale)
+    if not np.isfinite(rmiw):
+        return None
+
+    return rmiw
+rel_mean_interval_width.greater_is_better = False
+rel_mean_interval_width.name = "Int. Width"
+
+
+
+#@register
 def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     """
     Mean Interval Error (MIE): average fraction of targets that fall outside [y_low, y_high].

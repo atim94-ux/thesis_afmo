@@ -207,7 +207,7 @@ def _page():
     # Page config
     splitting = False
     show_plot_titles = False
-    model_name = "AUTOARIMA"  # "AUTOARIMA"  #, "LightGBM"
+    model_name = "LightGBM"  # "AUTOARIMA"  #, "LightGBM"
     seasonal = True
 
     # Plot colors (hardcoded)

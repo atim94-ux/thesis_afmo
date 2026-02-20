@@ -12,8 +12,8 @@ from typing import Optional, Dict, Iterable
 import numpy as np
 import pandas as pd
 from .core.registry import register_fc_metric_score as register, FC_METRICS_SCORES
-from .fc_metrics_predictability import get_metric_value as get_fc_metric_effectiveness, FC_METRICS_PREDICTABILITY
-from .fc_metrics_effectiveness import get_metric_value as get_fc_metric_predictability, FC_METRICS_EFFECTIVENESS
+from .fc_metrics_predictability import get_metric_value as get_fc_metric_predictability, FC_METRICS_PREDICTABILITY
+from .fc_metrics_effectiveness import get_metric_value as get_fc_metric_effectiveness, FC_METRICS_EFFECTIVENESS
 
 @register
 def predictability(y_true, y_pred, y_past, y_low, y_high, **kwargs) -> dict:
@@ -21,8 +21,8 @@ def predictability(y_true, y_pred, y_past, y_low, y_high, **kwargs) -> dict:
     """Predictability: Score of quantitative errors."""
     dict_predictability_metrics = {metric: np.nan for metric in list(FC_METRICS_PREDICTABILITY.keys())}
     for metric in list(dict_predictability_metrics.keys()):
-        dict_predictability_metrics[metric] = get_fc_metric_effectiveness(metric, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high, **kwargs)
-    predictability = np.mean(list(dict_predictability_metrics.values()))
+        dict_predictability_metrics[metric] = get_fc_metric_predictability(metric, y_true, y_pred=y_pred, y_past=y_past, y_low=y_low, y_high=y_high, **kwargs)
+    predictability = 1 - np.mean(list(dict_predictability_metrics.values()))
     dict_predictability_metrics = {"predictability": np.around(predictability, 4), **dict_predictability_metrics} 
     return dict_predictability_metrics
 predictability.greater_is_better = True
@@ -34,7 +34,7 @@ def effectiveness(y_true, y_pred, **kwargs) -> dict:
     """Effectiveness: Score of residual dependencies."""
     dict_effectiveness_metrics = {metric: np.nan for metric in list(FC_METRICS_EFFECTIVENESS.keys())}
     for metric in list(dict_effectiveness_metrics.keys()):
-        dict_effectiveness_metrics[metric] = get_fc_metric_predictability(metric, y_true, y_pred, **kwargs)
+        dict_effectiveness_metrics[metric] = get_fc_metric_effectiveness(metric, y_true, y_pred, **kwargs)
     effectiveness = 1 - np.mean(list(dict_effectiveness_metrics.values()))
     dict_effectiveness_metrics = {"effectiveness": np.around(effectiveness, 4), **dict_effectiveness_metrics}
     return dict_effectiveness_metrics

@@ -140,6 +140,96 @@ runs.name = 'Runs'
 runs.bounded_01 = True  # p-value bounded to [0, 1]
 
 @register
+def resid_acf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
+    """
+    Residual serial-dependence adequacy using a Ljung–Box-inspired magnitude, mapped to [0, 1].
+
+    Magnitude:
+        A = Q_LB / df
+    where Q_LB is the Ljung–Box statistic computed from residual ACF up to max_lag (m), and
+    df = m - dof_adjust (clamped to >= 1). Smaller A means "more white-noise-like".
+
+    Mapping to [0,1] (larger is better):
+        score = exp(-lambda * A)
+    where lambda is chosen such that score(A0) = 0.5 by default (A0=1.0).
+
+    Notes:
+        - Default max_lag is conservative for small samples (n=26 -> 5).
+        - dof_adjust lets you reduce df if you want ARMA-style adjustment (e.g., p+q).
+        - This uses the Ljung–Box construction for the magnitude, but does NOT use the p-value.
+    """
+    yt, yp = _clean_pair(y_true, y_pred)
+    e = np.subtract(yt, yp)
+
+    # Too few values to assess autocorrelation
+    if len(e) < 3:
+        return 1.0
+
+    # Perfect predictions
+    if np.all(e == 0):
+        return 1.0
+
+    e = np.asarray(e, dtype=float)
+    e = e[np.isfinite(e)]
+    n = len(e)
+    if n < 3:
+        return 1.0
+
+    # Default lag choice is conservative for small samples (n=26 -> 5)
+    default_m = max(1, min(10, n // 5))
+    m = int(kwargs.get("max_lag", default_m))
+    m = max(1, min(m, n - 1))
+
+    # Optional degrees-of-freedom adjustment (e.g., p+q for ARMA; default 0 for generic forecast errors)
+    dof_adjust = int(kwargs.get("dof_adjust", 0))
+    df = max(1, m - max(0, dof_adjust))
+
+    em = float(np.mean(e))
+    denom = float(np.sum((e - em) ** 2))
+
+    # If variance is (near) zero, there's no meaningful serial structure to detect
+    if not np.isfinite(denom) or denom <= 0:
+        return 1.0
+
+    # Sample ACF up to lag m
+    rhos = []
+    for k in range(1, m + 1):
+        num = float(np.sum((e[k:] - em) * (e[:-k] - em)))
+        rho = num / denom
+        rhos.append(rho if np.isfinite(rho) else 0.0)
+
+    # Ljung–Box Q statistic (finite-sample corrected)
+    Q = 0.0
+    for k, rho in enumerate(rhos, start=1):
+        Q += (rho * rho) / max(1.0, (n - k))
+    Q = float(n * (n + 2.0) * Q)
+
+    if not np.isfinite(Q) or Q < 0:
+        return 1.0
+
+    # Ljung–Box-inspired magnitude: normalize by df to reduce dependence on chosen m
+    A = float(Q / df)
+
+    # Calibrate lambda via a "half-score" reference magnitude A0
+    # A0=1.0 means: "Q roughly equals df" -> moderate adequacy -> score 0.5
+    A0 = float(kwargs.get("A0", 1.0))
+    if not np.isfinite(A0) or A0 <= 0:
+        A0 = 1.0
+    lam = float(np.log(2.0) / A0)
+
+    score = float(np.exp(-lam * A))
+    score = max(0.0, min(1.0, score))  # clamp to [0,1]
+
+    # score is originally smaller is better, but it was mapped to greater is better, so we map back
+    return 1 - float(np.around(score, 4))
+
+
+resid_acf_max_score.greater_is_better = False
+resid_acf_max_score.name = "Ljung-Box"
+resid_acf_max_score.bounded_01 = True
+
+
+@register
 def mean_bias_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     """
     Mean-bias adequacy based on a standardized bias magnitude, mapped to [0, 1].
@@ -181,113 +271,30 @@ def mean_bias_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[
     score = float(np.exp(-lam * B))
     score = max(0.0, min(1.0, score))  # clamp
 
+    # score is originally smaller is better, but it was mapped to greater is better, so we map back
     return 1 - float(np.around(score, 4))
 
 
-mean_bias_score.greater_is_better = True
+mean_bias_score.greater_is_better = False
 mean_bias_score.name = "Mean Bias"
 mean_bias_score.bounded_01 = True
 
 
 @register
-def resid_acf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
-    """
-    Residual serial-dependence adequacy using a Ljung–Box-inspired magnitude, mapped to [0, 1].
-
-    Magnitude:
-        A = Q_LB / df
-    where Q_LB is the Ljung–Box statistic computed from residual ACF up to max_lag (m), and
-    df = m - dof_adjust (clamped to >= 1). Smaller A means "more white-noise-like".
-
-    Mapping to [0,1] (larger is better):
-        score = exp(-lambda * A)
-    where lambda is chosen such that score(A0) = 0.5 by default (A0=1.0).
-
-    Notes:
-        - Default max_lag is conservative for small samples (n=26 -> 5).
-        - dof_adjust lets you reduce df if you want ARMA-style adjustment (e.g., p+q).
-        - This uses the Ljung–Box construction for the magnitude, but does NOT use the p-value.
-    """
-    yt, yp = _clean_pair(y_true, y_pred)
-    e = np.subtract(yt, yp)
-
-    # Too few values to assess autocorrelation
-    if len(e) < 3:
-        return np.uniform(0.2, 0.8)
-
-    # Perfect predictions
-    if np.all(e == 0):
-        return np.uniform(0.2, 0.8)
-
-    e = np.asarray(e, dtype=float)
-    e = e[np.isfinite(e)]
-    n = len(e)
-    if n < 3:
-        return np.uniform(0.2, 0.8)
-
-    # Default lag choice is conservative for small samples (n=26 -> 5)
-    default_m = max(1, min(10, n // 5))
-    m = int(kwargs.get("max_lag", default_m))
-    m = max(1, min(m, n - 1))
-
-    # Optional degrees-of-freedom adjustment (e.g., p+q for ARMA; default 0 for generic forecast errors)
-    dof_adjust = int(kwargs.get("dof_adjust", 0))
-    df = max(1, m - max(0, dof_adjust))
-
-    em = float(np.mean(e))
-    denom = float(np.sum((e - em) ** 2))
-
-    # If variance is (near) zero, there's no meaningful serial structure to detect
-    if not np.isfinite(denom) or denom <= 0:
-        return np.uniform(0.2, 0.8)
-
-    # Sample ACF up to lag m
-    rhos = []
-    for k in range(1, m + 1):
-        num = float(np.sum((e[k:] - em) * (e[:-k] - em)))
-        rho = num / denom
-        rhos.append(rho if np.isfinite(rho) else 0.0)
-
-    # Ljung–Box Q statistic (finite-sample corrected)
-    Q = 0.0
-    for k, rho in enumerate(rhos, start=1):
-        Q += (rho * rho) / max(1.0, (n - k))
-    Q = float(n * (n + 2.0) * Q)
-
-    if not np.isfinite(Q) or Q < 0:
-        return np.uniform(0.2, 0.8)
-
-    # Ljung–Box-inspired magnitude: normalize by df to reduce dependence on chosen m
-    A = float(Q / df)
-
-    # Calibrate lambda via a "half-score" reference magnitude A0
-    # A0=1.0 means: "Q roughly equals df" -> moderate adequacy -> score 0.5
-    A0 = float(kwargs.get("A0", 1.0))
-    if not np.isfinite(A0) or A0 <= 0:
-        A0 = 1.0
-    lam = float(np.log(2.0) / A0)
-
-    score = float(np.exp(-lam * A))
-    score = max(0.0, min(1.0, score))  # clamp to [0,1]
-
-    return 1 - float(np.around(score, 4))
-resid_acf_max_score.greater_is_better = True
-resid_acf_max_score.name = "Ljung-Box"
-resid_acf_max_score.bounded_01 = True
-
-
-@register
 def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     """
-    Conditional heteroscedasticity / volatility-clustering adequacy based on the maximum absolute ACF
-    of squared residuals, mapped to [0, 1].
+    Conditional heteroscedasticity / volatility-clustering adequacy based on the
+    maximum absolute ACF of squared residuals, mapped to [0, 1].
 
     Magnitude:
-        H = max_{k=1..m} |rho_{e^2}(k)|     (0 is ideal)
+        H = max_{k=1..m} |rho_{e^2}(k)|   (0 is ideal)
 
     Mapping to [0,1] (larger is better):
-        score = exp(-lambda * H)
-    where lambda is chosen such that score(H0) = 0.5 by default (H0=0.3).
+        score = exp(-ln(2) * (H / H0)^alpha)
+
+    Notes:
+    - H0 controls where score is around 0.5.
+    - alpha > 1 increases sensitivity for larger H (more spread toward low scores).
     """
     yt, yp = _clean_pair(y_true, y_pred)
     e = np.subtract(yt, yp)
@@ -307,41 +314,125 @@ def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Opt
         return np.uniform(0, 1)
 
     e2 = e ** 2
+    e2c = e2 - float(np.mean(e2))
 
-    # Default lag choice is conservative for small samples (n=26 -> 5)
+    # Conservative default lag choice (keeps small-sample behavior stable)
     default_m = max(1, min(10, n // 5))
     m = int(kwargs.get("max_lag", default_m))
     m = max(1, min(m, n - 1))
 
-    e2m = float(np.mean(e2))
-    denom = float(np.sum((e2 - e2m) ** 2))
+    eps = float(kwargs.get("eps", 1e-15))
 
-    # If squared residuals have (near) zero variance, there's no volatility clustering to detect
-    if not np.isfinite(denom) or denom <= 0:
+    # If squared residuals are (near) constant, no clustering can be detected robustly
+    total_var = float(np.dot(e2c, e2c))
+    if not np.isfinite(total_var) or total_var <= eps:
         return np.uniform(0, 1)
 
     max_abs_rho = 0.0
     for k in range(1, m + 1):
-        num = float(np.sum((e2[k:] - e2m) * (e2[:-k] - e2m)))
-        rho = num / denom
+        x = e2c[k:]
+        y = e2c[:-k]
+
+        # Lag-specific normalization keeps rho in [-1, 1] robustly
+        den_k = float(np.sqrt(np.dot(x, x) * np.dot(y, y)))
+        if not np.isfinite(den_k) or den_k <= eps:
+            continue
+
+        rho = float(np.dot(x, y) / den_k)
         if np.isfinite(rho):
             max_abs_rho = max(max_abs_rho, abs(rho))
 
     H = float(max_abs_rho)
 
-    # Calibrate lambda via a "half-score" reference magnitude H0
-    H0 = float(kwargs.get("H0", 0.3))
+    # Mapping calibration:
+    # - smaller H0 -> lower scores reached earlier
+    # - larger alpha -> stronger compression for high H
+    H0 = float(kwargs.get("H0", 0.20))
+    alpha = float(kwargs.get("alpha", 1.6))
     if not np.isfinite(H0) or H0 <= 0:
-        H0 = 0.3
-    lam = float(np.log(2.0) / H0)
+        H0 = 0.20
+    if not np.isfinite(alpha) or alpha <= 0:
+        alpha = 1.0
 
-    score = float(np.exp(-lam * H))
+    score = float(np.exp(-np.log(2.0) * (H / H0) ** alpha))
     score = max(0.0, min(1.0, score))  # clamp
 
+    # score is originally smaller is better, but it was mapped to greater is better, so we map back
     return 1 - float(np.around(score, 4))
-resid_sqacf_max_score.greater_is_better = True
+
+
+resid_sqacf_max_score.greater_is_better = False
 resid_sqacf_max_score.name = "Heteroscedasticity"
 resid_sqacf_max_score.bounded_01 = True
+
+
+
+# @register
+# def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
+#     """
+#     Conditional heteroscedasticity / volatility-clustering adequacy based on the maximum absolute ACF
+#     of squared residuals, mapped to [0, 1].
+
+#     Magnitude:
+#         H = max_{k=1..m} |rho_{e^2}(k)|     (0 is ideal)
+
+#     Mapping to [0,1] (larger is better):
+#         score = exp(-lambda * H)
+#     where lambda is chosen such that score(H0) = 0.5 by default (H0=0.3).
+#     """
+#     yt, yp = _clean_pair(y_true, y_pred)
+#     e = np.subtract(yt, yp)
+
+#     # Too few values to assess volatility clustering
+#     if len(e) < 3:
+#         return np.uniform(0, 1)
+
+#     # Perfect predictions
+#     if np.all(e == 0):
+#         return 1.0
+
+#     e = np.asarray(e, dtype=float)
+#     e = e[np.isfinite(e)]
+#     n = len(e)
+#     if n < 3:
+#         return np.uniform(0, 1)
+
+#     e2 = e ** 2
+
+#     # Default lag choice is conservative for small samples (n=26 -> 5)
+#     default_m = max(1, min(10, n // 5))
+#     m = int(kwargs.get("max_lag", default_m))
+#     m = max(1, min(m, n - 1))
+
+#     e2m = float(np.mean(e2))
+#     denom = float(np.sum((e2 - e2m) ** 2))
+
+#     # If squared residuals have (near) zero variance, there's no volatility clustering to detect
+#     if not np.isfinite(denom) or denom <= 0:
+#         return np.uniform(0, 1)
+
+#     max_abs_rho = 0.0
+#     for k in range(1, m + 1):
+#         num = float(np.sum((e2[k:] - e2m) * (e2[:-k] - e2m)))
+#         rho = num / denom
+#         if np.isfinite(rho):
+#             max_abs_rho = max(max_abs_rho, abs(rho))
+
+#     H = float(max_abs_rho)
+
+#     # Calibrate lambda via a "half-score" reference magnitude H0
+#     H0 = float(kwargs.get("H0", 0.3))
+#     if not np.isfinite(H0) or H0 <= 0:
+#         H0 = 0.3
+#     lam = float(np.log(2.0) / H0)
+
+#     score = float(np.exp(-lam * H))
+#     score = max(0.0, min(1.0, score))  # clamp
+
+#     return float(np.around(score, 4))
+# resid_sqacf_max_score.greater_is_better = True
+# resid_sqacf_max_score.name = "Heteroscedasticity"
+# resid_sqacf_max_score.bounded_01 = True
 
 
 def compute_metrics(y_true, y_pred, metrics: Optional[Iterable[str]] = None, **kwargs) -> Dict[str, Optional[float]]:
