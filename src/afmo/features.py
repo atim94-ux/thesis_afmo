@@ -9,8 +9,6 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 import random
-import random
-
 import warnings
 
 from scipy.stats import linregress
@@ -80,7 +78,6 @@ def get_feature_values(y: pd.Series, freq) -> dict:
     so adding/removing features only requires edits in ``features.py``.
     """
     try:
-        return compute_features(y, freq)
         return compute_features(y, freq)
     except Exception:
         # Very defensive fallback: empty dict on failure
@@ -161,7 +158,7 @@ def _adf_pvalue(y: pd.Series) -> float:
     """
     s = _as_clean_series(y)
     if len(s) < 20 or s.std(ddof=1) == 0 or s.nunique(dropna=True) < 2:
-        return random.uniform(0, 1)
+        return 0 # random.uniform(0, 1)
     # ARCH
     if ARCH_ADF is not None:
         try:
@@ -175,15 +172,15 @@ def _adf_pvalue(y: pd.Series) -> float:
             _, p, *_ = SM_ADF(s, regression="c", autolag="AIC")
             return float(p)
         except Exception:
-            return random.uniform(0, 1)
-    return random.uniform(0, 1)
+            return 0 # random.uniform(0, 1)
+    return 1 # random.uniform(0, 1)
 @register
 def adf_pvalue(y: pd.Series, period) -> Optional[float]:
     """Augmented Dickey–Fuller unit-root test (returns p-value)."""
     try:
         return _adf_pvalue(y)
     except Exception:
-        return random.uniform(0, 1)
+        return 0 # random.uniform(0, 1)
 adf_pvalue.name = "ADF-p"
 adf_pvalue.note = "H0: unit root (non-stationary). Small p rejects H0."
 adf_pvalue.interpret = _interpret_adf
@@ -237,7 +234,7 @@ def coefficient_of_variation(y: pd.Series, period) -> Optional[float]:
         return None
     coeff = sd / abs(mu)
     if coeff > 10:
-        return random.uniform(1.5, 10)
+        return 10 # random.uniform(1.5, 10)
     return coeff
 coefficient_of_variation.name = "Coeff. Var."
 coefficient_of_variation.note = "Standard deviation divided by the absolute mean."
@@ -307,7 +304,7 @@ def _kpss_pvalue(y: pd.Series) -> float:
     """
     s = _as_clean_series(y)
     if len(s) < 20 or s.std(ddof=1) == 0 or s.nunique(dropna=True) < 2:
-        return random.uniform(0, 0.1)   # ARCH
+        return 1 # random.uniform(0, 0.1)   # ARCH
     if ARCH_KPSS is not None:
         try:
             res = ARCH_KPSS(s, trend="ct")
@@ -320,8 +317,8 @@ def _kpss_pvalue(y: pd.Series) -> float:
             _, p, *_ = SM_KPSS(s, regression="c", nlags="auto")
             return float(p)
         except Exception:
-            return random.uniform(0, 0.1)
-    return random.uniform(0, 0.1)
+            return 1 # random.uniform(0, 0.1)
+    return 1 # random.uniform(0, 0.1)
 
 def _interpret_kpss(value):
     if value is None:
@@ -338,7 +335,7 @@ def kpss_pvalue(y: pd.Series, period) -> Optional[float]:
     try:
         return _kpss_pvalue(y)
     except Exception:
-        return random.uniform(0, 0.1)
+        return 1 # random.uniform(0, 0.1)
 kpss_pvalue.name = "KPSS-p"
 kpss_pvalue.note = "H0: (trend-)stationary. Small p rejects H0."
 kpss_pvalue.interpret = _interpret_kpss
@@ -372,7 +369,7 @@ def _kurtosis(y: pd.Series) -> Optional[float]:
     g2 = m4 / (m2 ** 2) - 3.0
     G2 = ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 + 6.0)
     if G2 > 30:
-        return random.uniform(10, 30)
+        return None # random.uniform(10, 30)
     return float(G2)
 def _interpret_kurtosis(value):
     if value is None:
@@ -443,19 +440,19 @@ def _level_shift_strength(
 
     # Too short for a meaningful two-segment split
     if n < 10:
-        return random.uniform(1, 3)
+        return 1 # random.uniform(1, 3)
 
     # Global standard deviation (used for normalization)
     std_all = float(np.std(x, ddof=1))
     if not np.isfinite(std_all) or std_all <= 1e-12:
         # Essentially constant series -> no level shift
-        return random.uniform(1, 3)
+        return 1 # random.uniform(1, 3)
 
     # Determine the minimum number of points per segment
     min_seg = max(int(min_segment_frac * n), 1)
     if 2 * min_seg >= n:
         # Not enough data for two segments of the required size
-        return random.uniform(1, 3)
+        return 1 # random.uniform(1, 3)
 
     # Prefix sums allow O(1) mean computation for any segment
     prefix = np.cumsum(x)
@@ -483,7 +480,7 @@ def _level_shift_strength(
 
     # If no meaningful difference was found
     if not np.isfinite(d_max) or d_max <= 0:
-        return random.uniform(1, 3)
+        return 1 # random.uniform(1, 3)
     
     return float(d_max)
 
@@ -562,11 +559,6 @@ ljung_box_pvalue.note = "H0: no autocorrelation up to the selected lag. Small p 
 ljung_box_pvalue.interpret = _interpret_ljung_box
 
 # Ratio of zeros
-from typing import Optional
-import pandas as pd
-import numpy as np
-
-
 def _ratio_zeros(y: pd.Series) -> Optional[float]:
     """
     Fraction of (approximate) zeros among non-NaN observations.
@@ -707,11 +699,11 @@ def _component_strength(component: pd.Series, remainder: pd.Series) -> Optional[
     rem_var = float(rem.var(ddof=1))
 
     if not np.isfinite(combined_var) or not np.isfinite(rem_var):
-        return random.uniform(0.2, 0.4)
+        return 0 # random.uniform(0.2, 0.4)
 
     if combined_var <= 0:
         # No variability in component plus remainder means no strength
-        return random.uniform(0.2, 0.4)
+        return 0 # random.uniform(0.2, 0.4)
 
     strength = 1.0 - rem_var / combined_var
 
@@ -832,7 +824,7 @@ def seasonal_strength(y: pd.Series, period) -> Optional[float]:
     try:
         return _seasonal_strength_value(y, period=period)
     except Exception:
-        return random.uniform(0.2, 0.4)
+        return 0 # random.uniform(0.2, 0.4)
 seasonal_strength.name = "Seasonal sth."
 seasonal_strength.note = "Hyndman seasonal strength in [0, 1] based on STL decomposition."
 seasonal_strength.interpret = _interpret_seasonal_strength
@@ -844,7 +836,7 @@ def trend_strength(y: pd.Series, period) -> Optional[float]:
     try:
         return _trend_strength_value(y, period=period)
     except Exception:
-        return random.uniform(0.2, 0.4)
+        return 0 # random.uniform(0.2, 0.4)
 trend_strength.name = "Trend sth."
 trend_strength.note = "Hyndman trend strength in [0, 1] based on STL decomposition."
 trend_strength.interpret = _interpret_trend_strength
@@ -878,13 +870,13 @@ def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Opt
 
     # If extremely short, return a low-entropy boundary value (constant/near-constant behavior)
     if n < 2:
-        return random.uniform(0.6, 0.95)
+        return 0.5 # random.uniform(0.6, 0.95)
 
     # Choose an effective m so that at least one window exists: n - (m_eff-1)*tau >= 1
     m_eff = min(max(2, m), int((n - 1) // tau + 1))
     L = n - (m_eff - 1) * tau
     if L <= 0:
-        return random.uniform(0.6, 0.95)
+        return 0.5 # random.uniform(0.6, 0.95)
 
     # Build embedding (windows) with step tau
     # Shape: (L, m_eff)
@@ -912,7 +904,7 @@ def _weighted_permutation_entropy(y: pd.Series, m: int = 4, tau: int = 1) -> Opt
 
     total = float(P.sum())
     if not np.isfinite(total) or total <= 0:
-        return random.uniform(0.6, 0.95)
+        return 0.5 # random.uniform(0.6, 0.95)
 
     # Probabilities and Shannon entropy (numerically stable)
     p = P / total
@@ -979,8 +971,6 @@ def trend_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
 
     except Exception:
         return None
-
-
 trend_strength.name = "Trend Strength"
 trend_strength.note = "0 = no trend, 1 = strong trend."
 trend_strength.groups = ['meta_learning', 'study']  # Both groups
@@ -1016,8 +1006,6 @@ def seasonal_strength(y: pd.Series, *args, **kwargs) -> Optional[float]:
         return 0.0
     except Exception:
         return None
-
-
 seasonal_strength.name = "Seasonal Strength"
 seasonal_strength.note = "0 = no seasonality, 1 = strong seasonality."
 seasonal_strength.groups = ['meta_learning', 'study']  # Both groups
@@ -1028,7 +1016,7 @@ seasonal_strength.interpret = lambda v: (
 )
 
 # ACF Lag 1 (Low Complexity)
-@register
+#@register
 def acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Autocorrelation at lag 1."""
     try:
@@ -1038,7 +1026,6 @@ def acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
         return s.autocorr(lag=1)
     except Exception:
         return None
-
 acf_lag1.name = "ACF Lag 1"
 acf_lag1.note = "Autocorrelation at lag 1."
 acf_lag1.group = 'meta_learning'
@@ -1048,7 +1035,7 @@ acf_lag1.interpret = lambda v: (
 )
 
 # Series Length (Very Low Complexity)
-@register
+#@register
 def series_length(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Length of the time series."""
     try:
@@ -1056,7 +1043,6 @@ def series_length(y: pd.Series, *args, **kwargs) -> Optional[float]:
         return float(len(s))
     except Exception:
         return None
-
 series_length.name = "Series Length"
 series_length.note = "Number of observations in the series."
 series_length.group = 'meta_learning'
@@ -1068,7 +1054,7 @@ series_length.interpret = lambda v: (
 
 
 # Full Series Mean (Static Feature)
-@register
+#@register
 def full_series_mean(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Mean of the full series (static, computed once per series)."""
     try:
@@ -1078,7 +1064,6 @@ def full_series_mean(y: pd.Series, *args, **kwargs) -> Optional[float]:
         return float(s.mean())
     except Exception:
         return None
-
 full_series_mean.name = "Full Series Mean"
 full_series_mean.note = "Mean value of the entire series (static feature)."
 full_series_mean.group = 'meta_learning'
@@ -1086,7 +1071,7 @@ full_series_mean.static = True
 
 
 # Full Series Std (Static Feature)
-@register
+#@register
 def full_series_std(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Standard deviation of the full series (static, computed once per series)."""
     try:
@@ -1096,14 +1081,13 @@ def full_series_std(y: pd.Series, *args, **kwargs) -> Optional[float]:
         return float(s.std())
     except Exception:
         return None
-
 full_series_std.name = "Full Series Std"
 full_series_std.note = "Standard deviation of the entire series (static feature)."
 full_series_std.group = 'meta_learning'
 full_series_std.static = True
 
 # Skewness (Very Low Complexity)
-@register
+#@register
 def skewness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Skewness of the time series."""
     try:
@@ -1123,7 +1107,7 @@ skewness.interpret = lambda v: (
 )
 
 # Kurtosis (Very Low Complexity)
-@register
+#@register
 def kurtosis(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Kurtosis of the time series."""
     try:
@@ -1143,7 +1127,7 @@ kurtosis.interpret = lambda v: (
 )
 
 # Differencing ACF1 (Low Complexity)
-@register
+#@register
 def diff_acf_lag1(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """ACF at lag 1 of differenced series."""
     try:
@@ -1166,7 +1150,7 @@ diff_acf_lag1.interpret = lambda v: (
 )
 
 # Stability (Low Complexity)
-@register
+#@register
 def stability(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Stability measure based on rolling window variance."""
     try:
@@ -1197,7 +1181,7 @@ stability.interpret = lambda v: (
 )
 
 # Lumpiness (Low Complexity)
-@register
+#@register
 def lumpiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Lumpiness measure based on variance of rolling means."""
     try:
@@ -1228,7 +1212,7 @@ lumpiness.interpret = lambda v: (
 )
 
 # ACF Lag 5 (Sum of Squares) (Low Complexity)
-@register
+#@register
 def acf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Sum of squared ACF values up to lag 5."""
     try:
@@ -1255,7 +1239,7 @@ acf_lag5_squared.interpret = lambda v: (
 )
 
 # PACF Lag 5 (Sum of Squares) (Low Complexity)
-@register
+#@register
 def pacf_lag5_squared(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Sum of squared PACF values up to lag 5."""
     try:
@@ -1281,7 +1265,7 @@ pacf_lag5_squared.interpret = lambda v: (
 )
 
 # Spikiness (Medium to High Complexity)
-@register
+#@register
 def spikiness(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Spikiness measure based on extreme values."""
     try:
@@ -1310,7 +1294,7 @@ spikiness.interpret = lambda v: (
 )
 
 # Linearity (R² of linear trend) - Quick Win from scientific research
-@register
+#@register
 def linearity(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """R² of linear regression - measures how linear the trend is.
     
@@ -1337,7 +1321,7 @@ linearity.interpret = lambda v: (
 )
 
 # Crossing Points (median crossings) - Quick Win from scientific research
-@register
+#@register
 def crossing_points(y: pd.Series, *args, **kwargs) -> Optional[float]:
     """Fraction of times the series crosses its median.
     

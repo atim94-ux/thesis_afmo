@@ -33,7 +33,7 @@ from .io import (
 session_to_json_bytes = export_session
 session_from_json_bytes = import_session
 
-# Classic stats (kept for full backwards compatibility)
+# Classic stats
 from .features import *
 
 # New extensibility points (opt‑in in the GUI/analysis)

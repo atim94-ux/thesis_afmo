@@ -22,9 +22,7 @@ class PlotStyle:
     grayscale_min: float = 0.20
     grayscale_max: float = 0.85
 
-
 _PLOT_STYLE: PlotStyle = PlotStyle()
-
 
 def set_plot_style(
     *,
@@ -52,11 +50,9 @@ def set_plot_style(
         grayscale_max=grayscale_max if grayscale_max is not None else _PLOT_STYLE.grayscale_max,
     )
 
-
 def get_plot_style() -> PlotStyle:
     """Return the current global plot style."""
     return _PLOT_STYLE
-
 
 def gray_palette(n: int, *, gray_min: float = 0.20, gray_max: float = 0.85) -> List[str]:
     """Return n distinct gray hex colors between gray_min and gray_max."""

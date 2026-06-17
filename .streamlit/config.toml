@@ -2,7 +2,7 @@
 maxUploadSize = 6000  # in MB, e.g. 1024 = 1 GB
 
 [global]
-# unterdrückt die "use streamlit run"-Warnung bei direkter Ausführung
+# suppresses "use streamlit run"-Warnung for direct execution
 showWarningOnDirectExecution = false
 
 [logger]

@@ -4,10 +4,10 @@ To add a new metric, implement ``metric(y_true, y_pred) -> float`` and
 decorate it with :func:`register_metric`.
 """
 from __future__ import annotations
-import sys, os
-os.environ["PYTHONUNBUFFERED"] = "1"
-sys.stdout.reconfigure(line_buffering=True)
-sys.stderr.reconfigure(line_buffering=True)
+# import sys, os
+# os.environ["PYTHONUNBUFFERED"] = "1"
+# sys.stdout.reconfigure(line_buffering=True)
+# sys.stderr.reconfigure(line_buffering=True)
 from typing import Optional, Dict, Iterable
 import numpy as np
 import pandas as pd
@@ -46,11 +46,6 @@ def compute_metric(name, y_true, metrics: Optional[Iterable[str]] = None, **kwar
 
     Any metric that throws an exception results in a value of ``None`` so a
     single failure never breaks the pipeline.
-
-    Parameters
-    ----------
-    metrics : list[str] or None
-        If ``None``, compute **all** registered metrics.
     """
     func = FC_METRICS_SCORES.get(name)
     if func is None:

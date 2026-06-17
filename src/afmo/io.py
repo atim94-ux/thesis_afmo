@@ -8,12 +8,7 @@ from typing import Optional, Tuple, Dict, Any
 def load_dataframe_multi(file) -> pd.DataFrame:
     """
     Robust loader for tabular time series data.
-
-    Behavior change:
-      - First column is parsed to datetime ONLY if it truly looks like dates.
-        If the column is numeric, it stays numeric.
     """
-    import os
     from pandas.api.types import is_numeric_dtype
 
     # Detect filename to decide Excel vs CSV
@@ -21,7 +16,7 @@ def load_dataframe_multi(file) -> pd.DataFrame:
     is_excel = isinstance(name, str) and name.lower().endswith((".xlsx", ".xls"))
 
     def _as_io(f):
-        # Ensure we can seek (Streamlit uploads are file-like)
+        # Ensure seek (Streamlit uploads are file-like)
         try:
             f.seek(0)
             return f
@@ -105,7 +100,7 @@ def load_dataframe_multi(file) -> pd.DataFrame:
     if not keep:
         raise ValueError(
             "No valid numeric series columns found after parsing. "
-            "Check separators and decimals (we tried ',', ';', tab, '|' with '.' and ',')."
+            "Check separators and decimals (tried ',', ';', tab, '|' with '.' and ',')."
         )
     df = df[keep]
 

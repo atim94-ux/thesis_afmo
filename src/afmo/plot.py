@@ -1,4 +1,4 @@
-"""Utilities for AFMo (src/afmo/plot.py)"""
+"""Utilities for AFMo (src/afmo/plot.py): Plotting Functions for the Data Page."""
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
@@ -65,7 +65,7 @@ def forecast_plot(df: pd.DataFrame, base_col: str, fc: pd.DataFrame, title: str 
     fig.update_layout(title=title, margin=dict(l=10, r=10, t=40, b=10))
     return fig
 
-def make_plotly_figures_nested(out: dict, splits=("train", "val", "test")) -> Dict[str, Dict[str, Any]]:
+# def make_plotly_figures_nested(out: dict, splits=("train", "val", "test")) -> Dict[str, Dict[str, Any]]:
     """
     Build a nested dict of Plotly figures:
       figs[split]["features"][<feature>] = histogram

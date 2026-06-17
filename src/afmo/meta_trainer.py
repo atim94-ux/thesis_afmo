@@ -1,3 +1,6 @@
+"""
+Meta-Learning implementation by Hatim Bouzian, not used in this version of AFMo.
+"""
 import os
 import pickle
 import hashlib
@@ -221,7 +224,7 @@ def _process_single_window(col, y, window_idx, max_windows, horizon, min_train_l
             except Exception:
                 metrics[metric_name] = np.nan
 
-        # Only return if we have valid metrics
+        # Only return if valid metrics
         # Include series_id (col) for GroupKFold support
         if not all(np.isnan(v) for v in metrics.values()):
             return (features, metrics, col)

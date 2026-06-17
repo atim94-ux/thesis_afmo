@@ -26,6 +26,6 @@ with st.sidebar:
 
 st.title("📈 Accuracy of Forecasting Models (AFMo)")
 st.write(
-    "A web-based UI for time-series forecasting and evaluation** "
-    "(first column = datetime, others = time series), **Forecasting**, **Evaluation**, and Evaluation Analysis."
+    "A web-based UI for time-series forecasting and evaluation"
+    "(first column = datetime, others = time series), **Forecasting**, **Evaluation**, and **Evaluation Analysis**."
 )

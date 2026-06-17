@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from typing import Iterable, Tuple, Any, Dict
 from .base import PlotArtifact, Split
+from .style import get_plot_style
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-
-from .style import get_plot_style
 
 # central place to keep consistent sizes and styling
 _MPL_SIZES = dict(title=15, label=12, tick=11, minitext=9)
@@ -176,7 +175,7 @@ def _all_predictors_available(out: dict, split: str) -> list[str]:
 
 def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "val", "test")) -> Dict[str, Dict[str, Any]]:
     """
-    Returns the same nested dict structure as before, but all figures are Matplotlib figures:
+    Returns Matplotlib figures:
       figs[split]["features"][<feature>] = histogram figure
       figs[split]["fc_eval"][<metric>] = histogram figure
       figs[split]["pred"][<metric>] = histogram (mean values), colored by predictor
@@ -268,10 +267,10 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     base_counts = base_counts.add(vc, fill_value=0).astype(int)
                     base_counts = base_counts.reindex(all_preds)
 
-                # --- tie counts per chosen best_method (baseline selection remains unchanged) ---
+                # tie counts per chosen best_method
                 tie_counts = pd.Series(0, index=pd.Index(all_preds, dtype=object))
 
-                # map ts -> chosen best method (after your existing tie-break)
+                # map ts -> chosen best method
                 bm_by_ts = {}
                 try:
                     for _ts, _m in zip(df_bm["ts"], df_bm["best_method"]):
@@ -309,7 +308,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                         # tie case: attribute to the chosen (tie-broken) best_method
                         if len(tied) > 1 and chosen in tied and chosen in tie_counts.index:
                             tie_counts[chosen] += 1
-                # --- /tie counts ---
 
                 scale = 0.85
                 fig, ax = plt.subplots(figsize=(scale * 7, scale * 4.5), facecolor="white")
@@ -324,18 +322,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
                 bars = ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
                 ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
-
-                # Count labels (absolute counts)
-                # for rect, y_abs in zip(bars, ys):
-                #     if y_abs > 0:
-                #         ax.text(
-                #             rect.get_x() + rect.get_width() / 2.0,
-                #             float(rect.get_height()),
-                #             str(int(y_abs)),
-                #             ha="center",
-                #             va="bottom",
-                #             fontsize=_MPL_SIZES["tick"],
-                #         )
 
                 # --- draw a short horizontal line for ties inside the bar (only if tie_count > 0) ---
                 tie_abs = tie_counts.to_numpy(dtype=int)
@@ -394,7 +380,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
             except KeyError:
                 pass
 
-            # --- distribution_pred (unchanged) ---
+            # --- distribution_pred ---
             try:
                 df_bm = _flatten_predicted_best_method(out, split, ranker)
                 all_preds = predictors
@@ -419,17 +405,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 ax.bar(xs, ys_perc, **_mpl_hist_style_kwargs())
                 ax.set_xticks(xs, base_counts.index.astype(str).tolist(), rotation=30, ha="right")
 
-                # for x, y in zip(xs, ys):
-                #     if y > 0:
-                #         ax.text(
-                #             x,
-                #             ys_perc[np.where(xs == x)[0][0]],
-                #             str(int(y)),
-                #             ha="center",
-                #             va="bottom",
-                #             fontsize=_MPL_SIZES["tick"],
-                #         )
-
                 ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
 
                 _style_axes(
@@ -450,9 +425,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 from pathlib import Path
                 from matplotlib.ticker import PercentFormatter
 
-                # ---------------------------------------------------------------------
-                # One-time initialization (place this before your split/ranker loops)
-                # ---------------------------------------------------------------------
+                # One-time initialization
                 selector_stats_rows = []
 
                 def _desc_stats(values):
@@ -473,7 +446,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     return {
                         "mean": float(np.mean(x)),
                         "median": float(np.median(x)),
-                        "std": float(np.std(x, ddof=0)),  # population std
+                        "std": float(np.std(x, ddof=0)),
                         "q05": float(np.quantile(x, 0.05)),
                         "q95": float(np.quantile(x, 0.95)),
                     }
@@ -482,9 +455,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     s = _desc_stats(values)
                     return {f"{prefix}_{k}": v for k, v in s.items()}
 
-                # ---------------------------------------------------------------------
-                # Your main block (inside your existing split/ranker loop)
-                # ---------------------------------------------------------------------
+                # Main block
                 df_bm_pred = _flatten_predicted_best_method(out, split, ranker)
                 all_preds = predictors
 
@@ -640,11 +611,9 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     fpfn_sum > 0.0, (fp_counts.astype(float) / fpfn_sum) * 100.0, 50.0
                 )
 
-                # ---------------------------------------------------------------------
-                # NEW: collect descriptive statistics per selector
-                # ---------------------------------------------------------------------
+                # collect descriptive statistics per selector
                 valid_mask = mn_denom > 0.0  # only predictors with defined denominator
-                selector_label = str(name_ranker)  # or str(ranker), depending on your naming preference
+                selector_label = str(name_ranker)  # or str(ranker), depending on naming preference
 
                 row = {
                     "split": str(split),
@@ -657,9 +626,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
 
                 selector_stats_rows.append(row)
 
-                # ---------------------------------------------------------------------
-                # Plotting block (unchanged except English comments)
-                # ---------------------------------------------------------------------
+                # Plotting block
                 scale = 0.85
                 fig, ax = plt.subplots(figsize=(scale * 7, scale * 4.5), facecolor="white")
                 xs = np.arange(len(all_preds))
@@ -680,7 +647,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 bars_match = ax.bar(x_match, match_perc, width=bar_w, label="Top-1", **style_match)
                 bars_top2 = ax.bar(x_top2, top2_perc, width=bar_w, label="Top-2", **style_top2)
                 bars_top3 = ax.bar(x_top3, top3_perc, width=bar_w, label="Top-3", **style_top3)
-                # bars_ratio = ax.bar(x_ratio, fp_share_perc, width=bar_w, label="FP/FN rate (FP share)", **style_ratio)
 
                 ax.set_xticks(xs, [str(p) for p in all_preds], rotation=30, ha="right")
 
@@ -700,7 +666,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                     fp_c = int(fp_counts[i]) if i < len(fp_counts) else 0
                     fn_c = int(fn_counts[i]) if i < len(fn_counts) else 0
 
-                    rects = [bars_match[i], bars_top2[i], bars_top3[i]]  # ratio bar removed because bars_ratio is commented
+                    rects = [bars_match[i], bars_top2[i], bars_top3[i]]
                     texts = []
 
                     # For match/top-k, display "hit:rest" with denominator = cases where actual == predictor
@@ -736,19 +702,6 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                         for j in order:
                             ys[j] = min(99.0, float(ys[j]))
 
-                    # Draw labels if needed (currently disabled)
-                    # for r, txt, y in zip(rects, texts, ys):
-                    #     if not txt or y is None:
-                    #         continue
-                    #     ax.text(
-                    #         r.get_x() + r.get_width() / 2.0,
-                    #         float(y),
-                    #         txt,
-                    #         ha="center",
-                    #         va="bottom",
-                    #         fontsize=fs,
-                    #     )
-
                 ax.legend(frameon=False, ncol=2, fontsize=_MPL_SIZES.get("tick", 11))
 
                 _style_axes(
@@ -763,9 +716,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                 figs[split].setdefault("best_method", {})
                 figs[split]["best_method"][f"distribution_diff{ranker}"] = fig
 
-                # ---------------------------------------------------------------------
-                # One-time finalization (place AFTER all split/ranker loops have finished)
-                # ---------------------------------------------------------------------
+                # One-time finalization
                 if selector_stats_rows:
                     df_selector_stats = (
                         pd.DataFrame(selector_stats_rows)
@@ -773,263 +724,29 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                         .reset_index(drop=True)
                     )
 
-                    out_dir = Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\sel")
+                    def next_free_path(path: Path) -> Path:
+                        if not path.exists():
+                            return path
+                        stem, suffix = path.stem, path.suffix
+                        i = 1
+                        while True:
+                            candidate = path.with_name(f"{stem}_{i:03d}{suffix}")
+                            if not candidate.exists():
+                                return candidate
+                            i += 1
+
+                    out_dir = '' # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\sel")
                     out_dir.mkdir(parents=True, exist_ok=True)
 
-                    out_csv = out_dir / "selector_match_rates_descriptive.csv"
+                    out_csv_base = out_dir / "selector_match_rates_descriptive.csv"
+                    out_csv = next_free_path(out_csv_base)
+
                     df_selector_stats.to_csv(out_csv, index=False, float_format="%.6f")
-
                     print(f"[INFO] Saved selector descriptive statistics CSV to: {out_csv}")
-
-                # df_bm_pred = _flatten_predicted_best_method(out, split, ranker)
-                # all_preds = predictors
-
-                # # Default: keep old behavior as fallback if we cannot align cases
-                # base_actual = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                # base_pred = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-
-                # if df_bm_actual is not None and not df_bm_actual.empty:
-                #     vc_a = df_bm_actual["best_method"].value_counts()
-                #     base_actual = base_actual.add(vc_a, fill_value=0).astype(int).reindex(all_preds)
-
-                # if df_bm_pred is not None and not df_bm_pred.empty:
-                #     vc_p = df_bm_pred["best_method_pred"].value_counts()
-                #     base_pred = base_pred.add(vc_p, fill_value=0).astype(int).reindex(all_preds)
-
-                # # --- preferred: per-case alignment on ts ---
-                # df_pairs = None
-                # if (df_bm_actual is not None and not df_bm_actual.empty) and (df_bm_pred is not None and not df_bm_pred.empty):
-                #     a_df = df_bm_actual.copy()
-                #     p_df = df_bm_pred.copy()
-                #     a_df["ts"] = a_df["ts"].astype(str)
-                #     p_df["ts"] = p_df["ts"].astype(str)
-
-                #     df_pairs = a_df[["ts", "best_method"]].merge(
-                #         p_df[["ts", "best_method_pred"]],
-                #         on="ts",
-                #         how="inner",
-                #         validate="one_to_one",
-                #     ).dropna(subset=["best_method", "best_method_pred"])
-
-                # # --- compute match / no-match / FN / FP + top2/top3 (counts + perc) ---
-                # if df_pairs is not None and not df_pairs.empty:
-                #     a = df_pairs["best_method"].astype(object)
-                #     p = df_pairs["best_method_pred"].astype(object)
-
-                #     # Build tie-aware top-k sets from real ranks
-                #     real_ranks_map = {}
-                #     try:
-                #         rd_local = (out.get("splits", {}).get(split, {}) or {}).get(f"rank_deviation{ranker}", None)
-                #         if rd_local is None:
-                #             rd_local = (out.get("splits", {}).get(split, {}) or {}).get("rank_deviation", None)
-                #         real_ranks_map = ((rd_local or {}).get("per_ts", {}) or {}).get("real_ranks", {}) or {}
-                #     except Exception:
-                #         real_ranks_map = {}
-
-                #     eps = 1e-12
-
-                #     tie_map: dict[str, set] = {}
-                #     top2_map: dict[str, set] = {}
-                #     top3_map: dict[str, set] = {}
-
-                #     def _topk_set(ranks: dict, k: int) -> set:
-                #         if not isinstance(ranks, dict) or not ranks:
-                #             return set()
-                #         vals = [(pred, float(v)) for pred, v in ranks.items() if v is not None and np.isfinite(v)]
-                #         if not vals:
-                #             return set()
-                #         vals_sorted = sorted(vals, key=lambda t: (t[1], str(t[0])))
-                #         k = int(k)
-                #         k = max(1, k)
-                #         topk = vals_sorted[: min(k, len(vals_sorted))]
-                #         if not topk:
-                #             return set()
-                #         thr = max(v for _, v in topk)
-                #         return {pred for pred, v in vals if v <= thr + eps}
-
-                #     for ts_key, ranks in (real_ranks_map or {}).items():
-                #         if not isinstance(ranks, dict) or not ranks:
-                #             continue
-                #         ts_str = str(ts_key)
-                #         top1 = _topk_set(ranks, 1)
-                #         if top1:
-                #             tie_map[ts_str] = set(top1)
-                #         t2 = _topk_set(ranks, 2)
-                #         if t2:
-                #             top2_map[ts_str] = set(t2)
-                #         t3 = _topk_set(ranks, 3)
-                #         if t3:
-                #             top3_map[ts_str] = set(t3)
-
-                #     def _is_in_set(row, _map: dict[str, set]) -> bool:
-                #         ts_key = str(row.get("ts"))
-                #         pred_m = row.get("best_method_pred")
-                #         s = _map.get(ts_key)
-                #         if s:
-                #             return pred_m in s
-                #         # fallback (no real ranks): only exact match
-                #         return pred_m == row.get("best_method")
-
-                #     # Tie-aware match
-                #     right = df_pairs.apply(lambda r: _is_in_set(r, tie_map), axis=1)
-                #     wrong = ~right
-
-                #     # Top2/Top3 hits (counts by actual label)
-                #     hit_top2 = df_pairs.apply(lambda r: _is_in_set(r, top2_map), axis=1)
-                #     hit_top3 = df_pairs.apply(lambda r: _is_in_set(r, top3_map), axis=1)
-
-                #     match = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                #     nomatch = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                #     fn = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                #     fp = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                #     top2 = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-                #     top3 = pd.Series(0, index=pd.Index(all_preds, dtype=object))
-
-                #     # Match / nomatch attributed to ACTUAL label
-                #     match = match.add(a[right].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-                #     nomatch = nomatch.add(a[wrong].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-
-                #     # Tie-aware FN/FP on wrong cases
-                #     fn = fn.add(a[wrong].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-                #     fp = fp.add(p[wrong].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-
-                #     # Top2/Top3 attributed to ACTUAL label (same denominator as match rate)
-                #     top2 = top2.add(a[hit_top2].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-                #     top3 = top3.add(a[hit_top3].value_counts(), fill_value=0).astype(int).reindex(all_preds)
-
-                #     match_counts = match.to_numpy(dtype=int)
-                #     nomatch_counts = nomatch.to_numpy(dtype=int)
-                #     fp_counts = fp.to_numpy(dtype=int)
-                #     fn_counts = fn.to_numpy(dtype=int)
-                #     top2_counts = top2.to_numpy(dtype=int)
-                #     top3_counts = top3.to_numpy(dtype=int)
-
-                # else:
-                #     # Fallback (no per-case alignment): approximate FP/FN from net distribution differences.
-                #     fp_counts = np.maximum((base_pred - base_actual).to_numpy(dtype=int), 0)
-                #     fn_counts = np.maximum((base_actual - base_pred).to_numpy(dtype=int), 0)
-                #     match_counts = np.zeros(len(all_preds), dtype=int)
-                #     nomatch_counts = np.zeros(len(all_preds), dtype=int)
-                #     top2_counts = np.zeros(len(all_preds), dtype=int)
-                #     top3_counts = np.zeros(len(all_preds), dtype=int)
-
-                # # Denominator per predictor: all cases where actual == predictor
-                # mn_denom = (match_counts.astype(float) + nomatch_counts.astype(float))
-                # match_perc = np.where(mn_denom > 0.0, (match_counts.astype(float) / mn_denom) * 100.0, 0.0)
-                # top2_perc = np.where(mn_denom > 0.0, (top2_counts.astype(float) / mn_denom) * 100.0, 0.0)
-                # top3_perc = np.where(mn_denom > 0.0, (top3_counts.astype(float) / mn_denom) * 100.0, 0.0)
-
-                # # FP/FN ratio: FP / (FP + FN) * 100; if FP=FN=0 -> show 50%
-                # fpfn_sum = (fp_counts.astype(float) + fn_counts.astype(float))
-                # fp_share_perc = np.where(fpfn_sum > 0.0, (fp_counts.astype(float) / fpfn_sum) * 100.0, 50.0)
-
-                # scale = 0.85
-                # fig, ax = plt.subplots(figsize=(scale * 7, scale * 4.5), facecolor="white")
-                # xs = np.arange(len(all_preds))
-
-                # # 4 grouped bars per predictor: match, top2, top3, fp/fn ratio
-                # bar_w = 0.18
-                # x_match = xs - 1.5 * bar_w
-                # x_top2 = xs - 0.5 * bar_w
-                # x_top3 = xs + 0.5 * bar_w
-                # x_ratio = xs + 1.5 * bar_w
-
-                # style_base = _mpl_hist_style_kwargs()
-                # style_match = dict(style_base); style_match["color"] = "tab:green"
-                # style_top2 = dict(style_base); style_top2["color"] = "tab:blue"
-                # style_top3 = dict(style_base); style_top3["color"] = "tab:cyan"
-                # style_ratio = dict(style_base); style_ratio["color"] = "tab:purple"
-
-                # bars_match = ax.bar(x_match, match_perc, width=bar_w, label="Top-1", **style_match)
-                # bars_top2 = ax.bar(x_top2, top2_perc, width=bar_w, label="Top-2", **style_top2)
-                # bars_top3 = ax.bar(x_top3, top3_perc, width=bar_w, label="Top-3", **style_top3)
-                # #bars_ratio = ax.bar(x_ratio, fp_share_perc, width=bar_w, label="FP/FN rate (FP share)", **style_ratio)
-
-                # ax.set_xticks(xs, [str(p) for p in all_preds], rotation=30, ha="right")
-
-                # ax.set_ylim(0.0, 100.0)
-                # ax.set_yticks(np.arange(0, 101, 20))
-                # ax.yaxis.set_major_formatter(PercentFormatter(xmax=100))
-
-                # # Small labels + vertical shifting when bars are similar heights
-                # fs = max(6, int(_MPL_SIZES.get("minitext", 9)) - 3)
-                # min_sep = 2.0  # percent points
-
-                # for i in range(len(all_preds)):
-                #     denom_i = int(mn_denom[i]) if i < len(mn_denom) else 0
-                #     m_c = int(match_counts[i]) if i < len(match_counts) else 0
-                #     t2_c = int(top2_counts[i]) if i < len(top2_counts) else 0
-                #     t3_c = int(top3_counts[i]) if i < len(top3_counts) else 0
-                #     fp_c = int(fp_counts[i]) if i < len(fp_counts) else 0
-                #     fn_c = int(fn_counts[i]) if i < len(fn_counts) else 0
-
-                #     rects = [bars_match[i], bars_top2[i], bars_top3[i]]  # Removed bars_ratio[i] since bars_ratio is commented out
-                #     texts = []
-
-                #     # match/topk: show "hit:miss" with denom = cases where actual==predictor
-                #     if denom_i > 0:
-                #         texts.append(f"{m_c:d}:{(denom_i - m_c):d}")          # match:rest
-                #         texts.append(f"{t2_c:d}:{(denom_i - t2_c):d}")        # top2:rest
-                #         texts.append(f"{t3_c:d}:{(denom_i - t3_c):d}")        # top3:rest
-                #     else:
-                #         texts.append("")
-                #         texts.append("")
-                #         texts.append("")
-
-                #     # ratio: always show FP:FN (even when 0:0 -> bar is 50%)
-                #     # texts.append(f"{fp_c:d}:{fn_c:d}")
-
-                #     base_ys = []
-                #     for r, txt in zip(rects, texts):
-                #         if not txt:
-                #             base_ys.append(None)
-                #         else:
-                #             h = float(r.get_height())
-                #             base_ys.append(min(99.0, h + 1.0))
-
-                #     idxs = [j for j, y in enumerate(base_ys) if y is not None]
-                #     ys = list(base_ys)
-                #     if idxs:
-                #         order = sorted(idxs, key=lambda j: ys[j])
-                #         for j in range(1, len(order)):
-                #             prev = order[j - 1]
-                #             cur = order[j]
-                #             if ys[cur] - ys[prev] < min_sep:
-                #                 ys[cur] = ys[prev] + min_sep
-                #         for j in order:
-                #             ys[j] = min(99.0, float(ys[j]))
-
-                #     # for r, txt, y in zip(rects, texts, ys):
-                #     #     if not txt or y is None:
-                #     #         continue
-                #     #     ax.text(
-                #     #         r.get_x() + r.get_width() / 2.0,
-                #     #         float(y),
-                #     #         txt,
-                #     #         ha="center",
-                #     #         va="bottom",
-                #     #         fontsize=fs,
-                #     #     )
-
-                # ax.legend(frameon=False, ncol=2, fontsize=_MPL_SIZES.get("tick", 11))
-
-                # _style_axes(
-                #     ax,
-                #     title=f"Best predictor quality ({out['config']['model_name']} Forecast, {name_ranker} Ranker)",
-                #     xlabel="Predictor",
-                #     ylabel="Percentage [%]",
-                # )
-
-                # fig.tight_layout()
-                # figs.setdefault(split, {})
-                # figs[split].setdefault("best_method", {})
-                # figs[split]["best_method"][f"distribution_diff{ranker}"] = fig
 
             except KeyError:
                 pass
 
-            # --- the rest of your rank deviation / violin plots etc. is unchanged from your snippet ---
-            # (kept as-is to remain minimal-invasive)
             try:
                 rd = out["splits"][split][f"rank_deviation{ranker}"]
                 hist = rd.get("hist_int", {})

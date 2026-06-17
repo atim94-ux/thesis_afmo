@@ -2,13 +2,14 @@ from .base import PlotArtifact, PlotCollector
 from .registry import PlotKind, register, kinds, get
 from .hist import features_hist, fc_eval_hist, pred_hist, pred_eval_hist, best_method_dist, best_method_quadrant
 from .heatmap import assoc as assoc_heatmaps_builder, pred_eval_violins, violin_pred, best_method_pred_eval_delta_violins, best_method_pred_eval_delta_violins_by_fc, pred_interval_quality
-from .scatter import scatter_features, scatter_clustering, scatter_clustering_pred, scatter_clustering_pred_eval, hist_clustering, lineplot_clustering
+from .scatter import scatter_features, scatter_clustering, scatter_best_method_actual, scatter_clustering_pred, scatter_clustering_pred_eval, hist_clustering, lineplot_clustering
 
 register(PlotKind.FEATURES_HIST, features_hist)
 register(PlotKind.FC_EVAL_HIST, fc_eval_hist)
 register(PlotKind.PRED_HIST, pred_hist)
 register(PlotKind.SCATTER_FEATURES, scatter_features)
 register(PlotKind.SCATTER_CLUSTER, scatter_clustering)
+register(PlotKind.SCATTER_BEST, scatter_best_method_actual)
 register(PlotKind.SCATTER_PRED, scatter_clustering_pred)
 register(PlotKind.SCATTER_PRED_EVAL, scatter_clustering_pred_eval)
 register(PlotKind.HIST_CLUSTER, hist_clustering)

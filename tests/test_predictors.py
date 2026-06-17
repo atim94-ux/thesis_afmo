@@ -59,7 +59,7 @@ class TestMetaLearningDynamicMetrics:
         assert len(predictability_metrics) > 0, "FC_METRICS_PREDICTABILITY should have entries"
         assert len(effectiveness_metrics) > 0, "FC_METRICS_EFFECTIVENESS should have entries"
         
-        # Current hardcoded lists in meta_learning_regressor (these are what we want to replace)
+        # Current hardcoded lists in meta_learning_regressor (these are what is to be replaced)
         hardcoded_predictability = ['rpa', 'rqa', 'mia']
         hardcoded_effectiveness = ['bds', 'ljb', 'runs']
         
@@ -227,7 +227,7 @@ class TestMetaLearningOOD:
             ts1_results = out.get("ts1", {})
             
             # With small training datasets, some OOD warnings are expected because
-            # quantile estimates are unstable. The key is that we GET results,
+            # quantile estimates are unstable. The key is that results are gotten,
             # and the OOD warning mechanism works (tested in other tests).
             # For normal data, the number of OOD features should be limited.
             ood_features = ts1_results.get('__ood_features__', [])

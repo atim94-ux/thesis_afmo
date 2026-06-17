@@ -7,7 +7,6 @@ from utils.persist_utils import pack_study_results, unpack_study_results
 from afmo.plots.build import build_all
 from afmo.plots import PlotCollector
 from afmo.plots.registry import PlotKind
-
 from afmo.study import run_experiment, run_experiment_split
 from afmo.helpers import freq_to_periods_per_year
 
@@ -29,8 +28,7 @@ def _header_export_button() -> None:
 def _strip_plot_titles_from_collector(collector: PlotCollector) -> None:
     """Remove figure/axes titles from all collected plots.
 
-    This affects both the on-page rendering *and* exported images/PDFs (since it mutates
-    the underlying figure objects).
+    This affects both the on-page rendering *and* exported images/PDFs (since it mutates the underlying figure objects).
     """
     for art in collector.all():
         fig = getattr(art, "fig", None)
@@ -87,6 +85,7 @@ def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None
         PlotKind.PRED_HIST,
         PlotKind.SCATTER_FEATURES,
         PlotKind.SCATTER_CLUSTER,
+        PlotKind.SCATTER_BEST,
         PlotKind.SCATTER_PRED,
         PlotKind.SCATTER_PRED_EVAL,
         PlotKind.HIST_CLUSTER,
@@ -123,6 +122,7 @@ def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None
         PlotKind.PRED_HIST: "Prediction histograms",
         PlotKind.SCATTER_FEATURES: "Scatter of Features",
         PlotKind.SCATTER_CLUSTER: "Clustering assignment",
+        PlotKind.SCATTER_BEST: "Scatter of best predictors",
         PlotKind.SCATTER_PRED: "Scatter of Predictions",
         PlotKind.SCATTER_PRED_EVAL: "Scatter of Predictions vs. Eval",
         PlotKind.HIST_CLUSTER: "Histogram of clusters",
@@ -138,7 +138,7 @@ def _render_study_results(dict_res: dict, show_plot_titles: bool = True) -> None
         PlotKind.ASSOC_HEATMAPS: "Association heatmaps (ρ in [-1, 1])",
     }
 
-    # Render grouped by kind (consistent ordering) with one-time 3-column layout per section
+    # Render grouped by kind with one-time 3-column layout per section
     for kind in selected_kinds:
         arts = [a for a in collector.all() if a.kind == kind.value]
         if not arts:
@@ -166,7 +166,7 @@ def _show_study_results(dict_res: dict, show_plot_titles: bool = True) -> None:
     # Render the unified plots
     _render_study_results(dict_res, show_plot_titles=show_plot_titles)
 
-# Always restore raw Python types from whatever we have in session
+# Always restore raw Python types
 def _load_study_results_from_session() -> dict | None:
     # If already a plain dict, just return it
     res = st.session_state.get("study_results", None)
@@ -207,8 +207,8 @@ def _page():
     # Page config
     splitting = False
     show_plot_titles = False
-    model_name = "LightGBM"  # "AUTOARIMA"  #, "LightGBM"
-    seasonal = True
+    model_name = "AUTOARIMA"  # "AUTOARIMA"  #, "LightGBM"
+    seasonal = False # True
 
     # Plot colors (hardcoded)
     face_color = "#6C7CC3" # "#4A6173" # "#4D0013"
@@ -232,7 +232,7 @@ def _page():
         # Set splitting True to calculate only parts of the study.
         m = freq_to_periods_per_year(st.session_state["freq"])
         if splitting:
-            # test how much splits we must do.
+            # test how much splits must be done
             if st.session_state.get("study_results", None) is None:
                 # run for train
                 with st.spinner("Running evaluation study..."):
@@ -288,7 +288,7 @@ def _page():
                 
                 status_container.text("Initializing...")
                 # set dir for evaluation summary (plots will be saved there)
-                save_dir = r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
+                save_dir = '' # r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
                 dict_res = run_experiment(
                     df=st.session_state["data"],
                     freq=m,

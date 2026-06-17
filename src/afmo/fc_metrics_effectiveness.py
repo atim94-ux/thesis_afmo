@@ -5,6 +5,7 @@ decorate it with :func:`register_metric`.
 """
 from __future__ import annotations
 from typing import Optional, Dict, Iterable
+from math import erf, sqrt
 import numpy as np
 import pandas as pd
 from .core.registry import register_fc_metric_effectiveness as register, FC_METRICS_EFFECTIVENESS
@@ -72,15 +73,14 @@ def ljb(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
 ljb.greater_is_better = True
 ljb.name = 'LJB'
 ljb.bounded_01 = True  # p-value bounded to [0, 1]
-    
-from math import erf, sqrt
+
 #@register
 def runs(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     """
     Wald–Wolfowitz runs test on residual signs, mapped to [0, 1] via a two-sided p-value.
     Returns 1 for clearly random/insufficient evidence against randomness, 0 for clearly non-random.
     """
-    # Expect the same cleaning helper as in your codebase
+    # Expect the same cleaning helper as in codebase
     yt, yp = _clean_pair(y_true, y_pred)
     s = np.subtract(yt, yp)
 
@@ -120,7 +120,7 @@ def runs(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     denom = N * (N - 1)
     var_R = (2.0 * n1 * n2 * (2.0 * n1 * n2 - n1 - n2)) / (denom * N) if denom > 0 else np.nan
 
-    # Degenerate variance indicates we cannot compute a valid z-score
+    # Degenerate variance indicates a valid z-score cannot be computed
     if not np.isfinite(var_R) or var_R <= 0:
         return 1.0
 
@@ -142,7 +142,8 @@ runs.bounded_01 = True  # p-value bounded to [0, 1]
 @register
 def resid_acf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
     """
-    Residual serial-dependence adequacy using a Ljung–Box-inspired magnitude, mapped to [0, 1].
+    Residual serial-dependence adequacy using a Ljung–Box
+    magnitude, mapped to [0, 1].
 
     Magnitude:
         A = Q_LB / df
@@ -152,11 +153,6 @@ def resid_acf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optio
     Mapping to [0,1] (larger is better):
         score = exp(-lambda * A)
     where lambda is chosen such that score(A0) = 0.5 by default (A0=1.0).
-
-    Notes:
-        - Default max_lag is conservative for small samples (n=26 -> 5).
-        - dof_adjust lets you reduce df if you want ARMA-style adjustment (e.g., p+q).
-        - This uses the Ljung–Box construction for the magnitude, but does NOT use the p-value.
     """
     yt, yp = _clean_pair(y_true, y_pred)
     e = np.subtract(yt, yp)
@@ -220,10 +216,8 @@ def resid_acf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optio
     score = float(np.exp(-lam * A))
     score = max(0.0, min(1.0, score))  # clamp to [0,1]
 
-    # score is originally smaller is better, but it was mapped to greater is better, so we map back
+    # score is originally smaller is better, but it was mapped to greater is better, so map back
     return 1 - float(np.around(score, 4))
-
-
 resid_acf_max_score.greater_is_better = False
 resid_acf_max_score.name = "Ljung-Box"
 resid_acf_max_score.bounded_01 = True
@@ -246,11 +240,11 @@ def mean_bias_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[
 
     # Too few values to judge bias reliably
     if len(e) < 2:
-        return np.uniform(0.2, 0.8)
+        return 1.0 # np.uniform(0.2, 0.8)
 
     # Perfect predictions
     if np.all(e == 0):
-        return np.uniform(0.2, 0.8)
+        return 1.0 # np.uniform(0.2, 0.8)
 
     e = np.asarray(e, dtype=float)
     mu = float(np.mean(e))
@@ -258,7 +252,7 @@ def mean_bias_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[
 
     # Degenerate variance: cannot standardize; treat as ideal only if mean is exactly zero
     if not np.isfinite(sd) or sd <= 0:
-        return np.uniform(0.2, 0.8) #return 1.0 if np.isfinite(mu) and abs(mu) == 0 else 0.0
+        return 1.0 if np.isfinite(mu) and abs(mu) == 0 else 0.0 # np.uniform(0.2, 0.8) #
 
     B = abs(mu) / sd
 
@@ -271,10 +265,8 @@ def mean_bias_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[
     score = float(np.exp(-lam * B))
     score = max(0.0, min(1.0, score))  # clamp
 
-    # score is originally smaller is better, but it was mapped to greater is better, so we map back
+    # score is originally smaller is better, but it was mapped to greater is better, so map back
     return 1 - float(np.around(score, 4))
-
-
 mean_bias_score.greater_is_better = False
 mean_bias_score.name = "Mean Bias"
 mean_bias_score.bounded_01 = True
@@ -301,7 +293,7 @@ def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Opt
 
     # Too few values to assess volatility clustering
     if len(e) < 3:
-        return np.uniform(0, 1)
+        return 1 # np.uniform(0, 1)
 
     # Perfect predictions
     if np.all(e == 0):
@@ -311,7 +303,7 @@ def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Opt
     e = e[np.isfinite(e)]
     n = len(e)
     if n < 3:
-        return np.uniform(0, 1)
+        return 1 # np.uniform(0, 1)
 
     e2 = e ** 2
     e2c = e2 - float(np.mean(e2))
@@ -326,7 +318,7 @@ def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Opt
     # If squared residuals are (near) constant, no clustering can be detected robustly
     total_var = float(np.dot(e2c, e2c))
     if not np.isfinite(total_var) or total_var <= eps:
-        return np.uniform(0, 1)
+        return 1 # np.uniform(0, 1)
 
     max_abs_rho = 0.0
     for k in range(1, m + 1):
@@ -357,82 +349,11 @@ def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Opt
     score = float(np.exp(-np.log(2.0) * (H / H0) ** alpha))
     score = max(0.0, min(1.0, score))  # clamp
 
-    # score is originally smaller is better, but it was mapped to greater is better, so we map back
+    # score is originally smaller is better, but it was mapped to greater is better, so map back
     return 1 - float(np.around(score, 4))
-
-
 resid_sqacf_max_score.greater_is_better = False
 resid_sqacf_max_score.name = "Heteroscedasticity"
 resid_sqacf_max_score.bounded_01 = True
-
-
-
-# @register
-# def resid_sqacf_max_score(y_true: pd.Series, y_pred: pd.Series, **kwargs) -> Optional[float]:
-#     """
-#     Conditional heteroscedasticity / volatility-clustering adequacy based on the maximum absolute ACF
-#     of squared residuals, mapped to [0, 1].
-
-#     Magnitude:
-#         H = max_{k=1..m} |rho_{e^2}(k)|     (0 is ideal)
-
-#     Mapping to [0,1] (larger is better):
-#         score = exp(-lambda * H)
-#     where lambda is chosen such that score(H0) = 0.5 by default (H0=0.3).
-#     """
-#     yt, yp = _clean_pair(y_true, y_pred)
-#     e = np.subtract(yt, yp)
-
-#     # Too few values to assess volatility clustering
-#     if len(e) < 3:
-#         return np.uniform(0, 1)
-
-#     # Perfect predictions
-#     if np.all(e == 0):
-#         return 1.0
-
-#     e = np.asarray(e, dtype=float)
-#     e = e[np.isfinite(e)]
-#     n = len(e)
-#     if n < 3:
-#         return np.uniform(0, 1)
-
-#     e2 = e ** 2
-
-#     # Default lag choice is conservative for small samples (n=26 -> 5)
-#     default_m = max(1, min(10, n // 5))
-#     m = int(kwargs.get("max_lag", default_m))
-#     m = max(1, min(m, n - 1))
-
-#     e2m = float(np.mean(e2))
-#     denom = float(np.sum((e2 - e2m) ** 2))
-
-#     # If squared residuals have (near) zero variance, there's no volatility clustering to detect
-#     if not np.isfinite(denom) or denom <= 0:
-#         return np.uniform(0, 1)
-
-#     max_abs_rho = 0.0
-#     for k in range(1, m + 1):
-#         num = float(np.sum((e2[k:] - e2m) * (e2[:-k] - e2m)))
-#         rho = num / denom
-#         if np.isfinite(rho):
-#             max_abs_rho = max(max_abs_rho, abs(rho))
-
-#     H = float(max_abs_rho)
-
-#     # Calibrate lambda via a "half-score" reference magnitude H0
-#     H0 = float(kwargs.get("H0", 0.3))
-#     if not np.isfinite(H0) or H0 <= 0:
-#         H0 = 0.3
-#     lam = float(np.log(2.0) / H0)
-
-#     score = float(np.exp(-lam * H))
-#     score = max(0.0, min(1.0, score))  # clamp
-
-#     return float(np.around(score, 4))
-# resid_sqacf_max_score.greater_is_better = True
-# resid_sqacf_max_score.name = "Heteroscedasticity"
-# resid_sqacf_max_score.bounded_01 = True
 
 
 def compute_metrics(y_true, y_pred, metrics: Optional[Iterable[str]] = None, **kwargs) -> Dict[str, Optional[float]]:
@@ -440,11 +361,6 @@ def compute_metrics(y_true, y_pred, metrics: Optional[Iterable[str]] = None, **k
 
     Any metric that throws an exception results in a value of ``None`` so a
     single failure never breaks the pipeline.
-
-    Parameters
-    ----------
-    metrics : list[str] or None
-        If ``None``, compute **all** registered metrics.
     """
     names = list(FC_METRICS_EFFECTIVENESS.keys()) if metrics is None else list(metrics)
     out: Dict[str, Optional[float]] = {}
@@ -463,11 +379,6 @@ def compute_metric(name, y_true, y_pred, metrics: Optional[Iterable[str]] = None
 
     Any metric that throws an exception results in a value of ``None`` so a
     single failure never breaks the pipeline.
-
-    Parameters
-    ----------
-    metrics : list[str] or None
-        If ``None``, compute **all** registered metrics.
     """
     func = FC_METRICS_EFFECTIVENESS.get(name)
     if func is None:

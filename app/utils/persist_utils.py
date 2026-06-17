@@ -6,16 +6,14 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, date, time, timedelta
 from collections import defaultdict, OrderedDict
-import pickle  # for serializing arbitrary Python objects (e.g. sklearn pipelines)
+import pickle  # for serializing arbitrary Python objects
 import base64  # for encoding pickled bytes into JSON-friendly strings
 
 _TAG = "__type__"
 _VAL = "value"
 
-
 def _is_primitive(x: Any) -> bool:
     return x is None or isinstance(x, (str, bool, int, float))
-
 
 def _finite_number(x: Any) -> Any:
     if isinstance(x, (int, np.integer)):
@@ -29,7 +27,6 @@ def _finite_number(x: Any) -> Any:
     if isinstance(x, np.generic):
         return _finite_number(x.item())
     return x
-
 
 def _factory_name(f):
     # recognize common default factories so defaultdicts can be restored

@@ -4,10 +4,10 @@ To add a new metric, implement ``metric(y_true, y_pred) -> float`` and
 decorate it with :func:`register_metric`.
 """
 from __future__ import annotations
-import sys, os
-os.environ["PYTHONUNBUFFERED"] = "1"
-sys.stdout.reconfigure(line_buffering=True)
-sys.stderr.reconfigure(line_buffering=True)
+# import sys, os
+# os.environ["PYTHONUNBUFFERED"] = "1"
+# sys.stdout.reconfigure(line_buffering=True)
+# sys.stderr.reconfigure(line_buffering=True)
 from typing import Optional, Dict, Iterable
 import numpy as np
 import pandas as pd
@@ -28,7 +28,6 @@ def _clean_pair(y_true, y_pred):
 
 def smape(y_true, y_pred, **kwargs) -> Optional[float]:
     """Symmetric mean absolute percentage error (sMAPE).
-
     Defined as:
         mean( |y - yhat| / (|y| + |yhat|) )
     """
@@ -118,7 +117,7 @@ def rpe(y_true: pd.Series,
     rpe = float(rpe_vals.mean())
 
     if np.isnan(rpe):
-        print('ZZZ rpe is None ', scale, eps, len(err), len(y_true), len(y_pred), len(yt), len(yp), common_idx, yt.isna().any(), yp.isna().any(), past.isna().any()) # , yt, yp, past
+        # print('ZZZ rpe is None ', scale, eps, len(err), len(y_true), len(y_pred), len(yt), len(yp), common_idx, yt.isna().any(), yp.isna().any(), past.isna().any()) # , yt, yp, past
         rpe = 1.0
 
     return np.around(rpe, 4)
@@ -135,18 +134,17 @@ def rqe(y_true: pd.Series,
     """
     Relative Quantity Error (RQE) in [0, 1], where 0 means a perfect quantity forecast.
 
-    Idea:
-        Compare total quantities:
-            err_tot = | sum(y_true) - sum(y_pred) |
+    Compare total quantities:
+        err_tot = | sum(y_true) - sum(y_pred) |
 
-        Normalize this by a robust scale estimated from past data and scaled to the
-        forecast horizon length N:
-            scale_val = MAD(y_past) about the mean
-            scale_tot = N * scale_val
+    Normalize this by a robust scale estimated from past data and scaled to the
+    forecast horizon length N:
+        scale_val = MAD(y_past) about the mean
+        scale_tot = N * scale_val
 
-        The bounded form
-            RQE = err_tot / (err_tot + scale_tot)
-        lies in [0, 1] without arbitrary clipping.
+    The bounded form
+        RQE = err_tot / (err_tot + scale_tot)
+    lies in [0, 1] without arbitrary clipping.
     """
     if not isinstance(y_true, pd.Series) or not isinstance(y_pred, pd.Series) or not isinstance(y_past, pd.Series):
         raise TypeError("All inputs must be pandas Series.")
@@ -191,7 +189,7 @@ def rqe(y_true: pd.Series,
     rqe_val = err_tot / (err_tot + scale_tot + eps)
 
     if np.isnan(rqe_val):
-        print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
+        # print('ZZZ rqe is None ', rqe_val, y_true.sum(), y_pred.sum(), y_past.sum())
         return 1.0
 
     return float(np.around(rqe_val, 4))
@@ -200,29 +198,29 @@ rqe.name = 'Quantity E.'
 
 from typing import Optional
 
-@register
+#@register
 def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     """
-    Relative Mean Interval Width (RMIW) auf voller Past-Data-Skala (inkl. Ausreißer).
+    Relative Mean Interval Width (RMIW) on the full past-data scale, including outliers.
 
     Definition:
         RMIW = mean(y_high - y_low) / (max(past_data) - min(past_data))
 
-    Erwartete kwargs (eines davon):
+    Expected kwargs (one of them):
         - y_past
         - past_data
         - y_train
         - train_series
 
-    Hinweis:
-        Falls keine Past Data übergeben wird, wird auf y_true zurückgefallen.
+    Note:
+        If no past data is provided, y_true is used as a fallback.
     """
-    # --- Inputs robust in Series konvertieren ---
+    # Convert inputs robustly to Series
     yt = y_true if isinstance(y_true, pd.Series) else pd.Series(y_true)
     yl = y_low if isinstance(y_low, pd.Series) else pd.Series(y_low)
     yh = y_high if isinstance(y_high, pd.Series) else pd.Series(y_high)
 
-    # Auf gemeinsame Länge kürzen
+    # Trim to common length
     n = min(len(yt), len(yl), len(yh))
     if n == 0:
         return None
@@ -233,12 +231,12 @@ def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
         "high": yh.reset_index(drop=True).iloc[:n],
     })
 
-    # Nur gültige Intervallgrenzen behalten
+    # Keep only valid interval bounds
     df = df.dropna(subset=["low", "high"])
     if df.empty:
         return None
 
-    # Falls low > high, tauschen
+    # If low > high, swap them
     flipped = df["low"] > df["high"]
     if flipped.any():
         low_fixed = df.loc[flipped, "high"].to_numpy()
@@ -252,7 +250,7 @@ def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     if not np.isfinite(miw):
         return None
 
-    # --- Past Data aus kwargs lesen ---
+    # --- Read past data from kwargs ---
     past = kwargs.get("y_past")
     if past is None:
         past = kwargs.get("past_data")
@@ -261,7 +259,7 @@ def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     if past is None:
         past = kwargs.get("train_series")
     if past is None:
-        # Fallback, falls nichts übergeben wurde
+        # Fallback if nothing was provided
         past = y_true
 
     p = past if isinstance(past, pd.Series) else pd.Series(past)
@@ -269,10 +267,10 @@ def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     if p.empty:
         return None
 
-    # --- Volle Skala inkl. Ausreißern ---
+    # --- Full scale including outliers ---
     scale = p.max() - p.min()
 
-    # Bei degenerierter Skala ist Metrik nicht definiert
+    # For a degenerate scale, the metric is undefined
     if (not np.isfinite(scale)) or (scale <= 0):
         return None
 
@@ -280,7 +278,7 @@ def rel_mean_interval_width(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     if not np.isfinite(rmiw):
         return None
 
-    return rmiw
+    return float(np.clip(rmiw, 0.0, 1.0))
 rel_mean_interval_width.greater_is_better = False
 rel_mean_interval_width.name = "Int. Width"
 
@@ -296,7 +294,6 @@ def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     yt = y_true if isinstance(y_true, pd.Series) else pd.Series(y_true)
     yl = y_low  if isinstance(y_low,  pd.Series) else pd.Series(y_low)
     yh = y_high if isinstance(y_high, pd.Series) else pd.Series(y_high)
-
 
     if y_true.sum() == y_low.sum() == y_high.sum():
         return 0.0
@@ -317,12 +314,53 @@ def mia(y_true, y_low, y_high, **kwargs) -> Optional[float]:
     mie = outside.mean()
 
     if np.isnan(mie):
-        print('ZZZ mie is None ', yt.index, yl.index, yh.index, mie, y_true.sum(), y_low.sum(), y_high.sum(), outside, df, yt, yl, yh)
+        # print('ZZZ mie is None ', yt.index, yl.index, yh.index, mie, y_true.sum(), y_low.sum(), y_high.sum(), outside, df, yt, yl, yh)
         return 1.0
 
     return 1 - float(mie)
 mia.greater_is_better = True
 mia.name = 'MIA'
+
+@register
+def mie(y_true, y_low, y_high, **kwargs) -> Optional[float]:
+    """
+    Mean Interval Error (MIE): proportion of targets outside [y_low, y_high].
+    = 1 - empirical coverage. Value range: [0, 1] with valid data.
+    """
+    yt = y_true if isinstance(y_true, pd.Series) else pd.Series(y_true)
+    yl = y_low  if isinstance(y_low,  pd.Series) else pd.Series(y_low)
+    yh = y_high if isinstance(y_high, pd.Series) else pd.Series(y_high)
+
+    # Trim to common length
+    n = min(len(yt), len(yl), len(yh))
+    if n == 0:
+        return None
+
+    df = pd.DataFrame({
+        "y":   yt.reset_index(drop=True).iloc[:n],
+        "low": yl.reset_index(drop=True).iloc[:n],
+        "high":yh.reset_index(drop=True).iloc[:n],
+    })
+
+    # Use only complete rows; otherwise NaNs would bias MIE downward
+    df = df.dropna(subset=["y", "low", "high"])
+    if df.empty:
+        return None
+
+    # If low > high, swap them
+    flipped = df["low"] > df["high"]
+    if flipped.any():
+        df.loc[flipped, ["low", "high"]] = df.loc[flipped, ["high", "low"]].to_numpy()
+
+    outside = (df["y"] < df["low"]) | (df["y"] > df["high"])
+    val = outside.mean()
+
+    if not np.isfinite(val):
+        return None
+
+    return float(val)
+mie.greater_is_better = False
+mie.name = "MIE"
 
 def mae(y_true, y_pred, **kwargs):
     """Mean Absolute Error (NaN/inf safe)."""
@@ -347,11 +385,6 @@ def compute_metrics(y_true, metrics: Optional[Iterable[str]] = None, **kwargs) -
 
     Any metric that throws an exception results in a value of ``None`` so a
     single failure never breaks the pipeline.
-
-    Parameters
-    ----------
-    metrics : list[str] or None
-        If ``None``, compute **all** registered metrics.
     """
     names = list(FC_METRICS_PREDICTABILITY.keys()) if metrics is None else list(metrics)
     out: Dict[str, Optional[float]] = {}
@@ -370,11 +403,6 @@ def compute_metric(name, y_true, metrics: Optional[Iterable[str]] = None, **kwar
 
     Any metric that throws an exception results in a value of ``None`` so a
     single failure never breaks the pipeline.
-
-    Parameters
-    ----------
-    metrics : list[str] or None
-        If ``None``, compute **all** registered metrics.
     """
     func = FC_METRICS_PREDICTABILITY.get(name)
     if func is None:

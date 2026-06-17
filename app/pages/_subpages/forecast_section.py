@@ -57,9 +57,10 @@ def run_forecast_section():
     left, right = st.columns([1, 1])
     with left:
         from afmo.core.registry import FC_MODELS
-        available_modes = [n for n in FC_MODELS.keys()] # [:-1] # exclude LightGBM for now
-        if not available_modes:
-            available_modes = ["AUTOARIMA"]
+        available_modes = ["AUTOARIMA", "LightGBM"]
+        #available_modes = [n for n in FC_MODELS.keys()] # [:-1] # exclude LightGBM for now
+        # if not available_modes:
+        #     available_modes = ["AUTOARIMA"]
         mode = st.selectbox(
             "Forecast Method",
             available_modes,

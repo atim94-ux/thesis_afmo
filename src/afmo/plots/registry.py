@@ -7,6 +7,7 @@ class PlotKind(str, Enum):
     FC_EVAL_HIST = "fc_eval/hist"
     SCATTER_FEATURES = "scatter/features"
     SCATTER_CLUSTER = "scatter/cluster"
+    SCATTER_BEST = "scatter/best"
     SCATTER_PRED = "scatter/pred"
     SCATTER_PRED_EVAL = "scatter/pred_eval"
     HIST_CLUSTER = "hist/cluster"

@@ -1,26 +1,31 @@
 from typing import Any, Dict, Set, Optional, Iterable, Tuple
-import os
-os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
+import numpy as np
+import pandas as pd
 import tempfile
 import pickle
 from uuid import uuid4
 import math
 import re
 import itertools
-from collections import defaultdict
+import time
+from contextlib import contextmanager
+import os
+os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
-import numpy as np
-import pandas as pd
-from afmo.split import split_df_train_val_test, cut_last_non_na, split_windows
+from afmo.split import split_df_train_val_test, cut_last_non_na
 from afmo.core.registry import FEATURES, FC_MODELS, PREDICTORS, FC_METRICS_SCORES, FC_METRICS_PREDICTABILITY, FC_METRICS_EFFECTIVENESS, PREDICTOR_METRICS
+from afmo.core.registry import (
+    FEATURES as REG_FEATURES,
+    FC_MODELS as REG_FCMODELS,
+    PREDICTORS as REG_PREDICTORS,
+    FC_METRICS_PREDICTABILITY as REG_METRICS,
+    PREDICTOR_METRICS as REG_PREDICTOR_METRICS,
+)
 from afmo.features import get_feature_values
 from afmo.fc_models import get_fc_result, get_fc_results
 from afmo.predictors import get_pred_value, get_pred_values
 from afmo.fc_metrics_scores import get_metric_value
 from afmo.predictor_metrics import get_pred_metric_value
-
-import time
-from contextlib import contextmanager
 
 @contextmanager
 def timed(label: str):
@@ -40,19 +45,11 @@ def _log_progress(phase: str, current: int, total: int, extra: str = ""):
     if current >= total:
         print()
 
-from afmo.core.registry import (
-    FEATURES as REG_FEATURES,
-    FC_MODELS as REG_FCMODELS,
-    PREDICTORS as REG_PREDICTORS,
-    FC_METRICS_PREDICTABILITY as REG_METRICS,
-    PREDICTOR_METRICS as REG_PREDICTOR_METRICS,
-)
-
-def stash_simcv_payload(*, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, df_cluster_train) -> str:
+def stash_simcv_payload(*, Y_train=None, X_raw_train=None, X_reduced_train=None, pca_pipe_train=None, meta=None, X_train=None, X_target=None, fc_train=None, fc_eval=None, df_cluster_train=None) -> str:
     """Serialize payload to a temp file and return its absolute path."""
     path = os.path.join(tempfile.gettempdir(), f"simcv_{uuid4().hex}.pkl")
     with open(path, "wb") as f:
-        pickle.dump({"Y_train": Y_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "meta": meta, "X_target": X_target, "fc_train": fc_train, "df_cluster_train": df_cluster_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump({"Y_train": Y_train, "X_train": X_train, "X_raw_train": X_raw_train, "X_reduced_train": X_reduced_train, "pca_pipe_train": pca_pipe_train, "meta": meta, "X_target": X_target, "fc_train": fc_train, "fc_eval": fc_eval, "df_cluster_train": df_cluster_train}, f, protocol=pickle.HIGHEST_PROTOCOL)
     return path
 
 def _resolve_registry(param_value, fallback_registry, display_name: str):
@@ -85,7 +82,6 @@ def _to_1d_finite_float_array(x: Any) -> np.ndarray:
     arr = np.asarray(x, dtype=float).reshape(-1)
     return arr[np.isfinite(arr)]
 
-
 def _mase(y_true: Any, y_pred: Any, y_past: Any, eps: float = 1e-12) -> float:
     """Compute MASE with lag-1 scaling from in-sample history."""
     yt = np.asarray(y_true, dtype=float).reshape(-1)
@@ -105,7 +101,6 @@ def _mase(y_true: Any, y_pred: Any, y_past: Any, eps: float = 1e-12) -> float:
         return float("nan")
 
     return float(mae / scale)
-
 
 def _smape_01(y_true: Any, y_pred: Any, eps: float = 1e-12) -> float:
     """Compute sMAPE in the [0, 1] convention."""
@@ -141,7 +136,6 @@ def _build_unique_text_path(base_dir: str, file_name: str) -> str:
         if not os.path.exists(candidate):
             return candidate
         i += 1
-
 
 def _write_best_method_issue_summary_txt(
     issues: list[Dict[str, Any]],
@@ -191,7 +185,6 @@ def _write_best_method_issue_summary_txt(
             f.write("\n".join(lines))
         return txt_path
 
-
 def _build_unique_csv_path(base_dir: str, file_name: str) -> str:
     """Return a non-existing CSV path by appending a timestamp/counter when needed."""
     root, ext = os.path.splitext(file_name)
@@ -222,7 +215,7 @@ def _compute_interval_coverage_map(
     Compute per-series interval coverage rate over the forecast horizon.
 
     Coverage rate = share of y_true values inside [lower, upper].
-    This is computed only for CSV summary reporting and does not change fc_eval.
+    This is computed only for CSV summary reporting.
     """
     coverage: Dict[str, float] = {}
 
@@ -265,8 +258,6 @@ def _compute_interval_coverage_map(
 
     return coverage
 
-
-
 def _save_fc_eval_summary_csv(
     fc_eval: Dict[str, Dict[str, float]],
     split_name: str,
@@ -304,9 +295,7 @@ def _save_fc_eval_summary_csv(
             "q95": float(np.quantile(vals, 0.95)),
         }
 
-    # Resolve coverage source:
-    # 1) explicit coverage map (preferred),
-    # 2) fallback to existing fc_eval keys if available.
+    # Resolve coverage source
     cov_map = coverage_rate_map
     if cov_map is None:
         for k in ("CoverageRate", "coverage_rate", "coverage", "Coverage", "MIA"):
@@ -335,14 +324,14 @@ def _save_fc_eval_summary_csv(
             }
         )
 
-    # Do not sort; preserve explicit row order.
+    # Preserve explicit row order.
     df_stats = pd.DataFrame(rows, columns=["metric", "mean", "median", "std", "q05", "q95"])
 
     # Prefer the requested directory and generate a fresh file name if one already exists.
     base_file_name = f"{prefix}_{model_name}_{split_name}.csv"
     csv_path = _build_unique_csv_path(base_dir + '/fc_model_eval/', base_file_name)
 
-    # mode="x" prevents accidental overwrite in race conditions.
+    # mode="x" prevents accidental overwrite.
     try:
         df_stats.to_csv(csv_path, index=False, mode="x")
         return csv_path
@@ -357,8 +346,6 @@ def _save_fc_eval_summary_csv(
         csv_path = _build_unique_csv_path(fallback_dir, base_file_name)
         df_stats.to_csv(csv_path, index=False, mode="x")
         return csv_path
-
-
 
 def evaluate_fc(df_split: pd.DataFrame,
                 fc: Dict[str, Any],
@@ -403,7 +390,7 @@ def evaluate_fc(df_split: pd.DataFrame,
             y_pred=y_pred_tail,
         )
 
-        # Additional fc_eval metrics requested by the user.
+        # Additional fc_eval metric
         result.setdefault("MASE", {})[ts_key] = _mase(
             y_true=y_true_tail,
             y_pred=y_pred_tail,
@@ -428,13 +415,11 @@ def _sanitize_features_df(X: pd.DataFrame) -> pd.DataFrame:
 
 def build_features_train(df_split: pd.DataFrame, fc_horizon: int):
     """
-    Build feature matrix X using dict assembly to reduce pandas overhead.
-    IMPORTANT: keep index labels exactly as df_split.columns (no str()).
+    Build feature matrix X using dict assembly to reduce pandas overhead. Keep index labels exactly as df_split.columns (no str()).
     """
     from .helpers import prep_X
     X_raw, X_reduced, pca_pipe, X, meta = prep_X(cut_last_non_na(df_split, fc_horizon))
 
-    return X_raw, X_reduced, pca_pipe, X, meta
     return X_raw, X_reduced, pca_pipe, X, meta
 
 def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_reduced_train: pd.DataFrame, pca_pipe_train, meta, fc_horizon: int):
@@ -449,8 +434,7 @@ def build_features_target(Y_target: pd.DataFrame, X_raw_train: pd.DataFrame, X_r
 def get_features_selected(df_split: pd.DataFrame, fc_horizon: int, freq: int):
     """
     Build feature matrix X using dict assembly to reduce pandas overhead.
-    Only includes features from the 'study' group for evaluation display.
-    IMPORTANT: keep index labels exactly as df_split.columns (no str()).
+    Only includes features from the 'study' group for evaluation display. Keep index labels exactly as df_split.columns (no str()).
     """
     df_train_part = cut_last_non_na(df_split, fc_horizon)
     feat_rows = {}
@@ -477,6 +461,7 @@ def make_predictions(df_split: pd.DataFrame,
                      X_train: pd.DataFrame,
                      X_target: pd.DataFrame,
                      fc: Dict[str, Any],
+                     fc_eval: Dict[str, Any],
                      model_name: str,
                      model_params: dict,
                      fc_horizon: int,
@@ -526,13 +511,13 @@ def make_predictions(df_split: pd.DataFrame,
                 df_cluster_train = None
             else:
                 df_cluster_train = dict_df_cluster_train[predictor_name]
-            payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, meta=meta, X_train=X_train, X_target=X_target, fc_train=fc, df_cluster_train=df_cluster_train)
+            payload_path = stash_simcv_payload(Y_train=df_train, X_raw_train=X_raw, X_reduced_train=X_reduced, pca_pipe_train=pca_pipe, meta=meta, X_train=X_train, X_target=X_target, fc_train=fc, fc_eval=fc_eval, df_cluster_train=df_cluster_train)
 
             meta_dict = {"_simcv_payload_path": payload_path}
             if meta_model_path:
                 meta_dict["meta_model_path"] = meta_model_path
 
-            print('DEBUG-1 ', df_split[df_split.columns[0]].dropna())
+            #print('DEBUG-1 ', df_split[df_split.columns[0]].dropna())
 
             per_ts, dict_info = get_pred_values(
                         name=predictor_name,
@@ -551,6 +536,7 @@ def make_predictions(df_split: pd.DataFrame,
                         pca_pipe_train=pca_pipe,
                         meta=meta,
                         fc_train=fc,
+                        fc_eval=fc_eval,
                         df_cluster_train=df_cluster_train
                         )
             if isinstance(dict_info, dict) and predictor_name == "sim_cv":
@@ -568,7 +554,6 @@ def evaluate_predictions(fc_eval: Dict[str, Dict[str, float]],
     """
     Return pred_eval as:
       {predictor_name: {pred_metric_name: {metric_name: {ts_key: value}}}}
-    Robust to missing metric keys in individual predictor outputs.
     """
     out: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
     fc_metric_names = list(fc_eval.keys())
@@ -679,8 +664,6 @@ def _utilities_from_ranks(ranks: Dict[str, float]) -> Dict[str, float]:
         return {k: 1.0 for k in ranks.keys()}
     return {k: 1.0 - (r - 1.0) / (P - 1.0) for k, r in ranks.items()}
 
-# 
-
 def _dcg_at_k(rels: list[float], k: int) -> float:
     """Discounted cumulative gain for the first k items (k >= 1)."""
     if k <= 0:
@@ -748,7 +731,6 @@ def _relevance_from_pred_eval(pred_eval_split: Dict[str, Dict[str, Dict[str, Dic
         rel_by_ts[ts] = {p: int(max(P - int(ranks.get(p, P)), 0)) for p in predictors}
     return rel_by_ts, predictors
 
-
 def _is_mis_metric_name(metric_name: Any) -> bool:
     """Heuristic check whether an fc-metric name corresponds to MIS."""
     s = str(metric_name).strip().lower().replace("-", "_").replace(" ", "")
@@ -760,7 +742,6 @@ def _is_mis_metric_name(metric_name: Any) -> bool:
         or "Mean Interval Score" in s
         or "meanintervalscore" in s
     )
-
 
 def _build_mis_secondary_by_ts(
     pred_eval_split: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
@@ -920,7 +901,6 @@ def _sort_scores_by_preferred_order(
 
     return [(k, float(scores[k])) for k in out_keys]
 
-
 def _strict_ranks_from_scores(
     scores: Dict[str, float],
     preferred_order: Iterable[str],
@@ -943,7 +923,6 @@ def _strict_ranks_from_scores(
         secondary_lower_better=lower_secondary_better,
     )
     return {str(k): float(i + 1) for i, (k, _v) in enumerate(ordered)}
-
 
 def _break_equal_rank_values_with_secondary(
     rank_values: Dict[str, float],
@@ -1085,7 +1064,6 @@ def _compute_composite_and_pm_utils_per_ts(
 
     return composite_by_ts, pm_utils_by_ts, predictors, pm_names
 
-
 def _try_resolve_tie_with_secondary(
     tied_predictors: Iterable[str],
     secondary_values: Optional[Dict[str, Any]],
@@ -1148,7 +1126,6 @@ def _try_resolve_tie_with_secondary(
     diag["winners_on_secondary"] = winners
     return None, diag
 
-
 def compute_actual_best_method_from_pred_eval(
     *,
     pred_eval_split: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
@@ -1164,8 +1141,6 @@ def compute_actual_best_method_from_pred_eval(
       1) MIS secondary score (lower is better)
       2) fallback to predictor-metric utility (higher is better), deterministic order
       3) fallback to preferred predictor order
-
-    If both (1) and (2) are not usable, a summary TXT is written once.
     """
     if not pred_eval_split:
         return {}
@@ -1182,7 +1157,7 @@ def compute_actual_best_method_from_pred_eval(
         ts_iter = [str(ts) for ts in ts_names]
 
     # Deterministic fallback order for predictor metrics.
-    # If exactly two metrics exist, we still try both deterministically.
+    # If exactly two metrics exist, both are tried deterministically
     pm_fallback_order = list(pm_names)
 
     best_by_ts: Dict[str, str] = {}
@@ -1255,17 +1230,16 @@ def compute_actual_best_method_from_pred_eval(
             "fallback_selected_by_order": fallback_by_order,
         })
 
-    if unresolved_issues:
-        txt_path = _write_best_method_issue_summary_txt(
-            issues=unresolved_issues,
-            output_dir=issue_log_dir,
-            prefix=issue_log_prefix,
-        )
-        if txt_path:
-            print(f"[best_method] unresolved tie-break summary written to: {txt_path}")
+    # if unresolved_issues:
+    #     txt_path = _write_best_method_issue_summary_txt(
+    #         issues=unresolved_issues,
+    #         output_dir=issue_log_dir,
+    #         prefix=issue_log_prefix,
+    #     )
+    #     if txt_path:
+    #         print(f"[best_method] unresolved tie-break summary written to: {txt_path}")
 
     return best_by_ts
-
 
 def compute_best_method_for_split(pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
                                   PREDICTOR_METRICS: Dict[str, Any],
@@ -1275,13 +1249,12 @@ def compute_best_method_for_split(pred_eval: Dict[str, Dict[str, Dict[str, Dict[
     Backward-compatible wrapper.
     Actual best-method logic is centralized in compute_actual_best_method_from_pred_eval().
     """
-    _ = METRICS  # Keep signature unchanged.
+    _ = METRICS
     return compute_actual_best_method_from_pred_eval(
         pred_eval_split=pred_eval,
         PREDICTOR_METRICS=PREDICTOR_METRICS,
         ts_names=ts_names,
     )
-
 
 def _composite_scores_per_ts(pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
                              PREDICTOR_METRICS: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
@@ -1294,7 +1267,6 @@ def _composite_scores_per_ts(pred_eval: Dict[str, Dict[str, Dict[str, Dict[str, 
         PREDICTOR_METRICS=PREDICTOR_METRICS,
     )
     return composite_by_ts
-
 
 def _normalize_neighbor_list(neighbors) -> list[tuple[str, Optional[float]]]:
     """
@@ -1437,7 +1409,7 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
 
     rank_mode = bool(pred_eval_val) and bool(PREDICTOR_METRICS)
 
-    # ---------- rank-aggregation mode ----------
+    # rank-aggregation mode
     if rank_mode:
         predictors = list((pred_eval_val or {}).keys())
         P = len(predictors)
@@ -1584,7 +1556,7 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
             dist1_map[ts_key] = dist1
             dist2_map[ts_key] = dist2
 
-    # ---------- legacy mode ----------
+    # legacy mode
     else:
         for ts_key, nei_raw in nearest_ts_val_map.items():
             ts_key = str(ts_key)
@@ -1666,8 +1638,6 @@ def compute_best_method_eval_for_test(nearest_ts_val_map: Dict[str, Any],
     }
 
     return {"by_ts": by_ts, "summary": summary}
-
-
 
 def compute_rank_deviations_for_test(*,
                                      nearest_ts_val_map: Dict[str, Any],
@@ -1801,7 +1771,7 @@ def compute_pred_ranks_from_neighbors_avg(*,
         ts = str(ts_key)
         neighbors = _normalize_neighbor_list(nei_raw)
 
-        # Keep only VALID neighbors: complete finite rank vectors in validation
+        # Keep only valid neighbors: complete finite rank vectors in validation
         valid_neighbors: list[tuple[str, Optional[float], Dict[str, float]]] = []
         for v, d in neighbors:
             rr = real_ranks_val.get(str(v))
@@ -1893,8 +1863,6 @@ def compute_pred_ranks_from_neighbors_avg(*,
         "hist_int": full_hist,
     }
 
-
-
 def _try_import_lightgbm():
     """Return the imported lightgbm module or None if unavailable."""
     try:
@@ -1902,8 +1870,6 @@ def _try_import_lightgbm():
         return lgb
     except Exception:
         return None
-
-
 
 def _parse_split_index(ts_key: Any) -> Optional[int]:
     """Extract an integer split index from a key like 'series_split3'."""
@@ -1922,7 +1888,6 @@ def _split_ts_keys_by_split_index(ts_keys: Iterable[Any], train_frac: float = 2.
     split_idx = [(k, _parse_split_index(k)) for k in keys]
     idx_vals = [i for _k, i in split_idx if i is not None]
     if not idx_vals:
-        # Fallback: keep original order.
         n = len(keys)
         cut = max(1, int(math.floor(n * train_frac)))
         cut = min(cut, n - 1) if n > 1 else cut
@@ -1976,7 +1941,7 @@ def _tune_knn_k_for_best_method(*,
 
     Prediction rule for a candidate k:
       - For each opt series, collect up to k nearest train neighbors.
-      - For each method, compute the average method-rank across VALID neighbors.
+      - For each method, compute the average method-rank across valid neighbors.
       - Invalid neighbors are skipped (no fallback-to-P per invalid neighbor).
       - Convert averaged ranks to scores (-rank) and evaluate mean NDCG@ndcg_k on opt.
     """
@@ -2144,10 +2109,6 @@ def _tune_knn_k_for_best_method(*,
 
     return int(best_k)
 
-
-
-
-
 def _random_search_lgbm_params(rng: np.random.RandomState, n_trials: int) -> list[Dict[str, Any]]:
     """Sample hyperparameter configurations for LightGBM.
 
@@ -2183,7 +2144,7 @@ def _build_lgbm_regression_dataset(*,
 
     Features
     --------
-    Time-series features only (no method-id feature).
+    Time-series features only.
 
     Targets
     -------
@@ -2258,7 +2219,6 @@ def _build_lgbm_regression_dataset(*,
         y_by_method[p] = np.asarray(vals, dtype=float)
 
     return X_out, y_by_method, predictors, utility_by_ts
-
 
 def _fit_lgbm_regressors(*,
     X_train: pd.DataFrame,
@@ -2346,10 +2306,7 @@ def _fit_lgbm_regressors(*,
 
         models[p] = reg
 
-    print('1111 ', len(models))
-
     return models if models else None
-
 
 def _predict_lgbm_scores(*,
     models: Dict[str, Any],
@@ -2393,9 +2350,6 @@ def _predict_lgbm_scores(*,
             out_scores[str(ts)][p] = v
 
     return out_scores
-
-
-
 
 def _build_lgbm_ranking_dataset(*,
     pred_eval_split: Dict[str, Dict[str, Dict[str, Dict[str, float]]]],
@@ -2472,7 +2426,6 @@ def _build_lgbm_ranking_dataset(*,
 
     group = [int(P)] * int(n_q)
     return X_rank, y_rank, group, predictors_use, rel_by_ts, ts_keep
-
 
 def _fit_lgbm_ranker(*,
     X_train_rank: pd.DataFrame,
@@ -2562,7 +2515,6 @@ def _fit_lgbm_ranker(*,
 
     return ranker
 
-
 def _predict_lgbm_ranker_scores(*,
     ranker: Any,
     X_test: pd.DataFrame,
@@ -2620,10 +2572,6 @@ def _predict_lgbm_ranker_scores(*,
             pos += 1
         out[ts_key] = inner
     return out
-
-
-
-
 
 def _collect_lgbm_ranker_score_debug(*,
     score_map_by_ts: Dict[str, Dict[str, float]],
@@ -2706,8 +2654,6 @@ def _collect_lgbm_ranker_score_debug(*,
         "predicted_best_distribution_frac": dist_frac,
     }
 
-
-
 def compute_best_method_lightgbm_for_test(*,
     X_val: Optional[pd.DataFrame] = None,
     pred_eval_val: Optional[Dict[str, Dict[str, Dict[str, Dict[str, float]]]]] = None,
@@ -2723,10 +2669,10 @@ def compute_best_method_lightgbm_for_test(*,
     Train one LightGBMRanker-based selector and predict the best method for test.
 
     Implemented behavior:
-    - Hyperparameter tuning on val-train / val-opt with NDCG@k (unchanged target)
+    - Hyperparameter tuning on val-train / val-opt with NDCG@k
     - Search space extended minimally (incl. small leaves + max_depth)
     - Objective candidates: lambdarank and rank_xendcg
-    - Final refit on FULL validation split with best config before test inference
+    - Final refit on full validation split with best config before test inference
 
     Tie-breaking for predicted best method:
       1) lowest MIS on test pred_eval (secondary)
@@ -2868,7 +2814,7 @@ def compute_best_method_lightgbm_for_test(*,
     if best_ranker is None or best_params is None:
         return {}, {"error": "ranker_fit_failed"}, {"error": "ranker_fit_failed"}
 
-    # ---- Final refit on FULL validation data with best config ----
+    # Final refit on FULL validation data with best config
     X_full_rank, y_full_rank, group_full, predictors_full, _true_rel_full, ts_full = _build_lgbm_ranking_dataset(
         pred_eval_split=pred_eval_val,
         X_split=X_val_s,
@@ -2997,14 +2943,14 @@ def compute_best_method_lightgbm_for_test(*,
     try:
         dist = (score_debug or {}).get("predicted_best_distribution_frac", {})
         dist_txt = ", ".join([f"{k}:{v:.2f}" for k, v in sorted(dist.items(), key=lambda kv: kv[0])]) if dist else "-"
-        print(
-            "[LGBMRanker debug] "
-            f"best_objective={best_objective}, best_ndcg={best_score:.4f}, "
-            f"refit_full_val={refit_full_ok}, "
-            f"all_fallback_frac={(score_debug or {}).get('frac_series_all_fallback')}, "
-            f"top_tie_frac={(score_debug or {}).get('frac_series_top_tie')}, "
-            f"best_dist={dist_txt}"
-        )
+        # print(
+        #     "[LGBMRanker debug] "
+        #     f"best_objective={best_objective}, best_ndcg={best_score:.4f}, "
+        #     f"refit_full_val={refit_full_ok}, "
+        #     f"all_fallback_frac={(score_debug or {}).get('frac_series_all_fallback')}, "
+        #     f"top_tie_frac={(score_debug or {}).get('frac_series_top_tie')}, "
+        #     f"best_dist={dist_txt}"
+        # )
     except Exception:
         pass
 
@@ -3180,7 +3126,6 @@ def _oracle_best_method_from_pred_eval(*,
         ts_names=None,
     )
 
-
 def _rank_average(arr):
     import numpy as _np
     arr = _np.asarray(arr, dtype=float)
@@ -3258,7 +3203,7 @@ def _partial_spearman_rank_resid(x, y, Z, ridge_alpha: float = 1e-6):
     """
     Partial Spearman via rank-residualization with ridge regularization.
     - Rank x, y, Z (average ties)
-    - Regress rx ~ [1, RZ] and ry ~ [1, RZ] using ridge (works even if k >= n)
+    - Regress rx ~ [1, RZ] and ry ~ [1, RZ] using ridge
     - Pearson corr(ex, ey)
     Robust to missing values in Z:
       * If listwise-complete n >= 3 → standard computation.
@@ -3348,7 +3293,6 @@ def _partial_spearman_rank_resid(x, y, Z, ridge_alpha: float = 1e-6):
     return {"rho": float(r), "pvalue": float(p), "n": int(n), "ci95": ci, "engine": "ridge",
             "sided": "two-sided", "method": "partial_spearman", "controls_k": k, "tie_handling": "average",
             "nan_policy": nan_policy_used}
-
 
 def compute_associations_for_split(
     fc_eval: Dict[str, Dict[str, float]],
@@ -3896,6 +3840,7 @@ def run_experiment_split(df: pd.DataFrame,
                 meta=out["splits"]["train"]["meta"],
                 X_target=X_target,
                 fc=out["splits"]["train"]["fc"],
+                fc_eval=out["splits"]["train"]["fc_eval"],
                 model_name=model_name,
                 model_params=model_params,
                 fc_horizon=fc_horizon,
@@ -4045,21 +3990,21 @@ def run_experiment_split(df: pd.DataFrame,
                 "predictor_metrics": list((PREDICTOR_METRICS or {}).keys()),
             }
 
-            print("[LGBM DEBUG] Starting LightGBM ranker evaluation")
-            print(f"[LGBM DEBUG] X_val shape={lgbm_debug_info['x_val_shape']}, X_test shape={lgbm_debug_info['x_test_shape']}")
-            print(
-                "[LGBM DEBUG] "
-                f"pred_eval val predictors={lgbm_debug_info['n_predictors_val']} "
-                f"(ts={lgbm_debug_info['n_ts_pred_eval_val']}), "
-                f"pred_eval test predictors={lgbm_debug_info['n_predictors_test']} "
-                f"(ts={lgbm_debug_info['n_ts_pred_eval_test']}), "
-                f"best_method_test={lgbm_debug_info['n_best_method_test']}"
-            )
-            print(
-                "[LGBM DEBUG] "
-                f"predictor metrics ({lgbm_debug_info['n_predictor_metrics']}): "
-                f"{lgbm_debug_info['predictor_metrics']}"
-            )
+        #     print("[LGBM DEBUG] Starting LightGBM ranker evaluation")
+        #     print(f"[LGBM DEBUG] X_val shape={lgbm_debug_info['x_val_shape']}, X_test shape={lgbm_debug_info['x_test_shape']}")
+        #     print(
+        #         "[LGBM DEBUG] "
+        #         f"pred_eval val predictors={lgbm_debug_info['n_predictors_val']} "
+        #         f"(ts={lgbm_debug_info['n_ts_pred_eval_val']}), "
+        #         f"pred_eval test predictors={lgbm_debug_info['n_predictors_test']} "
+        #         f"(ts={lgbm_debug_info['n_ts_pred_eval_test']}), "
+        #         f"best_method_test={lgbm_debug_info['n_best_method_test']}"
+        #     )
+        #     print(
+        #         "[LGBM DEBUG] "
+        #         f"predictor metrics ({lgbm_debug_info['n_predictor_metrics']}): "
+        #         f"{lgbm_debug_info['predictor_metrics']}"
+        #     )
         except Exception as dbg_ex:
             print(f"[LGBM DEBUG] Failed to assemble input debug info: {dbg_ex}")
 
@@ -4081,16 +4026,17 @@ def run_experiment_split(df: pd.DataFrame,
                 n_best_pred = int(len(best_method_lgbm or {}))
                 top1 = ((best_method_lgbm_eval or {}).get("summary") or {}).get("top1_accuracy")
                 mrr = ((best_method_lgbm_eval or {}).get("summary") or {}).get("mrr")
-                print(
-                    "[LGBM DEBUG] Finished LightGBM ranker: "
-                    f"predicted_best={n_best_pred}, top1_accuracy={top1}, mrr={mrr}"
-                )
+                # print(
+                #     "[LGBM DEBUG] Finished LightGBM ranker: "
+                #     f"predicted_best={n_best_pred}, top1_accuracy={top1}, mrr={mrr}"
+                # )
             except Exception as dbg_ex:
-                print(f"[LGBM DEBUG] Failed to summarize ranker result: {dbg_ex}")
+                # print(f"[LGBM DEBUG] Failed to summarize ranker result: {dbg_ex}")
+                pass
 
         except Exception as ex:
             import traceback as _tb
-            print(f"[LGBM DEBUG] LightGBM ranker failed with exception: {ex!r}")
+            # print(f"[LGBM DEBUG] LightGBM ranker failed with exception: {ex!r}")
             _tb.print_exc()
             out["splits"]["test"]["best_method_lightgbm"] = {}
             out["splits"]["test"]["best_method_lightgbm_eval"] = {
@@ -4205,7 +4151,7 @@ def run_experiment(df: pd.DataFrame,
             if split_name == 'train':
                 X_target = build_features_target(df_split, X_raw, X_reduced, pca_pipe, meta, fc_horizon)
             else:
-                X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]      ["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
+                X_target = build_features_target(df_split, out["splits"]["train"]["X_raw"], out["splits"]["train"]["X_reduced"], out["splits"]["train"]["pca_pipe"], out["splits"]["train"]["meta"], fc_horizon)
             X_sel = get_features_selected(df_split, fc_horizon, freq)
         out["splits"][split_name] = {
                 "df": df_split,
@@ -4245,6 +4191,7 @@ def run_experiment(df: pd.DataFrame,
                     meta=out["splits"]["train"]["meta"],
                     X_target=X_target,
                     fc=out["splits"]["train"]["fc"],
+                    fc_eval=out["splits"]["train"]["fc_eval"],
                     model_name=model_name,
                     model_params=model_params,
                     fc_horizon=fc_horizon,
@@ -4403,23 +4350,24 @@ def run_experiment(df: pd.DataFrame,
             "predictor_metrics": list((PREDICTOR_METRICS or {}).keys()),
         }
 
-        print("[LGBM DEBUG] Starting LightGBM ranker evaluation")
-        print(f"[LGBM DEBUG] X_val shape={lgbm_debug_info['x_val_shape']}, X_test shape={lgbm_debug_info['x_test_shape']}")
-        print(
-            "[LGBM DEBUG] "
-            f"pred_eval val predictors={lgbm_debug_info['n_predictors_val']} "
-            f"(ts={lgbm_debug_info['n_ts_pred_eval_val']}), "
-            f"pred_eval test predictors={lgbm_debug_info['n_predictors_test']} "
-            f"(ts={lgbm_debug_info['n_ts_pred_eval_test']}), "
-            f"best_method_test={lgbm_debug_info['n_best_method_test']}"
-        )
-        print(
-            "[LGBM DEBUG] "
-            f"predictor metrics ({lgbm_debug_info['n_predictor_metrics']}): "
-            f"{lgbm_debug_info['predictor_metrics']}"
-        )
+        # print("[LGBM DEBUG] Starting LightGBM ranker evaluation")
+        # print(f"[LGBM DEBUG] X_val shape={lgbm_debug_info['x_val_shape']}, X_test shape={lgbm_debug_info['x_test_shape']}")
+        # print(
+        #     "[LGBM DEBUG] "
+        #     f"pred_eval val predictors={lgbm_debug_info['n_predictors_val']} "
+        #     f"(ts={lgbm_debug_info['n_ts_pred_eval_val']}), "
+        #     f"pred_eval test predictors={lgbm_debug_info['n_predictors_test']} "
+        #     f"(ts={lgbm_debug_info['n_ts_pred_eval_test']}), "
+        #     f"best_method_test={lgbm_debug_info['n_best_method_test']}"
+        # )
+        # print(
+        #     "[LGBM DEBUG] "
+        #     f"predictor metrics ({lgbm_debug_info['n_predictor_metrics']}): "
+        #     f"{lgbm_debug_info['predictor_metrics']}"
+        # )
     except Exception as dbg_ex:
-        print(f"[LGBM DEBUG] Failed to assemble input debug info: {dbg_ex}")
+        # print(f"[LGBM DEBUG] Failed to assemble input debug info: {dbg_ex}")
+        pass
 
     try:
         with timed("best_method_lightgbm"):
@@ -4439,16 +4387,17 @@ def run_experiment(df: pd.DataFrame,
             n_best_pred = int(len(best_method_lgbm or {}))
             top1 = ((best_method_lgbm_eval or {}).get("summary") or {}).get("top1_accuracy")
             mrr = ((best_method_lgbm_eval or {}).get("summary") or {}).get("mrr")
-            print(
-                "[LGBM DEBUG] Finished LightGBM ranker: "
-                f"predicted_best={n_best_pred}, top1_accuracy={top1}, mrr={mrr}"
-            )
+            # print(
+            #     "[LGBM DEBUG] Finished LightGBM ranker: "
+            #     f"predicted_best={n_best_pred}, top1_accuracy={top1}, mrr={mrr}"
+            # )
         except Exception as dbg_ex:
-            print(f"[LGBM DEBUG] Failed to summarize ranker result: {dbg_ex}")
+            # print(f"[LGBM DEBUG] Failed to summarize ranker result: {dbg_ex}")
+            pass
 
     except Exception as ex:
         import traceback as _tb
-        print(f"[LGBM DEBUG] LightGBM ranker failed with exception: {ex!r}")
+        # print(f"[LGBM DEBUG] LightGBM ranker failed with exception: {ex!r}")
         _tb.print_exc()
         out["splits"]["test"]["best_method_lightgbm"] = {}
         out["splits"]["test"]["best_method_lightgbm_eval"] = {

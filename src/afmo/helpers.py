@@ -1,16 +1,9 @@
-from typing import Optional
-
 import numpy as np
 import pandas as pd
 import re
 from pathlib import Path
 
-
-from typing import Iterable, Optional, Tuple, Literal, Dict, Any
-
-# Suppress tsfresh pkg_resources deprecation warning
-import warnings
-warnings.filterwarnings('ignore', category=UserWarning, message='.*pkg_resources is deprecated.*')
+from typing import Iterable, Optional, Tuple, Literal, Dict, Any, List
 
 from tsfresh import extract_features
 from tsfresh.feature_extraction import EfficientFCParameters
@@ -19,8 +12,13 @@ from tsfresh.utilities.dataframe_functions import impute
 from sklearn.preprocessing import RobustScaler, StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
+from sklearn.metrics import davies_bouldin_score, silhouette_score
 from statsmodels.tsa.seasonal import STL
 from statsmodels.tsa.stattools import adfuller, kpss, acf
+
+# Suppress tsfresh pkg_resources deprecation warning
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning, message='.*pkg_resources is deprecated.*')
 
 def fill_beginner_zeros(df, columns=None):
     """
@@ -72,7 +70,7 @@ def prep_X(df):
     statistics required to reproduce the transformation later.
 
     Note:
-        - `meta` contains only JSON-serializable types (lists, bool, None),
+        - `meta` contains JSON-serializable types (lists, bool, None),
           no pandas Series and no model objects.
     """
 
@@ -153,7 +151,6 @@ def prep_X(df):
         "pca_explained_variance": explained_variance_list,  # 1D list or None
     }
 
-    # Return signature and order unchanged
     return X_raw, X_reduced, pca_model, X_01, meta
 
 def prep_x(df, pca_model, meta):
@@ -161,9 +158,7 @@ def prep_x(df, pca_model, meta):
     Apply the same transformation as in prep_X to new data.
 
     Note:
-        - The argument `pca_model` is intentionally not used.
-        - All required information is read from `meta`, which contains only
-          basic Python types (lists, bool, None).
+        - All required information is read from `meta`, which contains basic Python types (lists, bool, None).
     """
 
     # If time series begin with zeros, set these zeros to NaN
@@ -223,649 +218,390 @@ def prep_x(df, pca_model, meta):
     x_scaled = (x_reduced - pca_min) / pca_denom
     x_scaled = x_scaled.fillna(0.0)
 
-    # Return signature unchanged
     return x_scaled
 
-# def minmax_per_series_wide(df_wide: pd.DataFrame) -> pd.DataFrame:
-#         d = df_wide.apply(pd.to_numeric, errors="coerce")
-#         row_min = d.min(axis=1, skipna=True)
-#         row_max = d.max(axis=1, skipna=True)
-#         row_range = (row_max - row_min).replace(0.0, np.nan)
-
-#         scaled = d.sub(row_min, axis=0).div(row_range, axis=0)
-
-#         const_rows = row_range.isna()
-#         if const_rows.any():
-#             idx = const_rows[const_rows].index
-#             scaled.loc[idx] = d.loc[idx].where(d.loc[idx].isna(), 0.0)
-
-#         return scaled
-
-# def prep_X(df):
+# def extract_efficient_tsfresh_features(
+#     wide_df: pd.DataFrame,
+#     n_jobs: int = 0,
+#     disable_fragile: bool = True,
+#     extra_disable: Optional[Iterable[str]] = None,
+#     clean_strategy: str = "none", # "ffill_bfill_median",
+#     jitter_on_constant: bool = True,
+#     jitter_epsilon: float = 1e-9,
+#     jitter_seed: Optional[int] = 0,
+#     feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
+# ) -> pd.DataFrame:
 #     """
-#     Extract features, z-score, fit PCA, store stats for later.
-#     PCA-axis min-max scaling was removed to keep PCA space interpretable.
+#     Extract hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
+
+#     Input
+#     -----
+#     wide_df : pd.DataFrame
+#         One time series per column, index is the time axis (numeric or datetime).
+
+#     Output
+#     ------
+#     pd.DataFrame
+#         Feature matrix with series labels in the index (original column names)
+#         and one feature per column.
+
+#     Notes
+#     -----
+#     - No imputation to zeros; missing values are handled according to `clean_strategy`.
+#     - clean_strategy="ffill_bfill_median":
+#         * forward-fill, then back-fill, then remaining NaNs -> column median.
+#         * Columns that are entirely NaN after that are dropped.
+#     - clean_strategy="none":
+#         * Keep NaNs in the wide DataFrame.
+#         * Drop columns that are entirely NaN.
+#         * After reshaping to long format, rows with NaN in `value` are dropped.
+#           → This effectively cuts out NaN samples (e.g. leading NaNs produced by
+#             `fill_beginner_zeros`) from the feature calculation.
+#     - After feature extraction, feature columns with NaN fraction > feature_nan_cut
+#       are dropped. Remaining NaNs are (best-effort) imputed by column median.
+#     - Some fragile calculators can be disabled to avoid excessive NaNs.
 #     """
-#     from .helpers import fit_pca_feature_reducer
 
-#     # If time series begin with zeros, set these zeros to NaN
-#     df_adapted = fill_beginner_zeros(df)
+#     if not isinstance(wide_df, pd.DataFrame):
+#         raise TypeError("wide_df must be a pandas DataFrame with one time series per column.")
 
-#     # Extract features
-#     X_raw = extract_efficient_tsfresh_features(df_adapted)
-#     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     df = wide_df.copy()
+#     df.columns = df.columns.map(str)
 
-#     # Z-score stats from training
-#     z_mu = X_raw.mean(axis=0)
-#     z_sigma = X_raw.std(axis=0, ddof=0).replace(0.0, 1.0)
-#     X_z = (X_raw - z_mu) / z_sigma
+#     # Coerce to float, treat ±inf as missing
+#     df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-#     # Fit PCA (or pipeline) on z-scored data
-#     # NOTE: we store the real model in meta so we can always get it back
-#     X_reduced, pca_model, _ = fit_pca_feature_reducer(X_z)
+#     # Basic gap handling
+#     if clean_strategy == "ffill_bfill_median":
+#         # Forward-fill, then back-fill
+#         df = df.ffill().bfill()
+#         # If anything is still NaN, fill with column median
+#         if df.isna().any().any():
+#             med = df.median(numeric_only=True)
+#             df = df.fillna(med)
+#         # If a column is entirely NaN even after this, drop that series
+#         df = df.loc[:, ~df.isna().all(axis=0)]
 
-#     meta = {
-#         "feature_columns": list(X_raw.columns),
-#         "z_mu": z_mu,
-#         "z_sigma": z_sigma,
-#         "pca_columns": list(X_reduced.columns),
-#         "pca_model": pca_model,  # important for transform on new data
-#     }
+#     elif clean_strategy == "none":
+#         # Keep NaNs so that NaN samples are dropped later in long format,
+#         # but drop columns that are entirely NaN (no information at all).
+#         df = df.loc[:, ~df.isna().all(axis=0)]
 
-#     # Keep return signature compatible with old code:
-#     # 4th return value used to be scaled PCA; now it is identical to unscaled PCA
-#     X_out = X_reduced.copy()
+#     else:
+#         raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
 
-#     return X_raw, X_reduced, pca_model, X_out, meta
+#     # Tiny jitter for perfectly constant series to stabilize entropy-like calculators
+#     if jitter_on_constant and df.shape[1] > 0:
+#         rng = np.random.default_rng(jitter_seed)
+#         for c in df.columns:
+#             col = df[c].to_numpy()
+#             # nanstd ignores NaNs; jitter only if the non-NaN part is perfectly constant
+#             if np.nanstd(col) == 0.0:
+#                 df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
 
+#     # If nothing left, return empty feature matrix
+#     if df.shape[1] == 0 or df.shape[0] == 0:
+#         return pd.DataFrame(index=pd.Index([], name="id"))
 
-# def prep_x(df, pca_model, meta):
-#     """
-#     Transform new data into the SAME unscaled PCA space as training.
-#     PCA-axis min-max scaling was removed.
-#     """
-#     # If time series begin with zeros, set these zeros to NaN
-#     df_adapted = fill_beginner_zeros(df)
+#     # Build long-format (id, time, value)
+#     if not df.index.is_monotonic_increasing:
+#         df = df.sort_index()
 
-#     x_raw = extract_efficient_tsfresh_features(df_adapted)
-#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # Align feature columns to training
-#     train_cols = meta["feature_columns"]
-#     x_raw_aligned = x_raw.reindex(columns=train_cols)
-#     x_raw_aligned = x_raw_aligned.apply(pd.to_numeric, errors="coerce")
-
-#     # Reuse training z-score parameters
-#     z_mu = meta["z_mu"]
-#     z_sigma = meta["z_sigma"]
-#     if not isinstance(z_mu, pd.Series):
-#         z_mu = pd.Series(z_mu)
-#     if not isinstance(z_sigma, pd.Series):
-#         z_sigma = pd.Series(z_sigma)
-
-#     z_mu = z_mu.astype(float)
-#     z_sigma = z_sigma.astype(float).replace(0.0, 1.0)
-
-#     x_z = (x_raw_aligned - z_mu) / z_sigma
-#     x_z = x_z.fillna(0.0)
-
-#     # Safety fallback if wrong object is passed as pca_model
-#     if isinstance(pca_model, pd.DataFrame):
-#         pca_model = meta["pca_model"]
-
-#     # Transform into unscaled PCA space
-#     x_red_arr = pca_model.transform(x_z)
-#     x_reduced = pd.DataFrame(
-#         x_red_arr,
-#         index=x_z.index,
-#         columns=meta["pca_columns"],
+#     long_df = (
+#         df.reset_index(drop=False)
+#           .rename(columns={df.index.name if df.index.name else "index": "time"})
+#           .melt(id_vars=["time"], var_name="id", value_name="value")
+#           .sort_values(["id", "time"], kind="mergesort")
 #     )
 
-#     x_reduced = x_reduced.fillna(0.0)
-#     return x_reduced
+#     # When clean_strategy == "none", explicitly drop samples with NaN values.
+#     # This is where leading NaNs (from fill_beginner_zeros) are effectively cut out.
+#     if clean_strategy == "none":
+#         long_df = long_df.dropna(subset=["value"])
 
+#     # If everything got dropped, return empty feature matrix
+#     if long_df.empty:
+#         return pd.DataFrame(index=pd.Index([], name="id"))
 
-# def prep_X(df):
-#     """
-#     Extract features, z-score, fit PCA, store all stats for later.
-#     """
-#     from .helpers import fit_pca_feature_reducer
-
-#     # if time series begin with zeros, set these zeros to nan
-#     df_adapted = fill_beginner_zeros(df)
-#     # new scaling
-#     #df_adapted = minmax_per_series_wide(df_adapted)
-#     # extract features
-#     X_raw = extract_efficient_tsfresh_features(df_adapted)
-#     X_raw = X_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     # z-score stats from training
-#     z_mu = X_raw.mean(axis=0)
-#     z_sigma = X_raw.std(axis=0, ddof=0).replace(0.0, 1.0)
-#     X_z = (X_raw - z_mu) / z_sigma
-
-#     # fit PCA (or pipeline) on z-scored data
-#     # NOTE: we store the real model in meta so we can always get it back
-#     X_reduced, pca_model, _ = fit_pca_feature_reducer(X_z)
-
-#     # min/max on PCA space from training
-#     pca_min = X_reduced.min(axis=0)
-#     pca_max = X_reduced.max(axis=0)
-#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
-
-#     X_01 = (X_reduced - pca_min) / pca_denom
-
-#     meta = {
-#         "feature_columns": list(X_raw.columns),
-#         "z_mu": z_mu,
-#         "z_sigma": z_sigma,
-#         "pca_columns": list(X_reduced.columns),
-#         "pca_min": pca_min,
-#         "pca_max": pca_max,
-#         "pca_model": pca_model,  # this is the important part
+#     # Configure Efficient feature calculators and optionally drop fragile ones
+#     fc_params = EfficientFCParameters()
+#     fragile_calculators = {
+#         # keep the most problematic ones disabled by default
+#         "cwt_coefficients",
+#         "spkt_welch_density",
+#         "fft_aggregated",
+#         "friedrich_coefficients",
+#         "change_quantiles",
+#         "c3",
 #     }
+#     if disable_fragile:
+#         for key in fragile_calculators:
+#             fc_params.pop(key, None)
+#     if extra_disable:
+#         for key in extra_disable:
+#             fc_params.pop(str(key), None)
 
-#     # return both: raw PCA + scaled PCA
-#     return X_raw, X_reduced, pca_model, X_01, meta
-
-# def prep_x(df, pca_model, meta):
-#     # if time series begin with zeros, set these zeros to nan
-#     df_adapted = fill_beginner_zeros(df)
-#     x_raw = extract_efficient_tsfresh_features(df_adapted)
-#     x_raw = x_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-#     train_cols = meta["feature_columns"]
-#     x_raw_aligned = x_raw.reindex(columns=train_cols)
-#     x_raw_aligned = x_raw_aligned.apply(pd.to_numeric, errors="coerce")
-
-#     z_mu = meta["z_mu"]
-#     z_sigma = meta["z_sigma"]
-#     if not isinstance(z_mu, pd.Series):
-#         z_mu = pd.Series(z_mu)
-#     if not isinstance(z_sigma, pd.Series):
-#         z_sigma = pd.Series(z_sigma)
-#     z_mu = z_mu.astype(float)
-#     z_sigma = z_sigma.astype(float).replace(0.0, 1.0)
-
-#     x_z = (x_raw_aligned - z_mu) / z_sigma
-#     x_z = x_z.fillna(0.0)
-
-#     if isinstance(pca_model, pd.DataFrame):
-#         pca_model = meta["pca_model"]
-
-#     x_red_arr = pca_model.transform(x_z)
-#     x_reduced = pd.DataFrame(
-#         x_red_arr,
-#         index=x_z.index,
-#         columns=meta["pca_columns"],
+#     # Feature extraction (fully parallel if n_jobs=0)
+#     X = extract_features(
+#         long_df,
+#         column_id="id",
+#         column_sort="time",
+#         column_value="value",
+#         default_fc_parameters=fc_params,
+#         disable_progressbar=True,
+#         n_jobs=n_jobs,
 #     )
 
-#     pca_min = meta["pca_min"]
-#     pca_max = meta["pca_max"]
-#     if not isinstance(pca_min, pd.Series):
-#         pca_min = pd.Series(pca_min)
-#     if not isinstance(pca_max, pd.Series):
-#         pca_max = pd.Series(pca_max)
-#     pca_min = pca_min.astype(float)
-#     pca_max = pca_max.astype(float)
-#     pca_denom = (pca_max - pca_min).replace(0.0, 1.0)
+#     # Drop feature columns whose NaN share exceeds the threshold.
+#     if feature_nan_cut is not None:
+#         na_frac = X.isna().mean(axis=0)
+#         keep_mask = na_frac <= float(feature_nan_cut)
+#         X = X.loc[:, keep_mask]
 
-#     x_scaled = (x_reduced - pca_min) / pca_denom
-#     x_scaled = x_scaled.fillna(0.0)
+#     # Tidy index/order
+#     X.index.name = None
+#     X = X.sort_index(axis=0)
+#     X = X.reindex(sorted(X.columns), axis=1)
 
-#     return x_scaled
+#     # Best-effort median imputation for remaining NaNs in features
+#     try:
+#         X = X.fillna(X.median(numeric_only=True))
+#     except Exception:
+#         # If this fails for some reason, just return X with NaNs
+#         pass
 
-def extract_efficient_tsfresh_features(
-    wide_df: pd.DataFrame,
-    n_jobs: int = 0,
-    disable_fragile: bool = True,
-    extra_disable: Optional[Iterable[str]] = None,
-    clean_strategy: str = "none", # "ffill_bfill_median",
-    jitter_on_constant: bool = True,
-    jitter_epsilon: float = 1e-9,
-    jitter_seed: Optional[int] = 0,
-    feature_nan_cut: float = 0.10,  # drop feature columns with >10% NaNs
-) -> pd.DataFrame:
-    """
-    Extract hundreds of time-series features using tsfresh Efficient preset from a wide DataFrame.
+#     return X
 
-    Input
-    -----
-    wide_df : pd.DataFrame
-        One time series per column, index is the time axis (numeric or datetime).
+# def apply_pca_reducer(
+#     X_new: pd.DataFrame,
+#     fitted_pipe: Pipeline,
+#     strict: bool = False,
+# ) -> pd.DataFrame:
+#     if not hasattr(fitted_pipe, "feature_names_fit_"):
+#         raise ValueError("fitted_pipe lacks 'feature_names_fit_'. Fit with fit_pca_feature_reducer first.")
+#     feature_names = list(fitted_pipe.feature_names_fit_)
+#     centers = fitted_pipe.center_series_
 
-    Output
-    ------
-    pd.DataFrame
-        Feature matrix with series labels in the index (original column names)
-        and one feature per column.
+#     Xn = X_new.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    Notes
-    -----
-    - No imputation to zeros; missing values are handled according to `clean_strategy`.
-    - clean_strategy="ffill_bfill_median":
-        * forward-fill, then back-fill, then remaining NaNs -> column median.
-        * Columns that are entirely NaN after that are dropped.
-    - clean_strategy="none":
-        * Keep NaNs in the wide DataFrame.
-        * Drop columns that are entirely NaN.
-        * After reshaping to long format, rows with NaN in `value` are dropped.
-          → This effectively cuts out NaN samples (e.g. leading NaNs produced by
-            `fill_beginner_zeros`) from the feature calculation.
-    - After feature extraction, feature columns with NaN fraction > feature_nan_cut
-      are dropped. Remaining NaNs are (best-effort) imputed by column median.
-    - Some fragile calculators can be disabled to avoid excessive NaNs.
-    """
+#     extra = [c for c in Xn.columns if c not in feature_names]
+#     missing = [c for c in feature_names if c not in Xn.columns]
+#     if strict and (extra or missing):
+#         raise ValueError(f"Column mismatch. Missing: {missing}, Extra: {extra}")
 
-    if not isinstance(wide_df, pd.DataFrame):
-        raise TypeError("wide_df must be a pandas DataFrame with one time series per column.")
+#     Xn = Xn.reindex(columns=feature_names)
 
-    df = wide_df.copy()
-    df.columns = df.columns.map(str)
+#     Xn = Xn.fillna(centers)
 
-    # Coerce to float, treat ±inf as missing
-    df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-
-    # Basic gap handling
-    if clean_strategy == "ffill_bfill_median":
-        # Forward-fill, then back-fill
-        df = df.ffill().bfill()
-        # If anything is still NaN, fill with column median
-        if df.isna().any().any():
-            med = df.median(numeric_only=True)
-            df = df.fillna(med)
-        # If a column is entirely NaN even after this, drop that series
-        df = df.loc[:, ~df.isna().all(axis=0)]
-
-    elif clean_strategy == "none":
-        # Keep NaNs so that we can explicitly drop NaN samples later in long format,
-        # but drop columns that are entirely NaN (no information at all).
-        df = df.loc[:, ~df.isna().all(axis=0)]
-
-    else:
-        raise ValueError("Unknown clean_strategy. Use 'ffill_bfill_median' or 'none'.")
-
-    # Tiny jitter for perfectly constant series to stabilize entropy-like calculators
-    if jitter_on_constant and df.shape[1] > 0:
-        rng = np.random.default_rng(jitter_seed)
-        for c in df.columns:
-            col = df[c].to_numpy()
-            # nanstd ignores NaNs; jitter only if the non-NaN part is perfectly constant
-            if np.nanstd(col) == 0.0:
-                df[c] = col + rng.normal(loc=0.0, scale=1.0, size=col.shape) * jitter_epsilon
-
-    # If nothing left, return empty feature matrix
-    if df.shape[1] == 0 or df.shape[0] == 0:
-        return pd.DataFrame(index=pd.Index([], name="id"))
-
-    # Build long-format (id, time, value)
-    if not df.index.is_monotonic_increasing:
-        df = df.sort_index()
-
-    long_df = (
-        df.reset_index(drop=False)
-          .rename(columns={df.index.name if df.index.name else "index": "time"})
-          .melt(id_vars=["time"], var_name="id", value_name="value")
-          .sort_values(["id", "time"], kind="mergesort")
-    )
-
-    # When clean_strategy == "none", explicitly drop samples with NaN values.
-    # This is where leading NaNs (from fill_beginner_zeros) are effectively cut out.
-    if clean_strategy == "none":
-        long_df = long_df.dropna(subset=["value"])
-
-    # If everything got dropped, return empty feature matrix
-    if long_df.empty:
-        return pd.DataFrame(index=pd.Index([], name="id"))
-
-    # Configure Efficient feature calculators and optionally drop fragile ones
-    fc_params = EfficientFCParameters()
-    fragile_calculators = {
-        # keep the most problematic ones disabled by default
-        "cwt_coefficients",
-        "spkt_welch_density",
-        "fft_aggregated",
-        "friedrich_coefficients",
-        "change_quantiles",
-        "c3",
-    }
-    if disable_fragile:
-        for key in fragile_calculators:
-            fc_params.pop(key, None)
-    if extra_disable:
-        for key in extra_disable:
-            fc_params.pop(str(key), None)
-
-    # Feature extraction (fully parallel if n_jobs=0)
-    X = extract_features(
-        long_df,
-        column_id="id",
-        column_sort="time",
-        column_value="value",
-        default_fc_parameters=fc_params,
-        disable_progressbar=True,
-        n_jobs=n_jobs,
-    )
-
-    # Drop feature columns whose NaN share exceeds the threshold.
-    if feature_nan_cut is not None:
-        na_frac = X.isna().mean(axis=0)
-        keep_mask = na_frac <= float(feature_nan_cut)
-        X = X.loc[:, keep_mask]
-
-    # Tidy index/order
-    X.index.name = None
-    X = X.sort_index(axis=0)
-    X = X.reindex(sorted(X.columns), axis=1)
-
-    # Best-effort median imputation for remaining NaNs in features
-    try:
-        X = X.fillna(X.median(numeric_only=True))
-    except Exception:
-        # If this fails for some reason, just return X with NaNs
-        pass
-
-    return X
-
-# def fit_pca_feature_reducer(
-#     X: pd.DataFrame,
-#     var_keep: float = 0.95,
-#     max_components: int = 3,
-#     scaler: Literal["robust", "standard"] = "robust",
-#     random_state: Optional[int] = 0,
-#     min_components: int = 3,
-# ) -> Tuple[pd.DataFrame, Pipeline, Dict[str, Any]]:
-#     """
-#     Fits a PCA-based reducer on a feature matrix (rows = series labels, columns = features)
-#     and returns the reduced matrix, the fitted pipeline (scaler + PCA), and some metadata.
-#     """
-#     if not isinstance(X, pd.DataFrame):
-#         raise TypeError("X must be a pandas DataFrame.")
-#     if not (0.0 < var_keep <= 1.0):
-#         raise ValueError("var_keep must be in (0, 1].")
-#     if max_components < 1:
-#         raise ValueError("max_components must be >= 1.")
-#     if min_components < 1:
-#         raise ValueError("min_components must be >= 1.")
-
-#     # Ensure numeric dtype and handle infinities/NaNs conservatively
-#     Xn = X.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
-#     # Fill NaNs with scaler-specific center so that the learned center is consistent
-#     center_fit = Xn.median(axis=0) if scaler == "robust" else Xn.mean(axis=0)
-#     Xn = Xn.fillna(center_fit)
-#     # drop columns that are still all-NaN after fill (e.g., all-NaN columns)
-#     if Xn.shape[1] == 0:
-#         raise ValueError("No features left after sanitation.")
-#     all_nan_cols = Xn.columns[Xn.isna().all(axis=0)]
-#     if len(all_nan_cols) > 0:
-#         Xn = Xn.drop(columns=all_nan_cols)
-
-#     import warnings
 #     with warnings.catch_warnings():
 #         warnings.simplefilter("ignore", category=RuntimeWarning)
-#         # Choose scaler
-#         if scaler == "robust":
-#             scaler_step = RobustScaler()
-#         elif scaler == "standard":
-#             scaler_step = StandardScaler()
-#         else:
-#             raise ValueError("scaler must be 'robust' or 'standard'.")
+#         Z = fitted_pipe.transform(Xn.values)
+#     n_kept = fitted_pipe.named_steps["pca"].n_components_
+#     pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
 
-#         # First pass: PCA by variance retention
-#         pca = PCA(n_components=var_keep, svd_solver="full", random_state=random_state)
-#         pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca)])
-#         pipe.fit(Xn.values)
+#     return pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
 
-#         # Clamp number of components to [min_components, max_components] and <= rank
-#         n_kept = int(pipe.named_steps["pca"].n_components_)
-#         rank_cap = int(min(Xn.shape[0], Xn.shape[1]))  # PCA can't exceed data rank
-#         n_target = n_kept
-#         n_target = min(n_target, max_components, rank_cap)
-#         n_target = max(n_target, min(min_components, rank_cap))
-#         if n_target != n_kept:
-#             pca_cap = PCA(n_components=n_target, svd_solver="full", random_state=random_state)
-#             pipe = Pipeline(steps=[("scaler", scaler_step), ("pca", pca_cap)])
-#             pipe.fit(Xn.values)
-#             n_kept = int(pipe.named_steps["pca"].n_components_)
+# def make_df_fc_meanfill(s, X):
+#     if isinstance(s.index, pd.DatetimeIndex):
+#         freq = s.index.freq or pd.infer_freq(s.index) or "D"
+#         offset = pd.tseries.frequencies.to_offset(freq)
 
-#         # persist feature order and scaler center for reproducible transforms
-#         pipe.feature_names_fit_ = list(Xn.columns)
-#         scaler_fitted = pipe.named_steps["scaler"]
-#         if hasattr(scaler_fitted, "mean_") and scaler_fitted.mean_ is not None:
-#             pipe.center_series_ = pd.Series(scaler_fitted.mean_, index=pipe.feature_names_fit_)
-#         elif hasattr(scaler_fitted, "center_") and scaler_fitted.center_ is not None:
-#             pipe.center_series_ = pd.Series(scaler_fitted.center_, index=pipe.feature_names_fit_)
-#         else:
-#             pipe.center_series_ = pd.Series(0.0, index=pipe.feature_names_fit_)
+#         ni = pd.date_range(
+#             start=s.index[-1] + offset,
+#             periods=X,
+#             freq=freq,
+#         )
+#     else:
+#         ni = pd.RangeIndex(
+#             start=s.index[-1] + 1,
+#             stop=s.index[-1] + 1 + X,
+#         )
 
-#         # Transform to reduced space
-#         Z = pipe.transform(Xn.values)
-#         pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
-#         X_reduced = pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
+#     idx = s.index.append(ni)
 
-#     # Collect metadata for inspection/reports
-#     evr = pipe.named_steps["pca"].explained_variance_ratio_
-#     evr_cum = np.cumsum(evr)
-#     meta = {
-#         "n_components": int(n_kept),
-#         "explained_variance_ratio": pd.Series(evr, index=pc_cols),
-#         "explained_variance_ratio_cum": pd.Series(evr_cum, index=pc_cols),
-#         "scaler": scaler,
-#         "var_keep_target": var_keep,
-#         "max_components_cap": max_components,
-#         "min_components": min_components,             # NEW
-#         "random_state": random_state,
-#         "feature_names_fit": pipe.feature_names_fit_,
-#     }
+#     df = pd.DataFrame(
+#         index=idx,
+#         columns=["mean", "lower", "upper", "is", "is_lower", "is_upper"],
+#         dtype=float,
+#     )
 
-#     return X_reduced, pipe, meta
+#     m = float(s.mean())
+#     future_idx = idx.difference(s.index)
 
-def apply_pca_reducer(
-    X_new: pd.DataFrame,
-    fitted_pipe: Pipeline,
-    strict: bool = False,
-) -> pd.DataFrame:
-    if not hasattr(fitted_pipe, "feature_names_fit_"):
-        raise ValueError("fitted_pipe lacks 'feature_names_fit_'. Fit with fit_pca_feature_reducer first.")
-    feature_names = list(fitted_pipe.feature_names_fit_)
-    centers = fitted_pipe.center_series_
+#     df.loc[s.index, ["mean", "lower", "upper"]] = np.nan
 
-    Xn = X_new.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+#     df.loc[future_idx, "mean"] = m
+#     df.loc[future_idx, "lower"] = np.around(m - (m * 0.95), 4)
+#     df.loc[future_idx, "upper"] = np.around(m + (m * 0.95), 4)
 
-    extra = [c for c in Xn.columns if c not in feature_names]
-    missing = [c for c in feature_names if c not in Xn.columns]
-    if strict and (extra or missing):
-        raise ValueError(f"Column mismatch. Missing: {missing}, Extra: {extra}")
+#     df.loc[s.index, "is"] = m
+#     df.loc[s.index, "is_lower"] = np.around(m - (m * 0.95), 4)
+#     df.loc[s.index, "is_upper"] = np.around(m + (m * 0.95), 4)
 
-    Xn = Xn.reindex(columns=feature_names)
+#     df.loc[future_idx, ["is", "is_lower", "is_upper"]] = np.nan
 
-    Xn = Xn.fillna(centers)
+#     return df
 
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        Z = fitted_pipe.transform(Xn.values)
-    n_kept = fitted_pipe.named_steps["pca"].n_components_
-    pc_cols = [f"PC{i}" for i in range(1, n_kept + 1)]
-    return pd.DataFrame(Z, index=Xn.index, columns=pc_cols)
+# def _clean_series(y: pd.Series) -> pd.Series:
+#     # Force float Series and drop NaN/Inf
+#     y = pd.Series(y).astype(float)
+#     y = y.replace([np.inf, -np.inf], np.nan).dropna()
+#     return y
 
+# def _ndiff(y: pd.Series, d: int) -> pd.Series:
+#     # Apply non-seasonal differencing d times
+#     z = y.copy()
+#     for _ in range(d):
+#         z = z.diff().dropna()
+#     return z
 
-def make_df_fc_meanfill(s, X):
-    ni=(pd.RangeIndex(s.index[-1]+1,s.index[-1]+1+X) if not isinstance(s.index,pd.DatetimeIndex) else pd.date_range(s.index[-1]+(s.index.freq or pd.tseries.frequencies.to_offset(pd.infer_freq(s.index) or "D")), periods=X, freq=(s.index.freq or pd.infer_freq(s.index) or "D")))
-    idx=s.index.append(ni)
-    df=pd.DataFrame(index=idx, columns=["mean","lower","upper","is", "is_lower", "is_upper"], dtype=float)
-    m=float(s.mean())
-    df.loc[s.index,["mean","lower","upper"]] = np.nan
-    df.loc[idx.difference(s.index),"mean"] = m
-    df.loc[idx.difference(s.index),"lower"] = np.around(m - (m*0.95), 4)
-    df.loc[idx.difference(s.index),"upper"] = np.around(m + (m*0.95), 4)
-    df.loc[s.index,"is"] = m
-    df.loc[s.index,"is_lower"] = np.around(m - (m*0.95), 4)
-    df.loc[s.index,"is_upper"] = np.around(m + (m*0.95), 4)
-    df.loc[idx.difference(s.index),["is","is_lower","is_upper"]] = np.nan
-    return df
+# def _seasonal_diff(y: pd.Series, m: int, D: int) -> pd.Series:
+#     # Apply seasonal differencing with period m, D times
+#     z = y.copy()
+#     for _ in range(D):
+#         z = z.diff(m).dropna()
+#     return z
 
-def _clean_series(y: pd.Series) -> pd.Series:
-    # Force float Series and drop NaN/Inf
-    y = pd.Series(y).astype(float)
-    y = y.replace([np.inf, -np.inf], np.nan).dropna()
-    return y
+# def _is_stationary(x: pd.Series, alpha: float = 0.05) -> bool:
+#     """
+#     Combine ADF (H0: unit root) and KPSS (H0: stationarity).
+#     Returns True if ADF rejects (p < alpha) AND KPSS does not reject (p > alpha).
+#     """
+#     if len(x) < 10 or np.isclose(x.std(ddof=1), 0.0):
+#         return False
+#     try:
+#         p_adf = adfuller(x, autolag='AIC')[1]
+#         if np.isnan(p_adf):
+#             p_adf = 0.0
+#     except Exception:
+#         p_adf = 0.0
+#     try:
+#         # 'c' = constant; for trending series consider 'ct'
+#         p_kpss = kpss(x, regression='c', nlags='auto')[1]
+#         if np.isnan(p_kpss):
+#             p_kpss = 1.0
+#     except Exception:
+#         # KPSS often fails on highly discrete/tied series; treat as non-evidence against stationarity
+#         p_kpss = 1.0
+#     return (p_adf < alpha) and (p_kpss > alpha)
 
-def _ndiff(y: pd.Series, d: int) -> pd.Series:
-    # Apply non-seasonal differencing d times
-    z = y.copy()
-    for _ in range(d):
-        z = z.diff().dropna()
-    return z
+# def estimate_d(y: pd.Series, max_d: int = 2, alpha: float = 0.05,
+#                min_informative: int = 10) -> int:
+#     """
+#     Choose the smallest non-seasonal differencing order d in [0, max_d]
+#     that yields stationarity by _is_stationary. Return max_d if none do.
+#     """
+#     y = _clean_series(y)
+#     # Skip differencing if too short, near-constant, or too few non-zero values
+#     if len(y) < 10 or np.isclose(y.std(ddof=1), 0.0) or (y != 0).sum() < min_informative:
+#         return 0
 
-def _seasonal_diff(y: pd.Series, m: int, D: int) -> pd.Series:
-    # Apply seasonal differencing with period m, D times
-    z = y.copy()
-    for _ in range(D):
-        z = z.diff(m).dropna()
-    return z
+#     for d in range(0, int(max_d) + 1):
+#         x = _ndiff(y, d)
+#         if _is_stationary(x, alpha=alpha):
+#             return d
+#     return int(max_d)
 
-def _is_stationary(x: pd.Series, alpha: float = 0.05) -> bool:
-    """
-    Combine ADF (H0: unit root) and KPSS (H0: stationarity).
-    Returns True if ADF rejects (p < alpha) AND KPSS does not reject (p > alpha).
-    """
-    if len(x) < 10 or np.isclose(x.std(ddof=1), 0.0):
-        return False
-    try:
-        p_adf = adfuller(x, autolag='AIC')[1]
-        if np.isnan(p_adf):
-            p_adf = 0.0
-    except Exception:
-        p_adf = 0.0
-    try:
-        # 'c' = constant; for trending series consider 'ct'
-        p_kpss = kpss(x, regression='c', nlags='auto')[1]
-        if np.isnan(p_kpss):
-            p_kpss = 1.0
-    except Exception:
-        # KPSS often fails on highly discrete/tied series; treat as non-evidence against stationarity
-        p_kpss = 1.0
-    return (p_adf < alpha) and (p_kpss > alpha)
+# def estimate_D(y: pd.Series, m: int, max_D: int = 1, alpha: float = 0.05,
+#                acf_threshold: float = 0.3, min_len: int = 2) -> int:
+#     """
+#     Seasonal differencing order D via a simple heuristic:
+#       - Prefer the smallest D in [0, max_D] such that
+#         (a) the seasonal autocorrelation at lag m drops noticeably, and
+#         (b) the seasonally differenced series looks stationary by _is_stationary.
+#     """
+#     y = _clean_series(y)
+#     m = int(m)
+#     if m <= 1 or len(y) < max(m * min_len, 10) or np.isclose(y.std(ddof=1), 0.0):
+#         return 0
 
-def estimate_d(y: pd.Series, max_d: int = 2, alpha: float = 0.05,
-               min_informative: int = 10) -> int:
-    """
-    Choose the smallest non-seasonal differencing order d in [0, max_d]
-    that yields stationarity by _is_stationary. Return max_d if none do.
-    """
-    y = _clean_series(y)
-    # Skip differencing if too short, near-constant, or too few non-zero values
-    if len(y) < 10 or np.isclose(y.std(ddof=1), 0.0) or (y != 0).sum() < min_informative:
-        return 0
+#     def _acf_magnitude_at_m(s: pd.Series) -> float:
+#         try:
+#             acf_vals = acf(s, nlags=m, fft=True, missing='drop')
+#             # acf returns array starting at lag 0; lag m is index m
+#             if np.isnan(acf_vals[m]):
+#                 return 1.0
+#             return float(abs(acf_vals[m])) if len(acf_vals) > m else 1.0
+#         except Exception:
+#             return 1.0
 
-    for d in range(0, int(max_d) + 1):
-        x = _ndiff(y, d)
-        if _is_stationary(x, alpha=alpha):
-            return d
-    return int(max_d)
+#     # Baseline seasonal autocorrelation at lag m
+#     base_acf_m = _acf_magnitude_at_m(y)
 
-def estimate_D(y: pd.Series, m: int, max_D: int = 1, alpha: float = 0.05,
-               acf_threshold: float = 0.3, min_len: int = 2) -> int:
-    """
-    Seasonal differencing order D via a simple heuristic:
-      - Prefer the smallest D in [0, max_D] such that
-        (a) the seasonal autocorrelation at lag m drops noticeably, and
-        (b) the seasonally differenced series looks stationary by _is_stationary.
-    """
-    y = _clean_series(y)
-    m = int(m)
-    if m <= 1 or len(y) < max(m * min_len, 10) or np.isclose(y.std(ddof=1), 0.0):
-        return 0
+#     for D in range(0, int(max_D) + 1):
+#         ys = _seasonal_diff(y, m, D)
+#         acf_m = _acf_magnitude_at_m(ys)
+#         stat_ok = _is_stationary(ys, alpha=alpha)
+#         # Accept if ACF at m is low enough or sufficiently reduced, and stationarity holds
+#         if (acf_m <= acf_threshold or acf_m <= 0.6 * base_acf_m) and stat_ok:
+#             return D
 
-    def _acf_magnitude_at_m(s: pd.Series) -> float:
-        try:
-            acf_vals = acf(s, nlags=m, fft=True, missing='drop')
-            # acf returns array starting at lag 0; lag m is index m
-            if np.isnan(acf_vals[m]):
-                return 1.0
-            return float(abs(acf_vals[m])) if len(acf_vals) > m else 1.0
-        except Exception:
-            return 1.0
+#     return int(max_D)
 
-    # Baseline seasonal autocorrelation at lag m
-    base_acf_m = _acf_magnitude_at_m(y)
+# def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_threshold: float = 0.9) -> bool:
+#     """
+#     Return True if the series y exhibits seasonality with period m.
+#     Intended to feed pmdarima.auto_arima(seasonal=..., m=m).
+#     m must be an integer > 1 and represents the seasonal period (e.g., 7 for daily with weekly seasonality).
+#     The check combines an ACF significance test at lag m and an STL-based seasonal strength heuristic.
+#     """
+#     # Basic validation
+#     if m is None or m <= 1:
+#         return False
+#     y = pd.Series(y).astype(float).dropna()
+#     n = int(y.size)
+#     if n < max(8, m * min_seasons):
+#         # Not enough data to reliably detect seasonality
+#         return False
 
-    for D in range(0, int(max_D) + 1):
-        ys = _seasonal_diff(y, m, D)
-        acf_m = _acf_magnitude_at_m(ys)
-        stat_ok = _is_stationary(ys, alpha=alpha)
-        # Accept if ACF at m is low enough or sufficiently reduced, and stationarity holds
-        if (acf_m <= acf_threshold or acf_m <= 0.6 * base_acf_m) and stat_ok:
-            return D
+#     # ACF test at lag m with a simple white-noise standard error approximation
+#     acf_seasonal = False
+#     try:
+#         r = acf(y - y.mean(), nlags=m, fft=True)
+#         r_m = float(r[m])
+#         se = 1.0 / np.sqrt(n)
+#         acf_seasonal = np.abs(r_m) > 1.96 * se
+#     except Exception:
+#         # Fallback ACF at lag m without statsmodels
+#         try:
+#             y0 = y - y.mean()
+#             den = float(np.dot(y0, y0))
+#             if den > 0 and n > m:
+#                 r_m = float(np.dot(y0[:-m], y0[m:]) / den)
+#                 se = 1.0 / np.sqrt(n)
+#                 acf_seasonal = np.abs(r_m) > 1.96 * se
+#         except:
+#             acf_seasonal = False
 
-    return int(max_D)
+#     # STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
+#     stl_strength_ok = False
+#     try:
+#         stl = STL(y, period=m, robust=True).fit()
+#         resid = pd.Series(stl.resid)
+#         seas_plus_resid = pd.Series(stl.seasonal) + resid
+#         var_resid = float(np.var(resid, ddof=1))
+#         var_total = float(np.var(seas_plus_resid, ddof=1))
+#         if var_total > 0:
+#             strength = max(0.0, 1.0 - var_resid / var_total)
+#             stl_strength_ok = strength >= strength_threshold
+#     except Exception:
+#         # If STL fails, rely solely on the ACF check
+#         stl_strength_ok = False
 
-def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_threshold: float = 0.9) -> bool:
-    """
-    Return True if the series y exhibits seasonality with period m.
-    Intended to feed pmdarima.auto_arima(seasonal=..., m=m).
-    m must be an integer > 1 and represents the seasonal period (e.g., 7 for daily with weekly seasonality).
-    The check combines an ACF significance test at lag m and an STL-based seasonal strength heuristic.
-    """
-    # Basic validation
-    if m is None or m <= 1:
-        return False
-    y = pd.Series(y).astype(float).dropna()
-    n = int(y.size)
-    if n < max(8, m * min_seasons):
-        # Not enough data to reliably detect seasonality
-        return False
+#     return bool(acf_seasonal or stl_strength_ok)
 
-    # ACF test at lag m with a simple white-noise standard error approximation
-    acf_seasonal = False
-    try:
-        r = acf(y - y.mean(), nlags=m, fft=True)
-        r_m = float(r[m])
-        se = 1.0 / np.sqrt(n)
-        acf_seasonal = np.abs(r_m) > 1.96 * se
-    except Exception:
-        # Fallback ACF at lag m without statsmodels
-        try:
-            y0 = y - y.mean()
-            den = float(np.dot(y0, y0))
-            if den > 0 and n > m:
-                r_m = float(np.dot(y0[:-m], y0[m:]) / den)
-                se = 1.0 / np.sqrt(n)
-                acf_seasonal = np.abs(r_m) > 1.96 * se
-        except:
-            acf_seasonal = False
-
-    # STL seasonal-strength heuristic per Hyndman: strength near 1 implies strong seasonality
-    stl_strength_ok = False
-    try:
-        stl = STL(y, period=m, robust=True).fit()
-        resid = pd.Series(stl.resid)
-        seas_plus_resid = pd.Series(stl.seasonal) + resid
-        var_resid = float(np.var(resid, ddof=1))
-        var_total = float(np.var(seas_plus_resid, ddof=1))
-        if var_total > 0:
-            strength = max(0.0, 1.0 - var_resid / var_total)
-            stl_strength_ok = strength >= strength_threshold
-    except Exception:
-        # If STL fails, we rely solely on the ACF check
-        stl_strength_ok = False
-
-    return bool(acf_seasonal or stl_strength_ok)
-
-
-def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
-                   max_d: int = 2, max_D: int = 1,
-                   alpha: float = 0.05) -> tuple[int, int]:
-    """
-    Wrapper returning (d, D) using the above estimators.
-    """
-    d = estimate_d(y, max_d=max_d, alpha=alpha)
-    if seasonal and int(m) > 1:
-        D = estimate_D(y, m=int(m), max_D=max_D, alpha=alpha)
-    else:
-        D = 0
-    return d, D
+# def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
+#                    max_d: int = 2, max_D: int = 1,
+#                    alpha: float = 0.05) -> tuple[int, int]:
+#     """
+#     Wrapper returning (d, D) using the above estimators.
+#     """
+#     d = estimate_d(y, max_d=max_d, alpha=alpha)
+#     if seasonal and int(m) > 1:
+#         D = estimate_D(y, m=int(m), max_D=max_D, alpha=alpha)
+#     else:
+#         D = 0
+#     return d, D
 
 def extract_efficient_tsfresh_features(
         wide_df: pd.DataFrame,
@@ -930,7 +666,7 @@ def extract_efficient_tsfresh_features(
         df = df.loc[:, ~df.isna().all(axis=0)]
 
     elif clean_strategy == "none":
-        # Keep NaNs so that we can explicitly drop NaN samples later in long format,
+        # Keep NaNs so that NaN samples can specifically be dropped later in long format,
         # but drop columns that are entirely NaN (no information at all).
         df = df.loc[:, ~df.isna().all(axis=0)]
 
@@ -1018,7 +754,6 @@ def extract_efficient_tsfresh_features(
         pass
 
     return X
-
 
 def fit_pca_feature_reducer(
         X: pd.DataFrame,
@@ -1108,12 +843,12 @@ def fit_pca_feature_reducer(
         "feature_names_fit": pipe.feature_names_fit_,
     }
 
-    # Export per-PC feature contributions (normalized to %) as CSV files ---
+    # Export per-PC feature contributions (normalized to %) as CSV files
     pca_fitted = pipe.named_steps["pca"]
     components = pca_fitted.components_  # shape: (n_components, n_features)
     feature_names = pipe.feature_names_fit_
 
-    out_dir = Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\PCA")
+    out_dir = '' # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\PCA")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def _next_free_path(base_path: Path) -> Path:
@@ -1152,7 +887,7 @@ def fit_pca_feature_reducer(
             .reset_index(drop=True)
         )
 
-        # Keep full table in memory (unchanged behavior)
+        # Keep full table in memory
         pc_name = f"PC{pc_idx + 1}"
         feature_contrib_tables[pc_name] = df_pc
 
@@ -1185,7 +920,7 @@ def fit_pca_feature_reducer(
     save_file = _next_free_path(base_file)
     df_top5_multi.to_csv(save_file, index=False, encoding="utf-8-sig")
 
-    # Optional: add contribution tables to metadata
+    # Add contribution tables to metadata
     meta["feature_contributions_pct"] = feature_contrib_tables
 
     return X_reduced, pipe, meta
@@ -1386,7 +1121,7 @@ def has_seasonality(y: pd.Series, m: int, min_seasons: int = 2, strength_thresho
             strength = max(0.0, 1.0 - var_resid / var_total)
             stl_strength_ok = strength >= strength_threshold
     except Exception:
-        # If STL fails, we rely solely on the ACF check
+        # If STL fails, rely solely on the ACF check
         stl_strength_ok = False
 
     return bool(acf_seasonal or stl_strength_ok)
@@ -1404,7 +1139,6 @@ def choose_d_and_D(y: pd.Series, seasonal: bool, m: int,
     else:
         D = 0
     return d, D
-
 
 def find_nearest_series_euclidean(
         X: pd.DataFrame,
@@ -1523,7 +1257,6 @@ def find_nearest_series_euclidean(
 
     return out
 
-
 def freq_to_periods_per_year(freq, *, days=365.0, bdays=260.0) -> int:
     """
     Map pandas frequency strings to integer periods per year.
@@ -1553,7 +1286,6 @@ def freq_to_periods_per_year(freq, *, days=365.0, bdays=260.0) -> int:
         raise ValueError(f"Unsupported frequency '{freq}'")
 
     return max(1, int(round(per_year / float(n))))
-
 
 def infer_period(y: pd.Series, max_lag: int = 60) -> int:
     """
@@ -1599,7 +1331,6 @@ def infer_period(y: pd.Series, max_lag: int = 60) -> int:
 
     return 12
 
-
 def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
     """
     Calculate seasonal strength [0, 1] using STL decomposition.
@@ -1623,7 +1354,6 @@ def calculate_seasonal_strength(y: pd.Series, m: int) -> Optional[float]:
         return strength
     except Exception:
         return None
-
 
 def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
     """
@@ -1649,9 +1379,6 @@ def calculate_trend_strength(y: pd.Series, m: int) -> Optional[float]:
         return float(strength)
     except Exception:
         return None
-
-from typing import List, Tuple
-from sklearn.metrics import davies_bouldin_score, silhouette_score
 
 def _compute_sse(X: pd.DataFrame, labels: pd.Series) -> float:
     # Computes within-cluster sum of squared errors for given labels
@@ -1744,7 +1471,5 @@ def select_best_k(
 
     best_k = int(ks_array[closest_idx])
     best_clustering = clusterings[closest_idx]
-
-    print('CCC ', best_k, k_avg, k_elbow, k_db, k_sil)
 
     return best_k, best_clustering

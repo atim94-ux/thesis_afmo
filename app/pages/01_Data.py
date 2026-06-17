@@ -86,7 +86,7 @@ with left:
             df = load_dataframe_multi(file)
             # Fallback: if df is empty, try robust on-page parser with multiple variants
             if df is None or getattr(df, "empty", True):
-                import pandas as pd, io as _io
+                import io as _io
                 raw = getattr(file, "getvalue", lambda: None)()
                 if isinstance(raw, (bytes, bytearray)):
                     bio = _io.BytesIO(raw)
