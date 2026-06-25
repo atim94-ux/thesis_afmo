@@ -1,7 +1,0 @@
-stages: [verify]
-
-noop:
-  stage: verify
-  script: ['echo ok']
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'

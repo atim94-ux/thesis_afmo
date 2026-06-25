@@ -149,7 +149,7 @@ def _write_best_method_issue_summary_txt(
     if not issues:
         return None
 
-    base_dir = output_dir or os.getcwd()
+    base_dir = output_dir or os.path.join(os.getcwd(), "Results") # os.getcwd()
     try:
         os.makedirs(base_dir, exist_ok=True)
     except Exception:
@@ -267,7 +267,7 @@ def _save_fc_eval_summary_csv(
     coverage_rate_map: Optional[Dict[str, float]] = None,
 ) -> str:
     """Save per-metric summary statistics for one split to CSV without overwriting existing files."""
-    base_dir = output_dir or os.getcwd()
+    base_dir = output_dir or os.path.join(os.getcwd(), "Results") # os.getcwd()
     try:
         os.makedirs(base_dir, exist_ok=True)
     except Exception:
@@ -329,7 +329,7 @@ def _save_fc_eval_summary_csv(
 
     # Prefer the requested directory and generate a fresh file name if one already exists.
     base_file_name = f"{prefix}_{model_name}_{split_name}.csv"
-    csv_path = _build_unique_csv_path(base_dir + '/fc_model_eval/', base_file_name)
+    csv_path = _build_unique_csv_path(base_dir, base_file_name) # + '/fc_model_eval/
 
     # mode="x" prevents accidental overwrite.
     try:

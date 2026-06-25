@@ -8,6 +8,7 @@ from .style import get_plot_style
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import os
 
 # central place to keep consistent sizes and styling
 _MPL_SIZES = dict(title=15, label=12, tick=11, minitext=9)
@@ -734,8 +735,7 @@ def make_plotly_figures_nested(out: dict, splits: Tuple[str, ...] = ("train", "v
                             if not candidate.exists():
                                 return candidate
                             i += 1
-
-                    out_dir = '' # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\sel")
+                    out_dir = Path.cwd() / "results" # os.getcwd() # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\sel")
                     out_dir.mkdir(parents=True, exist_ok=True)
 
                     out_csv_base = out_dir / "selector_match_rates_descriptive.csv"

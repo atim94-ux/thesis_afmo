@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 
 from utils.state_utils import ensure_state
 from utils.theme_utils import theme_header
@@ -288,7 +289,7 @@ def _page():
                 
                 status_container.text("Initializing...")
                 # set dir for evaluation summary (plots will be saved there)
-                save_dir = '' # r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
+                save_dir = os.path.join(os.getcwd(), "Results") # os.getcwd() # r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
                 dict_res = run_experiment(
                     df=st.session_state["data"],
                     freq=m,

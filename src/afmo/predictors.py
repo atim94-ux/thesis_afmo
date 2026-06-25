@@ -26,7 +26,6 @@ from afmo.split import split_windows, cut_last_non_na
 from afmo.split import split_windows, cut_last_non_na
 from afmo.helpers import find_nearest_series_euclidean, select_best_k
 
-import os
 os.environ["OMP_NUM_THREADS"]="1"; os.environ["OPENBLAS_NUM_THREADS"]="1"; os.environ["MKL_NUM_THREADS"]="1"
 
 @lru_cache(maxsize=8)
