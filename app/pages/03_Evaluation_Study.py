@@ -289,7 +289,7 @@ def _page():
                 
                 status_container.text("Initializing...")
                 # set dir for evaluation summary (plots will be saved there)
-                save_dir = os.path.join(os.getcwd(), "Results") # os.getcwd() # r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
+                save_dir = os.path.join(os.getcwd(), "results") # os.getcwd() # r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures"
                 dict_res = run_experiment(
                     df=st.session_state["data"],
                     freq=m,

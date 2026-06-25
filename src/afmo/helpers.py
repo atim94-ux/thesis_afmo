@@ -848,7 +848,7 @@ def fit_pca_feature_reducer(
     pca_fitted = pipe.named_steps["pca"]
     components = pca_fitted.components_  # shape: (n_components, n_features)
     feature_names = pipe.feature_names_fit_
-    out_dir = Path.cwd() / "Results" # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\PCA")
+    out_dir = Path.cwd() / "results" # Path(r"C:\Users\alina\reliableforecastingmodel\research\paper\thesis_alina\figures\PCA")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def _next_free_path(base_path: Path) -> Path:

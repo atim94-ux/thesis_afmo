@@ -1,7 +1,0 @@
-﻿PC1,PC1,PC1,PC2,PC2,PC2,PC3,PC3,PC3
-feature,contribution,loading,feature,contribution,loading,feature,contribution,loading
-"augmented_dickey_fuller__attr_""pvalue""__autolag_""AIC""",96.92550012683078,0.9845074917278728,ratio_beyond_r_sigma__r_2.5,2.7554846445241123,0.16599652540110918,sum_of_reoccurring_values,2.9554665412733336,0.1719147038875189
-"augmented_dickey_fuller__attr_""usedlag""__autolag_""AIC""",0.4810410001659724,0.06935711932930694,cid_ce__normalize_True,2.432168436425341,0.15595410980238186,sum_of_reoccurring_data_points,2.9554665412733336,0.1719147038875189
-ar_coefficient__coeff_10__k_10,0.1474652876427771,-0.038401209309444545,"agg_autocorrelation__f_agg_""var""__maxlag_40",1.5721586286970808,-0.12538574993583115,has_duplicate,2.94171220073997,0.17151420351504323
-longest_strike_below_mean,0.09960778873136063,0.03156070162898166,partial_autocorrelation__lag_1,1.492537707671191,-0.12216946049120414,ratio_value_number_to_time_series_length,2.8398529231994805,-0.16851863170579914
-"agg_linear_trend__attr_""stderr""__chunk_len_10__f_agg_""max""",0.05087112520296609,0.0225546281731635,autocorrelation__lag_1,1.4925377076711905,-0.12216946049120411,percentage_of_reoccurring_datapoints_to_all_datapoints,2.8398529231994805,0.16851863170579914

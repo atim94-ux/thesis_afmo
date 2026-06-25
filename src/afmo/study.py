@@ -149,7 +149,7 @@ def _write_best_method_issue_summary_txt(
     if not issues:
         return None
 
-    base_dir = output_dir or os.path.join(os.getcwd(), "Results") # os.getcwd()
+    base_dir = output_dir or os.path.join(os.getcwd(), "results") # os.getcwd()
     try:
         os.makedirs(base_dir, exist_ok=True)
     except Exception:
@@ -267,7 +267,7 @@ def _save_fc_eval_summary_csv(
     coverage_rate_map: Optional[Dict[str, float]] = None,
 ) -> str:
     """Save per-metric summary statistics for one split to CSV without overwriting existing files."""
-    base_dir = output_dir or os.path.join(os.getcwd(), "Results") # os.getcwd()
+    base_dir = output_dir or os.path.join(os.getcwd(), "results") # os.getcwd()
     try:
         os.makedirs(base_dir, exist_ok=True)
     except Exception:
