@@ -1,5 +1,6 @@
 """Utilities for AFMo (app/pages/01_Data.py)"""
 import _bootstrap  # ensure src/ is on sys.path if not installed
+from utils import handle_warnings
 import streamlit as st
 import numpy as np
 import pandas as pd

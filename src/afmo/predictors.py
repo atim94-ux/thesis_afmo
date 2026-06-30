@@ -3286,7 +3286,15 @@ def meta_lightgbm(
         import lightgbm as lgb
     except Exception as e:
         raise ImportError("lightgbm is required for meta_lightgbm. Install via `pip install lightgbm`.") from e
+    import warnings
+    warnings.simplefilter("ignore", category=UserWarning)
 
+    warnings.filterwarnings(
+        "ignore",
+        message="X does not have valid feature names, but LGBMRegressor was fitted with feature names",
+        category=UserWarning,
+        module="sklearn.utils.validation",
+    )
     import re
     n = 10
     user, _mp_meta, Y_train, X_raw_train, X_reduced_train, pca_pipe_train, meta, X_train, X_target, fc_train, fc_eval = _resolve_payload_inputs(
@@ -3556,9 +3564,15 @@ def meta_lightgbm(
                                 l = float(mm["low"])
                                 u = float(mm["high"])
                             else:
-                                m = float(mm["lgb_mean"].predict(Xp)[0])
-                                l = float(mm["lgb_low"].predict(Xp)[0])
-                                u = float(mm["lgb_high"].predict(Xp)[0])
+                                with warnings.catch_warnings():
+                                    warnings.filterwarnings(
+                                        "ignore",
+                                        message="X does not have valid feature names.*",
+                                        category=UserWarning,
+                                    )
+                                    m = float(mm["lgb_mean"].predict(Xp)[0])
+                                    l = float(mm["lgb_low"].predict(Xp)[0])
+                                    u = float(mm["lgb_high"].predict(Xp)[0])
                             if l > u:
                                 l, u = u, l
                             pred[tname] = pd.DataFrame([[m, l, u]], columns=["mean", "lower", "upper"])
@@ -3694,9 +3708,15 @@ def meta_lightgbm(
                     l = float(mm["low"])
                     u = float(mm["high"])
                 else:
-                    m = float(mm["lgb_mean"].predict(Xp)[0])
-                    l = float(mm["lgb_low"].predict(Xp)[0])
-                    u = float(mm["lgb_high"].predict(Xp)[0])
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message="X does not have valid feature names.*",
+                            category=UserWarning,
+                        )
+                        m = float(mm["lgb_mean"].predict(Xp)[0])
+                        l = float(mm["lgb_low"].predict(Xp)[0])
+                        u = float(mm["lgb_high"].predict(Xp)[0])
                 if l > u:
                     l, u = u, l
 

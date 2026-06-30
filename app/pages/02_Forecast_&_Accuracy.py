@@ -1,5 +1,6 @@
 """Forecast & Accuracy page (wrapper) — delegates to subpages."""
 import _bootstrap  # ensure app/ and src/ are on sys.path
+from utils import handle_warnings
 import streamlit as st
 
 from pages._subpages.forecast_section import run_forecast_section

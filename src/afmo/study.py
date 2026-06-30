@@ -1,4 +1,17 @@
 from typing import Any, Dict, Set, Optional, Iterable, Tuple
+import warnings
+
+warnings.simplefilter("ignore", category=FutureWarning)
+warnings.simplefilter("ignore", category=UserWarning)
+warnings.simplefilter("ignore", category=RuntimeWarning)
+
+# warnings.filterwarnings(
+#     "ignore",
+#     message="X does not have valid feature names, but LGBMRegressor was fitted with feature names",
+#     category=UserWarning,
+#     module="sklearn.utils.validation",
+# )
+
 import numpy as np
 import pandas as pd
 import tempfile
@@ -2336,7 +2349,13 @@ def _predict_lgbm_scores(*,
             continue
 
         try:
-            vals = np.asarray(mdl.predict(X_test_s), dtype=float)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="X does not have valid feature names.*",
+                    category=UserWarning,
+                )
+                vals = np.asarray(mdl.predict(X_test_s), dtype=float)
         except Exception:
             vals = np.full(shape=(len(X_test_s),), fill_value=fallback_low, dtype=float)
 
@@ -2552,7 +2571,13 @@ def _predict_lgbm_ranker_scores(*,
 
     fallback_low = float(-1e9)
     try:
-        pred_vals = np.asarray(ranker.predict(X_rank), dtype=float)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                    "ignore",
+                    message="X does not have valid feature names.*",
+                    category=UserWarning,
+                )
+            pred_vals = np.asarray(ranker.predict(X_rank), dtype=float)
     except Exception:
         pred_vals = np.full(shape=(len(X_rank),), fill_value=fallback_low, dtype=float)
 
