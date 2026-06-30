@@ -1,0 +1,111 @@
+# ==========================================
+# Python
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python build / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Test / coverage / cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# ==========================================
+# IDEs / editors
+# ==========================================
+.vscode/
+.idea/
+*.code-workspace
+
+# ==========================================
+# Operating system files
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==========================================
+# Environment / secrets
+# ==========================================
+.env
+.env.*
+*.env
+
+# ==========================================
+# Logs
+# ==========================================
+*.log
+logs/
+
+# ==========================================
+# Data and generated results
+# ==========================================
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.pkl
+*.pickle
+*.parquet
+*.h5
+*.hdf5
+*.csv
+
+# ==========================================
+# LaTeX auxiliary files
+# ==========================================
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.acn
+*.acr
+*.alg
+*.glg
+*.glo
+*.gls
+*.glsdefs
+*.ist
+*.nav
+*.snm
+*.vrb
+*.xdv
+
+# LaTeX build folders
+_build/
+build/
+results/
+
+!requirements.txt
+!requirements_lock.txt
+!README.md
